@@ -31,10 +31,10 @@ class CsrTest(BasicTestBase):
 
         read_fflags = CsrRead(csr_name="fflags")
         steps: list[TestStep] = [read_fflags]
-        # text = self.generator_from_steps(steps, "rv64imafdc_zicsr")
+        # text = self.generator_from_steps(steps, ("i", "m", "a", "f", "d", "c", "zicsr"))
         # self.assertNotIn("None", text)
         # self.assertIn("csr", text, "No CSR instructions found in generated test")
-        self.run_test("test_csr_read", steps, "rv64imafdc_zicsr")
+        self.run_test("test_csr_read", steps, ("i", "m", "a", "f", "d", "c", "zicsr"))
 
     def test_csr_read_machine(self):
         """
@@ -45,10 +45,10 @@ class CsrTest(BasicTestBase):
         op3 = Arithmetic(op="li", src1=100)
         read_mhartid = CsrRead(csr_name="mhartid")
         steps: list[TestStep] = [op1, op2, op3, read_mhartid]
-        # text = self.generator_from_steps(steps, "rv64imafdc_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        # text = self.generator_from_steps(steps, ("i", "m", "a", "f", "d", "c", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
         # self.assertNotIn("None", text)
         # self.assertIn("csr", text, "No CSR instructions found in generated test")
-        self.run_test("test_csr_read_machine", steps, "rv64imafdc_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        self.run_test("test_csr_read_machine", steps, ("i", "m", "a", "f", "d", "c", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
 
     # def test_csr_read_user_supervisor(self):
     #     """
@@ -59,10 +59,10 @@ class CsrTest(BasicTestBase):
     #     op3 = Arithmetic(op="li", src1=100)
     #     read_mhartid = CsrRead(csr_name="mhartid")
     #     steps: list[TestStep] = [op1, op2, op3, read_mhartid]
-    #     # text = self.generator_from_steps(steps, "rv64imafdc_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+    #     # text = self.generator_from_steps(steps, ("i", "m", "a", "f", "d", "c", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
     #     # self.assertNotIn("None", text)
     #     # self.assertIn("csr", text, "No CSR instructions found in generated test")
-    #     self.run_test("test_csr_read_machine", steps, "rv64imafdc_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M | PrivilegeMode.S]))
+    #     self.run_test("test_csr_read_machine", steps, ("i", "m", "a", "f", "d", "c", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M | PrivilegeMode.S]))
 
     def test_csr_write(self) -> None:
         """
@@ -81,7 +81,7 @@ class CsrTest(BasicTestBase):
         scenario_name = "csr_test"
         text = self.generator_from_steps(
             steps,
-            "rv64imafdc_zicsr",
+            ("i", "m", "a", "f", "d", "c", "zicsr"),
             env=TestEnvCfg(priv_modes=[PrivilegeMode.M]),
             test_scenario_name=scenario_name,
         )
@@ -112,7 +112,7 @@ class CsrTest(BasicTestBase):
 
         self.assert_registers_in_order(test_routine)
         self.assert_no_unused_li(test_routine)
-        self.run_test("csr_test", steps, "rv64imafdc_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        self.run_test("csr_test", steps, ("i", "m", "a", "f", "d", "c", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
 
 
 if __name__ == "__main__":

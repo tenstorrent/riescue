@@ -136,6 +136,7 @@ EOT hooks are available for inserting additional code at different points in the
 - ``PRE_FAIL``: Called before the test is marked as failed.
 - ``POST_FAIL``: Called after the test is marked as failed.
 - ``PRE_HALT``: Called before the test is halted.
+- ``PRE_MP_DONE``: MP only. Called on every hart at end of test, before the hart counts itself as ended. The hart that writes ``tohost`` waits for all harts to pass this point, so the code runs on every hart before the test ends (``PRE_PASS`` / ``PRE_FAIL`` run only on the hart that writes ``tohost``).
 
 See the :doc:`../python_api/FeatMgr` class for more information on how to use hooks.
 

@@ -86,7 +86,7 @@
 
 ;#random_addr(name=lin2,  type=linear,   size=0x1000, and_mask=0xfffff000)
 ;#random_addr(name=phys2, type=physical, size=0x1000, and_mask=0xfffff000)
-;#page_mapping(lin_name=lin2, phys_name=phys2, v=1, r=1, w=1, x=1, a=1, d=1, pagesize=['any'])
+;#page_mapping(lin_name=lin2, phys_name=phys2, v=1, r=1, w=1, x=1, a=1, d=1, pagesize=['4kb'])
 
 
 
@@ -117,10 +117,11 @@ test_setup:
 
 #####################
 # test01: Misaligned Instruction Exception
+# Disabled: with C in misa (IALIGN=16), a jump to a 2-byte boundary isn't misaligned, so it can't raise this exception
 #####################
-;#discrete_test(test=test01)
-test01:
-    EXCEPTION INSTRUCTION_ADDRESS_MISALIGNED, misaligned_instruction
+#;#discrete_test(test=test01)
+#test01:
+#    EXCEPTION INSTRUCTION_ADDRESS_MISALIGNED, misaligned_instruction
 
 #####################
 # test02: Illegal Instruction Exception

@@ -25,6 +25,8 @@ class OsSyncSomeHartsTests(BaseRiescuedTest):
             "--run_iss",
             "--iss",
             "spike",
+            "--cpuconfig",
+            "dtest_framework/lib/config_spike.json",
             "--deleg_excp_to",
             "machine",
             "--num_cpus",

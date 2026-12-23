@@ -26,7 +26,7 @@ class Nothing7(unittest.TestCase):
         RiescueC.run_cli(args=args.split())
 
     def test_128(self):
-        args = "--json compliance/tests/special/nothing.json --groups rv_zvfbfmin --rpt_cnt 1 --max_instrs 5000 --seed 0"
+        args = "--json compliance/tests/special/nothing.json --cpuconfig dtest_framework/lib/config_spike.json --groups rv_zvfbfmin --rpt_cnt 1 --max_instrs 5000 --seed 0"
         RiescueC.run_cli(args=args.split())
 
     def test_129(self):

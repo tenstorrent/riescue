@@ -199,7 +199,7 @@ test04:
     # entry, and then never touches them again - the test owns them from that point on. With
     # randomization off the loader does not emit them at all.
     #   pmacfg0 = 0x7E0, pmamask0 = 0x7F0
-    li t0, 0x1E7                    # memory, cacheable-coherent, rwx, arithmetic AMO
+    li t0, 0x0E7                    # memory, cacheable, rwx, arithmetic AMO; bit 8 reserved read-only-zero
     csrw 0x7e0, t0
     csrr t1, 0x7e0
     bne t0, t1, test04_fail
@@ -210,7 +210,7 @@ test04:
     bnez t1, test04_fail
 
     # Entry 1 is reserved too and still ours to use
-    li t0, 0x1E7
+    li t0, 0x0E7
     csrw 0x7e1, t0
     csrr t1, 0x7e1
     bne t0, t1, test04_fail
@@ -221,6 +221,42 @@ test04_pass:
     ;#test_passed()
 
 test04_fail:
+    ;#test_failed()
+
+#####################
+# test05: reprogram a reserved entry with ;#pma_write / ;#pma_clear
+#####################
+;#discrete_test(test=test05)
+test05:
+    # ;#pma_write programs one entry while the test runs, from the same pma_* keys a request
+    # uses, and ;#pma_clear invalidates it. Both expand to the core's own code and clobber two
+    # scratch registers (t0 and t1 unless regs=[a,b] names others), so they need machine mode.
+    li t2, phys_ordinary
+    li t3, 0x0DDBA11C0FFEE
+    sd t3, 0(t2)
+
+    # Entry 1 outranks the memory map: the page is now read-only I/O
+    ;#pma_write(entry=1, addr=phys_ordinary, size=0x1000, pma_kind=io, pma_write=0, pma_execute=0)
+    csrr t4, 0x7e1
+    beqz t4, test05_fail
+    ld t5, 0(t2)
+    bne t3, t5, test05_fail
+
+    # Invalidated, the memory map's attributes apply again
+    ;#pma_clear(entry=1, regs=[t4,t5])
+    csrr t4, 0x7e1
+    bnez t4, test05_fail
+    li t3, 0x600DF00D
+    sd t3, 0(t2)
+    ld t5, 0(t2)
+    bne t3, t5, test05_fail
+
+    j test05_pass
+
+test05_pass:
+    ;#test_passed()
+
+test05_fail:
     ;#test_failed()
 
 test_cleanup:

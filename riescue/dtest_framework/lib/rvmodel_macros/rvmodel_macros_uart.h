@@ -68,8 +68,6 @@
 
 ##### Supervisor Interrupts #####
 
-#define CVW_SSIP_ADDRESS (CLINT_BASE_ADDRESS + 0xC000)
-
 #define RVMODEL_SET_SEXT_INT(_R1, _R2)
 
 #define RVMODEL_CLR_SEXT_INT(_R1, _R2)
@@ -79,16 +77,5 @@
 // is the guest interrupt file index expected by the TT/whisper variants.
 #define RVMODEL_SET_HGEI_INT(_R1, _R2, _GUEST_FILE)
 #define RVMODEL_CLR_HGEI_INT(_R1, _R2, _GUEST_FILE)
-
-#define RVMODEL_SET_SSW_INT(_R1, _R2) \
-  li _R1, 1; \
-  li _R2, CVW_SSIP_ADDRESS; \
-  sw _R1, 0(_R2);
-
-#define RVMODEL_CLR_SSW_INT(_R1, _R2) \
-  li _R2, CVW_SSIP_ADDRESS; \
-  sw zero, 0(_R2);
-
-
 
 #endif

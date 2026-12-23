@@ -193,9 +193,9 @@ class TestOverPackingExhaustion(unittest.TestCase):
         featmgr = PagingParams(physical_addr_bits=56)
         table = PTTable(base_addr=0x1000, capacity=2)
         for i in range(2):
-            attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
+            attr = PTAttrs(level=0)
             table.insert_entry(PTEntry(basetable=PTTable(0x2000 + i * 0x1000, leaf=True), pt_attr=attr, level=0), index=i)
-        attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
+        attr = PTAttrs(level=0)
         with self.assertRaises(ValueError) as cm:
             table.insert_entry(PTEntry(basetable=PTTable(0x9000, leaf=True), pt_attr=attr, level=0), index=2)
         self.assertIn("over-packed", str(cm.exception))
@@ -236,8 +236,8 @@ class TestSecureGpaFrame(unittest.TestCase):
         gnode_gpa, gnode_hpa = result.address_of(gnode)
         gstage_translated = result.space(g).walk(gnode_gpa)[1]
         self.assertFalse(gnode_gpa & _SECURE_BIT, f"GPA 0x{gnode_gpa:x} must stay non-secure")
-        self.assertFalse(gnode_hpa & _SECURE_BIT, "the HPA page's own address must stay clean")
         self.assertTrue(gstage_translated & _SECURE_BIT, f"g-stage leaf HPA 0x{gstage_translated:x} must carry bit 55")
+        self.assertEqual(gnode_hpa, gstage_translated)
         # The VS-stage pointer to the pinned frame uses the clean GPA.
         vs_ptrs = [e for tv in result.space(vs).tables() for e in tv.entries if not e.leaf and _child_of(e.value) == gnode_gpa]
         self.assertTrue(vs_ptrs, "VS pointer PTE to the pinned g-stage frame not found")

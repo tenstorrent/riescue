@@ -21,8 +21,7 @@ class PrivilegeBlockMarkerInstruction(Instruction):
 
     When marker_type="end", this instruction clobbers t0, t1, and t6 because
     the return syscall sequence uses these registers:
-        li x31, 0xf0001004
-        ecall
+        OS_RETURN_TO_TEST_MODE
     This prevents the allocator from assigning values to these registers
     that would be lost when returning from privilege mode.
     """
@@ -92,8 +91,7 @@ class PrivilegeModeInstruction(Instruction):
 
     This generates the assembly sequence to:
     1. Load the block index into s11 (callee-saved)
-    2. Load the syscall number into x31
-    3. Execute ecall to switch privilege mode
+    2. Switch privilege mode with an OS_SWITCH_TO_* macro
 
     Clobbers: t0, t1, t6, s11 (used by syscall handlers in syscalls.py)
     """
@@ -101,7 +99,7 @@ class PrivilegeModeInstruction(Instruction):
     # Registers clobbered by the syscall handlers (from syscalls.py)
     CLOBBERED_REGISTERS = ["t0", "t1", "t6", "s11"]
 
-    def __init__(self, syscall_num: int, block_index: int, instruction_id: str):
+    def __init__(self, macro: str, block_index: int, instruction_id: str):
         super().__init__(
             name="privilege_mode_syscall",
             extension=Extension.I,
@@ -111,20 +109,20 @@ class PrivilegeModeInstruction(Instruction):
             source=[],
             clobbers=self.CLOBBERED_REGISTERS,
         )
-        self.syscall_num = syscall_num
+        self.macro = macro
         self.block_index = block_index
         self.instruction_id = instruction_id
 
     def format(self) -> str:
         """Generate assembly for the privilege mode switch."""
-        return f"# Privilege mode switch (block {self.block_index})\n" f"    li s11, {self.block_index}\n" f"    li x31, {hex(self.syscall_num)}\n" f"    ecall"
+        return f"# Privilege mode switch (block {self.block_index})\n" f"    li s11, {self.block_index}\n" f"    {self.macro}"
 
 
 class PrivilegeCodeAction(Action, CodeMixin):
     """
     Base action for executing code in a privileged mode.
 
-    Subclasses specify the mode name and syscall number.
+    Subclasses specify the mode name and switch macro.
     """
 
     register_fields: list[str] = []
@@ -132,7 +130,7 @@ class PrivilegeCodeAction(Action, CodeMixin):
 
     # Subclasses must override these
     MODE: PrivilegeMode = PrivilegeMode.M  # default; overridden by subclasses
-    SYSCALL_NUM: int = 0
+    SWITCH_MACRO: str = ""
     STEP_TYPE: type = type(None)
 
     def __init__(self, step_id: str, code: Optional[list[Action]] = None, block_index: int = -1, **kwargs):
@@ -212,7 +210,7 @@ class PrivilegeCodeAction(Action, CodeMixin):
     def pick_instruction(self, ctx: LoweringContext) -> Instruction:
         """Generate the syscall instruction to switch privilege mode."""
         return PrivilegeModeInstruction(
-            syscall_num=self.SYSCALL_NUM,
+            macro=self.SWITCH_MACRO,
             block_index=self.block_index,
             instruction_id=self.step_id,
         )
@@ -222,13 +220,13 @@ class MachineCodeAction(PrivilegeCodeAction):
     """
     Action for executing code in machine mode.
 
-    Invokes syscall 0xf0001001 to switch to machine mode.
+    Invokes OS_SWITCH_TO_MACHINE to switch to machine mode.
     The actual code execution happens in the machine mode code page (.code_machine_0).
     """
 
     register_fields: list[str] = []
     MODE = PrivilegeMode.M
-    SYSCALL_NUM = 0xF0001001
+    SWITCH_MACRO = "OS_SWITCH_TO_MACHINE"
     STEP_TYPE = MachineCode
     _block_counter: int = 0
 
@@ -237,13 +235,13 @@ class SupervisorCodeAction(PrivilegeCodeAction):
     """
     Action for executing code in supervisor mode.
 
-    Invokes syscall 0xf0001002 to switch to supervisor mode.
+    Invokes OS_SWITCH_TO_SUPER to switch to supervisor mode.
     The actual code execution happens in the supervisor mode code page (.code_super_0).
     """
 
     register_fields: list[str] = []
     MODE = PrivilegeMode.S
-    SYSCALL_NUM = 0xF0001002
+    SWITCH_MACRO = "OS_SWITCH_TO_SUPER"
     STEP_TYPE = SupervisorCode
     _block_counter: int = 0
 
@@ -252,12 +250,12 @@ class UserCodeAction(PrivilegeCodeAction):
     """
     Action for executing code in user mode.
 
-    Invokes syscall 0xf0001003 to switch to user mode.
+    Invokes OS_SWITCH_TO_USER to switch to user mode.
     The actual code execution happens in the user mode code page (.code_user_0).
     """
 
     register_fields: list[str] = []
     MODE = PrivilegeMode.U
-    SYSCALL_NUM = 0xF0001003
+    SWITCH_MACRO = "OS_SWITCH_TO_USER"
     STEP_TYPE = UserCode
     _block_counter: int = 0

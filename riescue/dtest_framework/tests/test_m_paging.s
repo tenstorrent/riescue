@@ -28,8 +28,7 @@
 # Code section for the switch to user mode
 .section .code_user_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 
 .section .code, "ax"
@@ -68,8 +67,7 @@ test01:
 # #####################
 ;#discrete_test(test=test03)
 test03:
-    li x31, 0xf0001003 # Switch to user mode
-    ecall
+    OS_SWITCH_TO_USER
 
     csrr t0, mstatus
 

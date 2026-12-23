@@ -886,7 +886,8 @@ class AssertInterruptAction(AssertionBase):
                 Operand(type=OperandType.IMM, name="expected_mode", val=self.expected_mode.value),
             ],
             formatter="OS_SETUP_CHECK_INTR {cause}, {intr_label}, {intr_ret_label}, {expected_mode}",
-            clobbers=[get_register("t0").name, get_register("t1").name, get_register("t2").name],
+            # The macro body writes t3 (see Macros.gen_os_setup_check_intr); keep t0-t2 as before.
+            clobbers=[get_register("t0").name, get_register("t1").name, get_register("t2").name, get_register("t3").name],
         )
         return macro
 

@@ -6,10 +6,10 @@ from .action import Action, CodeMixin
 from .registry import ActionRegistry
 from .label import LabelAction
 from .li import LiAction
-from .load_physical_address import LoadPhysicalAddressAction
+from .load_address import LoadAddressAction
 from .retrieve_address import RetrieveAddressAction
 from .conditional_block import ConditionalBlockAction
-from .memory import MemoryAction, CodePageAction, StackPageAction, RequestPmpAction
+from .memory import MemoryAction, CodePageAction, StackPageAction
 from .arithmetic import ArithmeticAction
 from .load import LoadAction
 from .store import StoreAction
@@ -27,6 +27,7 @@ from .pte_actions import (
 )
 from .assertions.assert_equal import AssertEqualAction
 from .assertions.assert_nequal import AssertNotEqualAction
+from .assertions.assert_read_changes import AssertReadChangesAction
 from .assertions.assert_exception import AssertExceptionAction
 from .assertions.assert_fetch_exception import AssertFetchExceptionAction
 from .memaccess import MemAccessAction
@@ -74,7 +75,7 @@ __all__ = [
     "ActionRegistry",
     "LabelAction",
     "LiAction",
-    "LoadPhysicalAddressAction",
+    "LoadAddressAction",
     "RetrieveAddressAction",
     "LoadAction",
     "StoreAction",
@@ -97,6 +98,7 @@ __all__ = [
     "WritePteAction",
     "AssertEqualAction",
     "AssertNotEqualAction",
+    "AssertReadChangesAction",
     "AssertExceptionAction",
     "AssertFetchExceptionAction",
     "MemAccessAction",

@@ -146,6 +146,45 @@ class CpuConfigAdapterTest(unittest.TestCase):
             result_builder = self.adapter.apply(FeatMgrBuilder(), Path(f.name))
         self.assertEqual(result_builder.featmgr.num_pmas, 64)
 
+    def _apply_test_gen(self, test_gen: dict):
+        config_data = {"mmap": {"dram": {"dram0": {"address": "0x8000_0000", "size": "0x2000_0000"}}}, "reset_pc": "0x8000_0000", "test_generation": test_gen}
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            json.dump(config_data, f)
+            f.flush()
+            return self.adapter.apply(FeatMgrBuilder(), Path(f.name)).featmgr
+
+    def test_apply_allocated_code_pages(self):
+        fm = self._apply_test_gen({"allocated_code_pages": {"runtime": 8, "super_code": 64}}).allocated_code_pages
+        self.assertEqual(fm.runtime, 8)
+        self.assertEqual(fm.super_code, 64)
+        self.assertEqual(fm.code, 128)
+
+    def test_apply_allocated_data_pages(self):
+        fm = self._apply_test_gen({"allocated_data_pages": {"data": 4}}).allocated_data_pages
+        self.assertEqual(fm.data, 4)
+        self.assertEqual(fm.link_data, 512)
+
+    def test_apply_allocated_data_pages_link_data(self):
+        fm = self._apply_test_gen({"allocated_data_pages": {"link_data": 1024}}).allocated_data_pages
+        self.assertEqual(fm.link_data, 1024)
+        self.assertEqual(fm.data, 2)
+
+    def test_apply_pmp_granule(self):
+        self.assertEqual(self._apply_test_gen({}).pmp_granule, 4)
+        self.assertEqual(self._apply_test_gen({"pmp_granule": 4096}).pmp_granule, 4096)
+        self.assertEqual(self._apply_test_gen({"pmp_granule": "0x40"}).pmp_granule, 0x40)
+        for bad in (2, 12, 0):
+            with self.assertRaisesRegex(ValueError, "pmp_granule"):
+                self._apply_test_gen({"pmp_granule": bad})
+
+    def test_apply_num_pmp_entries(self):
+        self.assertEqual(self._apply_test_gen({}).num_pmp_entries, 64)
+        for n in (0, 8, 16, 64):
+            self.assertEqual(self._apply_test_gen({"num_pmp_entries": n}).num_pmp_entries, n)
+        for bad in (-1, 65):
+            with self.assertRaisesRegex(ValueError, "num_pmp_entries"):
+                self._apply_test_gen({"num_pmp_entries": bad})
+
     def test_apply_shift_pma_on_load(self):
         """mmap.pma.shift_pma_on_load lands in FeatMgr and implies needs_pma; absent pma block keeps 0."""
         config_data = {

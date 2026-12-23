@@ -4,7 +4,7 @@
 import re
 import json
 import tempfile
-from typing import Any, Optional, NamedTuple, TYPE_CHECKING
+from typing import Any, Optional, NamedTuple, Sequence, TYPE_CHECKING
 from pathlib import Path
 
 
@@ -138,15 +138,15 @@ class BasicTestBase(BaseTestPlan):
         steps.extend([op1, op2, op3, op4, op5, op6, op7, op8, op9, op10, op11, op12, op13, op14, op15, op16, op17])
         return steps
 
-    def create_generator(self, isa: str, rng: Optional[RandNum] = None):
+    def create_generator(self, features: Sequence[str], rng: Optional[RandNum] = None):
         rng = rng or RandNum(seed=10)
-        generator = TestPlanGenerator(TpCfg(isa=isa), rng)
+        generator = TestPlanGenerator(TpCfg(featmgr=self.featmgr(features)), rng)
         return generator
 
     def generator_from_steps(
         self,
         steps: list[TestStep],
-        isa: str,
+        features: Sequence[str],
         env: Optional[TestEnvCfg] = None,
         test_scenario_name: str = "test_scenario",
     ) -> str:
@@ -159,11 +159,11 @@ class BasicTestBase(BaseTestPlan):
         if env is None:
             env = TestEnvCfg()
         test_scenario = TestScenario.from_steps(name=test_scenario_name, description="Test scenario", env=env, steps=steps)
-        return self.generator_from_scenario(isa=isa, test_scenario=test_scenario)
+        return self.generator_from_scenario(features=features, test_scenario=test_scenario)
 
     def generator_from_scenario(
         self,
-        isa: str,
+        features: Sequence[str],
         test_scenario: TestScenario,
         rng: Optional[RandNum] = None,
     ) -> str:
@@ -173,17 +173,17 @@ class BasicTestBase(BaseTestPlan):
         Always uses seed=0
         """
 
-        generator = self.create_generator(isa=isa, rng=rng)
+        generator = self.create_generator(features=features, rng=rng)
         test_plan = TestPlan(name="other_test_plan", scenarios=[test_scenario])
         tests = generator.build(test_plan)
         solved_env = generator.solve(tests)
         return generator.generate(tests, solved_env)
 
-    def routine_from_steps(self, steps: list[TestStep], isa: str, test_name: str, **kwargs) -> Routine:
+    def routine_from_steps(self, steps: list[TestStep], features: Sequence[str], test_name: str, **kwargs) -> Routine:
         """
-        Create a Routine from a list of TestSteps and ISA string.
+        Create a Routine from a list of TestSteps and enabled features.
         """
-        text = self.generator_from_steps(steps, isa, test_scenario_name=test_name, **kwargs)
+        text = self.generator_from_steps(steps, features, test_scenario_name=test_name, **kwargs)
         routines = self.text_to_instr_list(text)
         routine = routines.get(test_name)
         self.assertIsNotNone(routine, f"Routine {test_name} not found in generated test text. Should have been generated")
@@ -315,19 +315,19 @@ class BasicTestBase(BaseTestPlan):
         self.assert_registers_in_order(routine)
         self.assert_no_unused_li(routine)
 
-    def run_test(self, test_name: str, steps: list[Any], isa: str = "rv32i", env: Optional[TestEnvCfg] = None, mem_map: Optional[dict[str, Any]] = None):
+    def run_test(self, test_name: str, steps: list[Any], features: Sequence[str] = ("i",), env: Optional[TestEnvCfg] = None, mem_map: Optional[dict[str, Any]] = None):
         """
         Compiles and runs test on ISS. Currently uses defualt TestEnvCfg. calls RiescueD directly, doesn't use RiescueC
         """
         self.disable_logging()
         env = env or TestEnvCfg()
         test_scenario = TestScenario.from_steps(name=test_name, description="Test scenario", env=env, steps=steps)
-        return self.run_test_from_scenario(test_scenario, isa=isa, env=env, mem_map=mem_map)
+        return self.run_test_from_scenario(test_scenario, features=features, env=env, mem_map=mem_map)
 
     def run_test_from_scenario(
         self,
         test_scenario: TestScenario,
-        isa: str = "rv32i",
+        features: Sequence[str] = ("i",),
         env: Optional[TestEnvCfg] = None,
         should_fail: bool = False,
         mem_map: Optional[dict[str, Any]] = None,
@@ -337,7 +337,7 @@ class BasicTestBase(BaseTestPlan):
 
         for i in range(self.iterations):
             rng = RandNum(seed=i)
-            text = self.generator_from_scenario(isa, test_scenario, rng)
+            text = self.generator_from_scenario(features, test_scenario, rng)
             self.assertNotIn("None", text, f"Generated text contains None: {text}")
 
             # pass test to RiescueD

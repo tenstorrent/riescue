@@ -10,12 +10,17 @@ validator, and (later) RiescueD. They exercise the neutral ``attrs: dict`` +
 directly, demonstrating the resolvers are usable without any RiescueD state.
 """
 
+import itertools
+import re
 import types
 import unittest
 
 import riescue.lib.enums as RV
+from riescue.lib.rand import RandNum
 from riescue.riemap import resolve
+from riescue.riemap.attributes import PTE_BASES, PTE_LEVELS
 from riescue.riemap.config import PagingParams
+from riescue.riemap.request import LEAF, Choice, PTGPage, PTNode
 
 
 def _config(paging_mode, paging_g_mode, priv_mode=RV.RiscvPrivileges.SUPER):
@@ -54,6 +59,12 @@ class TestCanonicalize(unittest.TestCase):
         width = RV.RiscvPagingModes.linear_addr_bits(RV.RiscvPagingModes.SV39, gstage=True)
         self.assertEqual(out, addr & ((1 << width) - 1))
         self.assertEqual(out >> width, 0)
+
+    def test_gpa_draw_bits_fit_a_pte_ppn(self):
+        modes = RV.RiscvPagingModes
+        self.assertEqual(resolve.gpa_draw_bits(modes.SV39), modes.linear_addr_bits(modes.SV39, gstage=True))
+        self.assertEqual(resolve.gpa_draw_bits(modes.SV48), modes.linear_addr_bits(modes.SV48, gstage=True))
+        self.assertEqual(resolve.gpa_draw_bits(modes.SV57), 56)
 
 
 class TestPageSizes(unittest.TestCase):
@@ -139,11 +150,8 @@ class TestForcingVocabulary(unittest.TestCase):
 
 
 class TestGstageResolvers(unittest.TestCase):
-    def test_setup_uwrx_bit_leaf_and_nonleaf(self):
-        attrs: dict = {}
-        resolve.setup_uwrx_bit(
-            "u",
-            attrs=attrs,
+    def test_uwrx_bit_writes_leaf_and_nonleaf(self):
+        attrs = resolve.uwrx_bit_writes(
             paging_mode=RV.RiscvPagingModes.SV39,
             paging_g_mode=RV.RiscvPagingModes.SV39,
             final_pagesize=RV.RiscvPageSizes.S4KB,
@@ -154,6 +162,20 @@ class TestGstageResolvers(unittest.TestCase):
         # non-leaf and defaults to 0.
         self.assertEqual(attrs["u_level0_glevel0"], 1)
         self.assertEqual(attrs["u_level0_glevel1"], 0)
+
+    def test_uwrx_bit_writes_joins_each_base_in_order(self):
+        modes = (RV.RiscvPagingModes.DISABLE, RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV57)
+        sizes = (RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB, RV.RiscvPageSizes.S1GB)
+        for vs_mode in modes:
+            for g_mode in modes[1:]:
+                for final in sizes:
+                    for leaf in sizes:
+                        for nonleaf in sizes:
+                            geometry = (vs_mode, g_mode, final, leaf, nonleaf)
+                            expected: dict = {}
+                            for base in resolve.UWRX_BASES:
+                                expected.update(dict(resolve._uwrx_bit_writes(base, *geometry)))
+                            self.assertEqual(list(resolve.uwrx_bit_writes(*geometry).items()), list(expected.items()))
 
     def test_randomize_gstage_materializes_concrete_key(self):
         attrs = {"a_leaf_gleaf": 1}
@@ -257,34 +279,21 @@ class TestGstageLeafAttrs(unittest.TestCase):
 
 
 class TestPtAttrs(unittest.TestCase):
-    """The public, non-mutating single-stage forcing wrapper."""
+    """Single-stage forcing, in place."""
 
-    def test_does_not_mutate_input(self):
+    def test_forces_in_place(self):
         attrs = {"w": 1}
-        updated = resolve.pt_attrs(
-            attr="w",
-            attrs=attrs,
-            paging_mode=RV.RiscvPagingModes.SV39,
-            final_pagesize=RV.RiscvPageSizes.S4KB,
-            priv_mode=RV.RiscvPrivileges.SUPER,
+        self.assertIsNone(
+            resolve.pt_attrs(
+                attr="w",
+                attrs=attrs,
+                paging_mode=RV.RiscvPagingModes.SV39,
+                final_pagesize=RV.RiscvPageSizes.S4KB,
+                priv_mode=RV.RiscvPrivileges.SUPER,
+            )
         )
-        # The caller's dict is untouched; the concrete leaf key lands on the copy.
-        self.assertEqual(attrs, {"w": 1})
-        self.assertEqual(updated["w_level0"], 1)
-
-    def test_matches_in_place_helper(self):
-        in_place = {"w": 1}
-        resolve._pt_attrs_helper("w", in_place, RV.RiscvPagingModes.SV39, RV.RiscvPageSizes.S4KB, RV.RiscvPrivileges.SUPER)
-        updated = resolve.pt_attrs(
-            attr="w",
-            attrs={"w": 1},
-            paging_mode=RV.RiscvPagingModes.SV39,
-            final_pagesize=RV.RiscvPageSizes.S4KB,
-            priv_mode=RV.RiscvPrivileges.SUPER,
-        )
-        # The public wrapper produces the same concrete-key expansion as the in-place
-        # helper (no address reservation is derived by either any more).
-        self.assertEqual(updated, in_place)
+        self.assertEqual(attrs["w"], 1)
+        self.assertEqual(attrs["w_level0"], 1)
 
     def test_nonleaf_selector_requires_a_nonleaf_level(self):
         with self.assertRaisesRegex(ValueError, "nonleaf"):
@@ -327,9 +336,10 @@ class TestPtNodeLevelConverters(unittest.TestCase):
 
     def test_single_stage_from_pt_attrs(self):
         # Fed straight from the expander: w=1 seeds the per-level leaf/non-leaf defaults.
-        updated = resolve.pt_attrs(
+        updated = {"w": 1}
+        resolve.pt_attrs(
             attr="w",
-            attrs={"w": 1},
+            attrs=updated,
             paging_mode=RV.RiscvPagingModes.SV39,
             final_pagesize=RV.RiscvPageSizes.S4KB,
             priv_mode=RV.RiscvPrivileges.SUPER,
@@ -367,18 +377,10 @@ class TestPtNodeLevelConverters(unittest.TestCase):
         self.assertEqual(resolve.gstage_frame_pt_node_levels(attrs, 0), {0: {"a": 1}})
 
     def test_gstage_frame_lattice_per_vs_level(self):
-        # u_level{vs}_glevel{g} lattice from setup_uwrx_bit: leaf g-level 1, above 0,
+        # u_level{vs}_glevel{g} lattice from uwrx_bit_writes: leaf g-level 1, above 0,
         # regrouped independently per VS frame level.
-        attrs: dict = {}
-        resolve.setup_uwrx_bit(
-            "u",
-            attrs=attrs,
-            paging_mode=RV.RiscvPagingModes.SV39,
-            paging_g_mode=RV.RiscvPagingModes.SV39,
-            final_pagesize=RV.RiscvPageSizes.S4KB,
-            gstage_vs_leaf_final_pagesize=RV.RiscvPageSizes.S4KB,
-            gstage_vs_nonleaf_final_pagesize=RV.RiscvPageSizes.S4KB,
-        )
+        sv39, s4kb = RV.RiscvPagingModes.SV39, RV.RiscvPageSizes.S4KB
+        attrs = dict(resolve._uwrx_bit_writes("u", sv39, sv39, s4kb, s4kb, s4kb))
         for vs in range(3):
             grouped = resolve.gstage_frame_pt_node_levels(attrs, vs)
             self.assertEqual(grouped, {g: {"u": attrs[f"u_level{vs}_glevel{g}"]} for g in range(3)})
@@ -500,6 +502,271 @@ class TestGstagePointerSpan(unittest.TestCase):
         mode, ps = RV.RiscvPagingModes.SV39, RV.RiscvPageSizes.S4KB
         size, _mask = resolve.gstage_exclusive_span(mode, ps, {9: {"v": 0}})
         self.assertEqual(size, RV.RiscvPageSizes.memory(ps))
+
+
+class TestGstageForcingMemo(unittest.TestCase):
+    """The memoized expansion writes exactly what the uncached expansion does."""
+
+    def test_matches_direct_expansion(self):
+        forcings = (
+            {},
+            {"v_leaf_gleaf": True, "g_nonleaf_gleaf": False, "n_leaf_gnonleaf": 0},
+            {"v_leaf_gleaf": 1, "g_nonleaf_gleaf": 0, "n_leaf_gnonleaf": False},
+            {"v_leaf_gleaf": 1, "x_nonleaf_gnonleaf": 0, "a_level1_gleaf": 0, "d_leaf_glevel2": 1},
+            {"v_level1_gleaf": 0, "v_leaf_gleaf": True, "u_nonleaf_glevel1": 1, "r_leaf_gleaf": None},
+            {"pbmt_leaf_gleaf": 2, "x": 1, "x_nonleaf": 0, "w_nonleaf": 1, "u": 0},
+        )
+        modes = (RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV57, RV.RiscvPagingModes.DISABLE)
+        sizes = (RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB)
+        for _round, forced, mode, g_mode, vs, gleaf, gnonleaf, priv in itertools.product(
+            range(2), forcings, modes, modes[:2], sizes, sizes, sizes, (RV.RiscvPrivileges.SUPER, RV.RiscvPrivileges.USER)
+        ):
+            config = PagingParams(physical_addr_bits=56, priv_mode=priv)
+            base = {"secure": 0, "v_level0_glevel0": 5, **forced}
+            expected = dict(base)
+            present = resolve.GSTAGE_FORCING_ATTRS_SET.intersection(base)
+            try:
+                resolve._expand_gstage_forcing(expected, present, priv, mode, g_mode, vs, gleaf, gnonleaf)
+            except ValueError as exc:
+                with self.assertRaises(ValueError) as ctx:
+                    resolve.apply_gstage_leaf_nonleaf_attrs(dict(base), config, mode, g_mode, vs, gleaf, gnonleaf)
+                self.assertEqual(str(ctx.exception), str(exc))
+                continue
+            got = dict(base)
+            resolve.apply_gstage_leaf_nonleaf_attrs(got, config, mode, g_mode, vs, gleaf, gnonleaf)
+            self.assertEqual(list(got.items()), list(expected.items()))
+            self.assertEqual([type(v) for v in got.values()], [type(v) for v in expected.values()])
+        self.assertGreater(resolve._gstage_forcing_writes.cache_info().hits, 0)
+
+
+# -- table-driven helpers against their original implementations ----------------
+
+_MODES = (RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV48, RV.RiscvPagingModes.SV57, RV.RiscvPagingModes.DISABLE)
+_SIZES = (RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB, RV.RiscvPageSizes.S1GB, RV.RiscvPageSizes.S512GB)
+_PRIVS = (RV.RiscvPrivileges.SUPER, RV.RiscvPrivileges.USER)
+
+
+def _ref_pt_attrs(attr, attrs, paging_mode, final_pagesize, priv_mode):
+    map_max_levels = RV.RiscvPagingModes.max_levels(paging_mode)
+    pt_leaf_level = RV.RiscvPageSizes.pt_leaf_level(final_pagesize)
+    insignificant_value = 1
+    leaf_bit_val = 1
+    if attr in ["g", "n", "pbmt"]:
+        insignificant_value = 0
+    if attr[0] == "u":
+        if priv_mode == RV.RiscvPrivileges.SUPER:
+            insignificant_value = 0
+            leaf_bit_val = 0
+        if paging_mode == RV.RiscvPagingModes.DISABLE:
+            leaf_bit_val = 1
+    if attr[0] in ["u", "r", "w", "x", "a", "d"]:
+        for level in range(pt_leaf_level, map_max_levels):
+            attrs[f"{attr}_level{level}"] = leaf_bit_val if level == pt_leaf_level else 0
+    attr_value = attrs.get(attr)
+    if attr_value is not None and attr_value != insignificant_value:
+        attrs[f"{attr}_level{pt_leaf_level}"] = attr_value
+        return
+    nonleaf_value = attrs.get(f"{attr}_nonleaf")
+    if nonleaf_value is not None and nonleaf_value != insignificant_value:
+        if map_max_levels - pt_leaf_level <= 1:
+            raise ValueError(
+                f"'{attr}_nonleaf' selects a non-leaf level, but a {final_pagesize.name} leaf under "
+                f"{RV.RiscvPagingModes.enum_to_str(paging_mode).lower()} is the root level and has no non-leaf level above it"
+            )
+        attrs[f"{attr}_level{pt_leaf_level + 1}"] = nonleaf_value
+
+
+# -- original implementations, kept as the reference -------------------------------
+
+_REF_SINGLE_LEVEL_RE = re.compile(r"^([a-z]+)_level(\d+)$")
+_REF_VS_GLEVEL_RE = re.compile(r"^([a-z]+)_level(\d+)_glevel(\d+)$")
+
+
+def _ref_gstage_leaf_attrs_for(vs_attrs, vs_paging_mode, gstage_mode, vs_pagesize, gstage_vs_leaf_size, gstage_vs_nonleaf_size, secure=False):
+    leaf_final = gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB
+    nonleaf_final = gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB
+    seeded = dict(resolve.uwrx_bit_writes(vs_paging_mode, gstage_mode, vs_pagesize, leaf_final, nonleaf_final))
+    for base in PTE_BASES:
+        for v_level in PTE_LEVELS:
+            for g_level in PTE_LEVELS:
+                key = f"{base}_level{v_level}_glevel{g_level}"
+                if key in vs_attrs:
+                    seeded[key] = vs_attrs[key]
+    return resolve.gstage_leaf_pte_attrs(seeded, vs_pagesize, gstage_mode, secure=secure)
+
+
+def _ref_attrs_to_pt_node_levels(attrs):
+    out = {}
+    for key, val in attrs.items():
+        m = _REF_SINGLE_LEVEL_RE.match(key)
+        if m:
+            out.setdefault(int(m.group(2)), {})[m.group(1)] = val
+    return out
+
+
+def _ref_gstage_frame_pt_node_levels(attrs, vs_level):
+    out = {}
+    for key, val in attrs.items():
+        m = _REF_VS_GLEVEL_RE.match(key)
+        if m and int(m.group(2)) == vs_level:
+            out.setdefault(int(m.group(3)), {})[m.group(1)] = val
+    return out
+
+
+def _ref_gstage_leaf_pt_node_levels(vs_attrs, vs_paging_mode, gstage_mode, vs_pagesize, gstage_vs_leaf_size, gstage_vs_nonleaf_size, secure=False):
+    leaf = _ref_gstage_leaf_attrs_for(vs_attrs, vs_paging_mode, gstage_mode, vs_pagesize, gstage_vs_leaf_size, gstage_vs_nonleaf_size, secure=secure)
+    out = _ref_attrs_to_pt_node_levels(leaf)
+    g_leaf_level = RV.RiscvPageSizes.pt_leaf_level(gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB)
+    for base in PTE_BASES:
+        if base in leaf:
+            out.setdefault(g_leaf_level, {}).setdefault(base, leaf[base])
+    return out
+
+
+def _ref_pt_nodes_from_levels(levels, leaf_level):
+    return {(LEAF if level == leaf_level else level): PTNode(attrs=dict(attrs)) for level, attrs in levels.items()}
+
+
+def _ref_attach_gstage_ptgpages(pt_nodes, attrs, vs_leaf_level, gstage_nonleaf_size, max_levels=0):
+    size = gstage_nonleaf_size or RV.RiscvPageSizes.S4KB
+    preferred_size = size.preferred if isinstance(size, Choice) else size
+    preferred_g_leaf = RV.RiscvPageSizes.pt_leaf_level(preferred_size)
+    forced = set()
+    for vs in range(5):
+        matrix = _ref_gstage_frame_pt_node_levels(attrs, vs)
+        if not matrix:
+            continue
+        if max_levels == 0 and vs == vs_leaf_level:
+            leaf_bits = matrix.get(preferred_g_leaf)
+            if leaf_bits:
+                existing = pt_nodes.get(LEAF) or pt_nodes.get(vs_leaf_level)
+                attrs_at_leaf = dict(existing.attrs) if existing is not None else {}
+                attrs_at_leaf.update(leaf_bits)
+                if "u" in leaf_bits:
+                    attrs_at_leaf["_gstage_leaf_u"] = leaf_bits["u"]
+                pt_nodes[LEAF] = PTNode(
+                    page=(existing.page if existing is not None else None),
+                    attrs=attrs_at_leaf,
+                    choice=(existing.choice if existing is not None else None),
+                )
+            continue
+        if vs <= vs_leaf_level:
+            continue
+        key = vs - 1
+        existing = pt_nodes.get(key)
+        vs_attrs = dict(existing.attrs) if existing is not None else {}
+        g_nodes = {(LEAF if g_level == preferred_g_leaf and any(isinstance(value, Choice) for value in bits.values()) else g_level): PTNode(attrs=dict(bits)) for g_level, bits in matrix.items()}
+        pt_nodes[key] = PTNode(attrs=vs_attrs, page=PTGPage(pt_nodes=g_nodes, pagesize=size, identity=True))
+        forced.add(key)
+    for vs in range(vs_leaf_level, max_levels - 1):
+        if vs in forced:
+            continue
+        existing = pt_nodes.get(vs)
+        if existing is not None and existing.page is not None:
+            continue
+        vs_attrs = dict(existing.attrs) if existing is not None else {}
+        pt_nodes[vs] = PTNode(attrs=vs_attrs, page=PTGPage(pagesize=size, identity=True))
+
+
+def _canon(value):
+    """Structural, order-preserving view of pt_nodes / PTNode / PTGPage for comparison."""
+    if isinstance(value, PTNode):
+        return ("PTNode", _canon(value.page), _canon(dict(value.attrs)), _canon(value.choice))
+    if isinstance(value, PTGPage):
+        return ("PTGPage", _canon(dict(value.pt_nodes)), _canon(value.pagesize), value.identity)
+    if isinstance(value, dict):
+        return tuple(("LEAF" if k is LEAF else k, _canon(v)) for k, v in value.items())
+    if isinstance(value, Choice):
+        return ("Choice", _canon(value.preferred), value.alternatives)
+    return (type(value).__name__, value)
+
+
+def _random_attrs(rng, n_keys):
+    """A mix of level, glevel, shorthand and unrelated keys with scalar and Choice values."""
+    attrs = {}
+    for _ in range(n_keys):
+        base = rng.random_entry_in(list(PTE_BASES) + ["zz"])
+        kind = rng.random_in_range(0, 5)
+        v, g = rng.random_in_range(0, 6), rng.random_in_range(0, 6)
+        key = [f"{base}_level{v}_glevel{g}", f"{base}_level{v}", base, f"{base}_leaf_gleaf", f"{base}_level{v}_gleaf"][kind]
+        choice = rng.random_in_range(0, 6)
+        attrs[key] = None if choice == 0 else Choice(preferred=1, alternatives=(2,)) if choice == 1 else bool(choice & 1) if choice == 2 else choice - 3
+    return attrs
+
+
+def _run(fn, *args):
+    """``(attrs, error message)`` after ``fn`` mutates a copy of ``args[1]``."""
+    attrs = dict(args[1])
+    try:
+        fn(args[0], attrs, *args[2:])
+    except ValueError as exc:
+        return attrs, str(exc)
+    return attrs, None
+
+
+class TestPtAttrsEquivalence(unittest.TestCase):
+    def test_matches_reference(self):
+        bases = ("v", "a", "d", "g", "u", "x", "w", "r", "n", "pbmt")
+        values = (None, 0, 1, 2)
+        for attr, mode, size, priv, base_val, nonleaf_val in itertools.product(bases, _MODES, _SIZES, _PRIVS, values, values):
+            if mode != RV.RiscvPagingModes.DISABLE and RV.RiscvPageSizes.pt_leaf_level(size) >= RV.RiscvPagingModes.max_levels(mode):
+                continue
+            seed = {attr: base_val, f"{attr}_nonleaf": nonleaf_val, f"{attr}_level0": 7}
+            args = (attr, seed, mode, size, priv)
+            with self.subTest(attr=attr, mode=mode, size=size, priv=priv, base=base_val, nonleaf=nonleaf_val):
+                self.assertEqual(_run(resolve.pt_attrs, *args), _run(_ref_pt_attrs, *args))
+
+
+_GEOMS = [
+    (vs_mode, g_mode, vs_ps, gleaf, gnonleaf)
+    for vs_mode in (RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV57, RV.RiscvPagingModes.DISABLE)
+    for g_mode in (RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV48, RV.RiscvPagingModes.SV57)
+    for vs_ps in (RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB)
+    for gleaf in (None, RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB)
+    for gnonleaf in (None, RV.RiscvPageSizes.S1GB)
+]
+
+
+class TestGstageLevelHelpersEquivalence(unittest.TestCase):
+    def test_level_groupings_match_reference(self):
+        rng = RandNum(seed=11)
+        for _ in range(300):
+            attrs = _random_attrs(rng, rng.random_in_range(0, 60))
+            self.assertEqual(list(resolve.attrs_to_pt_node_levels(attrs).items()), list(_ref_attrs_to_pt_node_levels(attrs).items()))
+            for vs in range(6):
+                self.assertEqual(_canon(resolve.gstage_frame_pt_node_levels(attrs, vs)), _canon(_ref_gstage_frame_pt_node_levels(attrs, vs)))
+
+    def test_gstage_leaf_helpers_match_reference(self):
+        rng = RandNum(seed=12)
+        for geom in _GEOMS:
+            for _ in range(8):
+                attrs = _random_attrs(rng, rng.random_in_range(0, 40))
+                secure = rng.with_probability_of(50)
+                with self.subTest(geom=geom):
+                    self.assertEqual(_canon(resolve.gstage_leaf_attrs_for(attrs, *geom, secure=secure)), _canon(_ref_gstage_leaf_attrs_for(attrs, *geom, secure=secure)))
+                    self.assertEqual(_canon(resolve.gstage_leaf_pt_node_levels(attrs, *geom, secure=secure)), _canon(_ref_gstage_leaf_pt_node_levels(attrs, *geom, secure=secure)))
+
+    def test_pt_nodes_and_ptgpages_match_reference(self):
+        rng = RandNum(seed=13)
+        sizes = (None, RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB, Choice(preferred=RV.RiscvPageSizes.S2MB, alternatives=(RV.RiscvPageSizes.S4KB,)))
+        for _ in range(400):
+            attrs = _random_attrs(rng, rng.random_in_range(0, 60))
+            leaf_level = rng.random_in_range(0, 3)
+            max_levels = rng.random_entry_in([0, 3, 4, 5])
+            size = rng.random_entry_in(list(sizes))
+            levels = _ref_attrs_to_pt_node_levels(attrs)
+            got = resolve.pt_nodes_from_levels(levels, leaf_level)
+            ref = _ref_pt_nodes_from_levels(levels, leaf_level)
+            self.assertEqual(_canon(got), _canon(ref))
+            for node in got.values():
+                self.assertIsNot(node.attrs, levels)
+            if rng.with_probability_of(30):
+                pinned = PTNode(page=PTGPage(pagesize=RV.RiscvPageSizes.S4KB), attrs={"v": 1})
+                got[leaf_level + 1] = pinned
+                ref[leaf_level + 1] = pinned
+            resolve.attach_gstage_ptgpages(got, attrs, leaf_level, size, max_levels)
+            _ref_attach_gstage_ptgpages(ref, attrs, leaf_level, size, max_levels)
+            self.assertEqual(_canon(got), _canon(ref))
 
 
 if __name__ == "__main__":

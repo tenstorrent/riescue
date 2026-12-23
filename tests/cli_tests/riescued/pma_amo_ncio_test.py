@@ -2,35 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from pathlib import Path
 
 from tests.cli_tests.riescued.base_riescued import BaseRiescuedTest
 
 
 class PmaAmoNcioTest(BaseRiescuedTest):
     """
-    Both sides of mmap.pma.allow_amos_in_pma_ncio, run through the ISS.
+    Atomics on noncacheable memory and I/O, run through the ISS.
 
-    The two cpuconfigs differ in that one key. pma_amo_ncio.s asks for
-    pma_amo_type=arithmetic on a noncacheable and an io region either way, and branches on
-    the PMA_ALLOW_AMOS_IN_NCIO equate: with the knob on the atomics retire, with it off the
-    clamp makes them access-fault and OS_SETUP_CHECK_EXCP catches causes 7 and 5.
+    pma_amo_ncio.s asks for AMOs and reservations on a noncacheable and an io region, which
+    the tt_ncio_atomics Conf's entries can hold.
     """
 
-    CPUCONFIG_ON = "riescue/dtest_framework/tests/cpu_config_pma_amo_ncio.json"
-    CPUCONFIG_OFF = "riescue/dtest_framework/tests/cpu_config_pma_amo_ncio_off.json"
+    CPUCONFIG = "riescue/dtest_framework/tests/cpu_config_pma_amo_ncio.json"
+    CONF = str(Path(__file__).resolve().parents[3] / "riescue/dtest_framework/lib/pma/confs/tt_ncio_atomics.py")
 
     def setUp(self):
         self.testname = "riescue/dtest_framework/tests/pma_amo_ncio.s"
         super().setUp()
 
     def test_amos_allowed_in_ncio(self):
-        "allow_amos_in_pma_ncio on: NC/IO keep pmacfg[6:5] and the atomics succeed"
-        cli_args = ["--run_iss", "--needs_pma", "--cpuconfig", self.CPUCONFIG_ON]
-        self.run_riescued(testname=self.testname, cli_args=cli_args, iterations=self.iterations)
-
-    def test_amos_clamped_in_ncio(self):
-        "allow_amos_in_pma_ncio off: NC/IO clamp to AMONone and the atomics access-fault"
-        cli_args = ["--run_iss", "--needs_pma", "--cpuconfig", self.CPUCONFIG_OFF]
+        "NC/IO regions carry AMOs and reservations and the atomics succeed"
+        cli_args = ["--run_iss", "--needs_pma", "--cpuconfig", self.CPUCONFIG, "--conf", self.CONF]
         self.run_riescued(testname=self.testname, cli_args=cli_args, iterations=self.iterations)
 
 

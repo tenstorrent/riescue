@@ -4,11 +4,11 @@
 from dataclasses import dataclass
 from collections import defaultdict
 
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 from coretp import TestEnv, InstructionCatalog, Instruction
 from coretp.isa import Register
-from coretp.rv_enums import PrivilegeMode
+from coretp.rv_enums import Extension, OperandType, PrivilegeMode
 from riescue.lib.rand import RandNum
 from riescue.compliance.test_plan.memory import MemoryRegistry
 from riescue.compliance.test_plan.guest_interrupt import GuestInterruptAllocator
@@ -16,6 +16,8 @@ from riescue.dtest_framework.config import FeatMgr
 
 if TYPE_CHECKING:
     from riescue.lib.csr_manager.csr_manager_interface import CsrManagerInterface
+
+_COMPRESSED = Extension.C | Extension.ZCA | Extension.ZCB | Extension.ZCD | Extension.ZCF | Extension.ZCE | Extension.ZCMOP | Extension.ZCMP | Extension.ZCMT | Extension.ZCLSD
 
 
 class _IDTracker:
@@ -92,6 +94,13 @@ class LoweringContext:
 
             self._csr_manager = CsrManagerInterface(self.rng, feature_discovery=self.featmgr.feature)
         return self._csr_manager
+
+    def pick_candidates(self, exclude_extensions: Optional[Extension] = None, **constraints: Any) -> list[Instruction]:
+        """
+        Instructions a random pick can choose from: :meth:`InstructionCatalog.filter` minus what the actions can't lower (compressed, vector registers).
+        Plans can still name those explicitly through ``instruction_catalog.get_instruction``.
+        """
+        return self.instruction_catalog.filter(exclude_extensions=(exclude_extensions or Extension(0)) | _COMPRESSED, exclude_operand_type=OperandType.VEC, **constraints)
 
     def new_label(self) -> str:
         return self.id_tracker.new_label()

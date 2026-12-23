@@ -36,21 +36,29 @@ from __future__ import annotations
 
 import dataclasses
 from collections import deque
+from functools import cached_property, lru_cache
+from enum import Enum
+from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple, Union, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
-from riescue.dtest_framework.parser import ParsedPageMapping, ParsedRandomAddress
+from riescue.dtest_framework.config.featmanager import gstage_active
+from riescue.dtest_framework.parser import ParsedPageMapping, ParsedRandomAddress, PTE_SELECTORS, pte_key_name
+from riescue.dtest_framework.page_maps import MapStage
+from riescue.dtest_framework.lib.attr_region import NeedOwner
 from riescue.riemap import resolve
 from riescue.riemap.config import PagingParams
 from riescue.riemap.builder import PageTableBuilder
+from riescue.riemap.domains import DomainConflict, DomainPlan
 from riescue.riemap.errors import RieMapError
-from riescue.riemap.request import Choice, LEAF, AddrSpec, DerivedFrom, Mapping, MemoryRegion, OffsetFrom, Page, PTGPage, PTNode, Relation, SameAs, Space, Stage
+from riescue.riemap.request import Choice, LEAF, AddrSpec, AttrDomain, DerivedFrom, Mapping, MemoryRegion, Need, OffsetFrom, Page, PTGPage, PTNode, Relation, SameAs, Space, Span, Stage, attrs_key
 from riescue.riemap.result import AllocationResult
 
-if TYPE_CHECKING:
-    from riescue.dtest_framework.generator.generator import PmaRegionBinding
+#: Every ``ParsedPageMapping`` PBMT knob. All default to None, so "not None" is exactly
+#: "the test named it" -- what ``named_attrs`` used to answer.
+_PBMT_PPM_FIELDS = tuple(f.name for f in dataclasses.fields(ParsedPageMapping) if f.name == "pbmt" or f.name.startswith("pbmt_"))
 
 
 @dataclass
@@ -95,7 +103,9 @@ class SectionSpec:
     empty -- only ``phys`` is placed; ``skip_linker`` pages get a
     translation but no linker section (page-table-only aliases). The remaining
     fields define attribute policy: ``iscode`` (executable leaf),
-    ``always_super`` / ``always_user`` (the leaf U bit)."""
+    ``always_super`` / ``always_user`` (the leaf U bit). ``gshadow_size`` reserves that many
+    bytes of the default G space at an untranslated page's address (no mapping), so no
+    guest GPA -- a linker VMA under bare VS -- lands on its VMA."""
 
     name: str
     phys_name: str
@@ -103,16 +113,15 @@ class SectionSpec:
     phys: _Placement
     lin: _Placement
     iscode: bool = False
+    writable: bool = True
     always_super: bool = False
     always_user: bool = False
     skip_page_map: bool = False
     skip_linker: bool = False
     identity: bool = False
+    gshadow_size: int = 0
 
 
-# The shared G-stage map every VS-stage map walks through.
-GSTAGE_MAP_ID = "map_hyp"
-DEFAULT_MAP_ID = "map_os"
 # Sentinel space-name key (RiescueD-internal only) meaning "the engine's physical leaf
 # domain" (``builder.phys``). Resolved to the real object once the builder exists.
 _PHYS = "__phys"
@@ -175,6 +184,11 @@ class RecipeAddrSpec:
     relation: Optional[RecipeRelation] = None
     pinned: bool = False
     exclude: Optional[Tuple[Any, ...]] = None
+    # Page-level, not AddrSpec: the page carrying them gets Page.needs / Page.span.
+    needs: Optional[Dict[AttrDomain, Need]] = None
+    span: Optional[Span] = None
+    # The directive ``needs`` come from.
+    owner: Optional[NeedOwner] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "qualifiers", frozenset(self.qualifiers))
@@ -205,6 +219,9 @@ _BASE_ATTRS = (*resolve.LEVEL_TYPES, "secure", "modify_pt")
 # the concrete {base}_level{vs}_glevel{g} PTE key (skipping None-valued forms).
 _GSTAGE_FORCING_ATTRS = tuple(resolve.GSTAGE_LEAF_NONLEAF_ATTRS)
 
+# Single-/VS-stage per-level PTE forcing keys ({base}_level{n}).
+_LEVEL_ATTRS = tuple(f"{base}_level{lvl}" for base in resolve.LEVEL_TYPES for lvl in resolve.LEVELS)
+
 
 # -- recipes: RiescueD-owned, string-id-keyed intermediate description --------------
 #
@@ -234,8 +251,8 @@ class _PageReq:
     # same concrete ``{base}_level{vs}_glevel{g}`` keys. ``attrs`` cannot answer that question:
     # ``ParsedPageMapping`` hard-defaults the v/g/n/pbmt g-stage knobs (unlike the a/d/r/w/x/u
     # ones beside them, which are ``Optional[...] = None``), so every page carries all four
-    # whether or not the test named them. Both feed the g-stage identity, but differently: the
-    # full ``attrs`` is the DEFAULT matrix the walker seeds every identity from, while only a
+    # whether or not the test named them. Both feed the synthesized g-stage frame translations,
+    # but differently: the full ``attrs`` is the DEFAULT matrix the walker seeds each from, while only a
     # real force belongs on a ``PTGPage``, because a PTGPage is a coloring-visible demand for a
     # frame of one's own (see :func:`_vs_gstage_pt_nodes`).
     gstage_forced_attrs: Dict[str, Any] = field(default_factory=dict)
@@ -255,6 +272,20 @@ class _PageReq:
     # ``modify_leaf_pt`` the walk translating this page's own GPA (the final g-stage walk).
     modify_nonleaf_pt: bool = False
     modify_leaf_pt: bool = False
+    # Two-stage only. ``gpa`` is the GPA spec of a GPA owner; a relation target is a
+    # page id (that page's GPA in the same G map) or an ``addr::`` window (its GPA window).
+    # ``copy_of`` names the primary a same-page copy shares its GPA with; ``gpa_share`` is the
+    # ``guest_phys_name`` every declarer of which shares one GPA.
+    gpa: Optional[RecipeAddrSpec] = None
+    # Bytes the owner's GPA reserves from its base, as ``pa_reserve_size`` does for its HPA: a
+    # multi-page section's GPA window, so its pages' GPAs (and an alias section's) fall inside it.
+    gpa_reserve_size: Optional[int] = None
+    copy_of: Optional[str] = None
+    gpa_share: Optional[str] = None
+    # ``pma_*`` / ``pmp_*``: what each frame holding this page's PTEs needs, keyed
+    # ``(level, None)`` (own walk), ``(None, glevel)`` (g-stage walk of its GPA, or the own
+    # walk of a bare-VS page) or ``(level, glevel)`` (g-stage walk of its level-``level`` VS frame).
+    pte_needs: Dict[Tuple[Optional[int], Optional[int]], "_FrameNeed"] = field(default_factory=dict)
 
 
 @dataclass
@@ -269,6 +300,46 @@ class _AddrReq:
     # the untranslated members of a mapped section block, whose layout the block's linear
     # cursor -- not its physical one -- defines. See :func:`_rewrite_pa_relation`.
     anchor_va: bool = False
+    #: The G map a ``type=guest_physical`` address is drawn in (None: the physical / runtime-map domain).
+    space_name: Optional[str] = None
+
+
+@dataclass
+class _BareAddrFacts:
+    """Per-name page-mapping facts the bare ``addr::`` recipes need."""
+
+    #: Bytes each name's window must own for its followers.
+    window_need: Dict[str, int] = field(default_factory=dict)
+    #: Widest ``modify_nonleaf_pt`` VS leaf-table span anchored at each lin_name.
+    nonleaf_span: Dict[str, int] = field(default_factory=dict)
+    #: Phys names a secure mapping roots at.
+    secure_phys: Set[str] = field(default_factory=set)
+
+    def widen(self, name: str, size: int) -> None:
+        """Grow ``name``'s window need to at least ``size``."""
+        if size > self.window_need.get(name, 0):
+            self.window_need[name] = size
+
+
+class _RoleKind(Enum):
+    """What a synthesized page is: see :func:`_derived_label`."""
+
+    FRAME = "frame"
+    WINDOW = "window"
+    DST = "dst"
+    GPA = "gpa"
+    ROOT = "root"  #: a pinned root frame; RieMap names the roots it binds itself
+
+
+@dataclass(frozen=True)
+class _DerivedRole:
+    """What a page RiescueD synthesizes for another declaration is for, to name it in failures."""
+
+    kind: _RoleKind
+    owner: str  #: the owning request id, or the map name of a ROOT
+    level: Optional[int] = None
+    vs: bool = False  #: a frame of a VS-stage table
+    backing: bool = False  #: the host-physical page backing the derived page
 
 
 @dataclass
@@ -282,6 +353,15 @@ class _RawPageSpec:
     addr: RecipeAddrSpec
     reserve_size: Optional[int] = None
     reserve_granule: Optional[int] = None
+    role: Optional[_DerivedRole] = None
+
+
+@dataclass(frozen=True)
+class _FrameNeed:
+    """What one page-table frame needs from the attribute domains, and the directive asking."""
+
+    needs: Dict[AttrDomain, Need]
+    owner: NeedOwner
 
 
 @dataclass
@@ -301,6 +381,27 @@ class _RawMapping:
     # Page objects in _materialize and folded into ``pt_nodes`` (so the level owns its
     # whole subtree, and -- for modify_pt -- a declared window addresses its frame).
     pt_node_frames: Dict[Any, str] = field(default_factory=dict)
+    # The directive behind each node's ``needs``, keyed ``(pt_nodes key, PTGPage.pt_nodes key or None)``.
+    need_owners: Dict[Tuple[Any, Any], NeedOwner] = field(default_factory=dict)
+
+
+class _MappingList(List[_RawMapping]):
+    """Recipe mappings in emission order, indexed by source id."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._by_src: Dict[str, _RawMapping] = {}
+
+    def append(self, mapping: _RawMapping) -> None:
+        super().append(mapping)
+        self._by_src.setdefault(mapping.src_id, mapping)
+
+    def by_src(self, src_id: str) -> _RawMapping:
+        """The first mapping declared from ``src_id``."""
+        return self._by_src[src_id]
+
+    def find(self, src_id: str) -> Optional[_RawMapping]:
+        return self._by_src.get(src_id)
 
 
 @dataclass
@@ -314,13 +415,11 @@ class Translation:
     its own symbol name from these maps rather than from a string id.
     """
 
-    # Space -> the RiescueD map name it was declared for (map_os, map_hyp, a user map).
+    # Space -> the RiescueD map name it was declared for (runtime, G or user map).
     space_names: Dict[Space, str] = field(default_factory=dict)
-    # Every in_pma MemoryRegion the translator declared, mapped to its PmaInfo + read-back
-    # provenance (see generator.PmaRegionBinding). A custom_region MemoryRegion carries no
-    # PmaInfo and is absent here -- its base is fixed and its PMA setup is the consumer's
-    # own responsibility.
-    region_pma: "Dict[MemoryRegion, PmaRegionBinding]" = field(default_factory=dict)
+    # Every page, PTNode and ``(space, g-level or None)`` root that declares needs -> the directive
+    # asking; the keys ``AllocationResult.domain_regions`` lists as members.
+    need_owners: Dict[Any, NeedOwner] = field(default_factory=dict)
     # VA/source Page -> (lin_name, phys_name) it stands for.
     page_names: Dict[Page, Tuple[str, str]] = field(default_factory=dict)
     # VA/source Page -> (map name it was built for, the parsed mapping it came from).
@@ -335,18 +434,22 @@ class Translation:
     # ``random_addrs`` + ``pool.sections`` from the result.
     sections: List[Tuple["SectionSpec", Page, bool]] = field(default_factory=list)
     # Every materialized Page (mapped or bare, source or synthetic destination) whose
-    # AddrSpec constrains it to a MemoryRegion -- covers pages ``page_names``/``addr_names``
-    # never name (a mapping's destination/HPA page). ``result.address(page)`` resolves any
-    # of these regardless of role, since the builder's ``addresses`` dict covers every page.
+    # AddrSpec constrains it to a custom_region MemoryRegion.
     page_regions: Dict[Page, MemoryRegion] = field(default_factory=dict)
     # modify_pt PT-node read-back windows: the source (VA) Page a ``modify_pt`` mapping
     # was built from -> list of ``(level, window_va_page, frame_page)``. RiescueD walks
     # the source VA in its space, and for each level emits ``{lin}__pt_level{level}`` =
-    # ``window_va + (pte_addr - frame_base)`` (a writable VA aliasing that level's PTE
-    # slot) plus ``{lin}__pt_level{level}__phys`` = ``pte_addr``. The window is an ordinary
+    # ``window_va + (pte_addr - frame_addr)`` (a writable VA aliasing that level's PTE
+    # slot) plus ``{lin}__pt_level{level}__phys`` = the slot's backing HPA and, for a VS
+    # map, ``{lin}__pt_level{level}__gpa`` = ``pte_addr``. The window is an ordinary
     # leaf mapping whose destination IS the pinned PT-node frame, so a runtime ld/sd
     # through it reads/writes the live page-table entry.
     pt_windows: Dict[Page, List[Tuple[int, Page, Page]]] = field(default_factory=dict)
+    # Two-stage source Page (VS or bare-VS, incl. section pages) -> the Page holding its GPA
+    # (the source itself under a bare VS-stage) and the Page holding its HPA. A single-stage
+    # page is absent: ``address_of`` already gives its PA.
+    page_gpa: Dict[Page, Page] = field(default_factory=dict)
+    page_hpa: Dict[Page, Page] = field(default_factory=dict)
 
 
 class PageTableRequestBuilder:
@@ -358,38 +461,38 @@ class PageTableRequestBuilder:
     itself; it reads the resolved fields and emits constraints.
     """
 
-    def __init__(self, pool, featmgr, rng=None, pma_region_bindings: "Optional[Dict[int, PmaRegionBinding]]" = None):
+    def __init__(self, pool, featmgr, rng=None):
         self.pool = pool
         self.featmgr = featmgr
         self.rng = rng
         self.pbmt_rng = RandNum(seed=rng.get_seed() ^ 0x50424D54) if rng is not None else None
-        self.twostage = featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE
-        # Explicit read-back provenance for pre-allocated in_pma PmaInfo objects, keyed by
-        # id(PmaInfo) -- see generator.PmaRegionBinding. A caller (generator.py) that ran
-        # the pre-allocation pass hands this in so _build_regions never has to re-derive
-        # "is this new/reused/shared/decoy" heuristically. None (direct/standalone
-        # construction, e.g. unit tests) means every region defaults to registering once.
-        self.pma_region_bindings: "Dict[int, PmaRegionBinding]" = pma_region_bindings or {}
+        self.twostage = gstage_active(featmgr)
+        self.virtualized = featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED
+        # ``addr::`` window id -> (and_mask, size) of its GPA window, for every window a GPA spec names.
+        self.gpa_windows: Dict[str, Tuple[int, int]] = {}
+        # Primary map of every section and of a mapping that names none.
+        self.runtime_map = pool.runtime_map().name
+        # VS map -> the G map it walks through (two-stage only).
+        self.gmap_of: Dict[str, str] = {}
+        # The HS satp mirror of the runtime map (two-stage only).
+        self.hs_map: Optional[str] = None
 
         # -- built up by build() --
         self.spaces_by_name: Dict[str, Space] = {}
         self.regions_by_id: Dict[str, MemoryRegion] = {}
         self.regions: List[MemoryRegion] = []
-        # MemoryRegion -> its read-back binding (PmaInfo + register_on_readback), one per
-        # in_pma region _build_regions declared; a custom_region carries no PmaInfo and is
-        # absent here (see Translation.region_pma).
-        self.region_pma: "Dict[MemoryRegion, PmaRegionBinding]" = {}
-        # region_id -> True for a region whose PmaInfo is an adopted randomized decoy (see
-        # _build_regions): the three in_pma AddrSpec(region=...) sites use this to disable
-        # the exclusion set for that draw (a decoy IS one of the excluded windows, so a
-        # member placed inside it must not exclude itself).
-        self.decoy_region_ids: set = set()
+        # Final declarations with needs (roots RiescueD declares itself) -> the directive asking,
+        # and the same for a space's own root, keyed (space name, g-level or None).
+        self.need_owners: Dict[Any, NeedOwner] = {}
+        self.root_need_owners: Dict[Tuple[str, Optional[int]], NeedOwner] = {}
         # random_addr name -> the memory-map range name its custom_region= spec resolved to. A spec may
         # be a tag matching several ranges, so the choice is per address and has to be remembered.
         self._custom_region_choices: Dict[str, str] = {}
         self.reserved_spans: List[Tuple[RV.AddressType, int, int]] = []
         self.page_reqs_by_map: Dict[str, List[_PageReq]] = {}
         self.address_reqs: List[_AddrReq] = []
+        # Unmapped G-space reservations over untranslated sections (SectionSpec.gshadow_size).
+        self.gshadow_specs: Dict[str, "_RawPageSpec"] = {}
         # Page-request ids that are identity-mapped (VA == PA): identity sections. The
         # recipe -> Page conversion pins each one's destination ``SameAs`` it, which is
         # how the builder recognizes identity -- there is no identity flag on the request.
@@ -404,7 +507,7 @@ class PageTableRequestBuilder:
         self.sections_raw: List[Tuple["SectionSpec", str, bool]] = []
         # Lazily-built classification of page-owned addr names (see _page_addr_domains):
         # name -> (domain, owner_page_id) where domain is "lin" or "phys" and owner_page_id
-        # is the name's owning map_os page recipe id.
+        # is the name's owning runtime-map page recipe id.
         self._page_addr_domain_cache: "Dict[str, Tuple[str, str]] | None" = None
         # Lazily-built page-id -> owning-map paging-mode / _PageReq maps, used to resolve a
         # page's PA/destination slot id at recipe-build time (mirrors build_page_tables).
@@ -416,7 +519,7 @@ class PageTableRequestBuilder:
     def build(self) -> "PageTableRequestBuilder":
         """Produce the full recipe set for the parsed test (returns self for chaining).
 
-        Covers paging config, VS/single + shared identity G-stage spaces
+        Covers paging config, VS/single + G-stage spaces
         (incl. private maps), page requests (fixed/free VA+PA, pagesize, g-stage
         page sizes, base attrs), aliases (SameAs on PA), bare address requests
         (fixed/free with masks/bits/secure/mmio qualifiers), and reserved spans.
@@ -425,9 +528,8 @@ class PageTableRequestBuilder:
         ``parent + offset`` in both spaces), derived random addresses -- buddies
         (OffsetFrom(+size)), fully-deterministic derivations (DerivedFrom), and
         partial-select derivations (DerivedFrom with ``random_mask`` -- selected bits
-        pinned to the source, unselected bits drawn free) -- in_pma addresses (a
-        floating tagged MemoryRegion per PMA region, the address constrained
-        ``in_region``), and custom_region addresses -- both bare and *page* VA/PA (a
+        pinned to the source, unselected bits drawn free) -- ``pma_*`` / ``pmp_*`` addresses
+        (``Page.needs``: RieMap picks the region), and custom_region addresses -- both bare and *page* VA/PA (a
         fixed MemoryRegion per resolved memory-map range, named or tagged, the physical
         address/PA constrained ``in_region``). A linear custom_region stays a no-op (it
         constrains only physical draws).
@@ -438,7 +540,6 @@ class PageTableRequestBuilder:
         VA under a paging-disabled configuration when it runs the solver.
         """
         self._build_spaces()
-        self._build_regions()
         self._build_custom_regions()
         self._build_page_requests()
         self._build_section_requests()
@@ -449,7 +550,7 @@ class PageTableRequestBuilder:
 
     # -- config --------------------------------------------------------------
 
-    def _space_env(self) -> dict:
+    def _space_env(self) -> Dict[str, Any]:
         """Per-space paging environment copied off FeatMgr for each space.
 
         ``secure_pt_probability`` is gated on secure mode HERE, not in riemap: riemap owns
@@ -467,118 +568,125 @@ class PageTableRequestBuilder:
     # -- spaces --------------------------------------------------------------
 
     def _map_names(self) -> List[str]:
-        """Every VS/single map the parse references: map_os, user ``;#page_map`` s,
-        and any map a mapping joins via ``page_maps=[...]``."""
-        names = {DEFAULT_MAP_ID}
-        names.update(self.pool.get_parsed_page_maps().keys())
-        for ppm in self.pool.get_parsed_page_mappings().values():
-            names.update(ppm.page_maps)
-        return [DEFAULT_MAP_ID, *sorted(n for n in names if n != DEFAULT_MAP_ID)]
+        """Every first-stage (VS/single) map: the runtime map, then the rest by name."""
+        return self.pool.first_stage_map_names()
 
     def _paging_mode_for_map(self, map_name: str) -> RV.RiscvPagingModes:
-        """A user ``;#page_map(name=…, mode=sv48)`` picks its own mode; everything
-        else inherits the test's paging mode (generator add_page_maps)."""
-        parsed = self.pool.get_parsed_page_maps().get(map_name)
-        if parsed is not None and parsed.mode != "testmode":
-            return RV.RiscvPagingModes[parsed.mode.upper()]
-        return self.featmgr.paging_mode
+        return self.pool.get_page_map(map_name).paging_mode
+
+    def _g_mode_for_map(self, map_name: str) -> RV.RiscvPagingModes:
+        """Paging mode of the G map ``map_name`` walks through (``paging_g_mode`` when single-stage)."""
+        gmap = self.gmap_of.get(map_name)
+        return self._paging_mode_for_map(gmap) if gmap is not None else self.featmgr.paging_g_mode
+
+    def _check_gpa_width(self, what: str, gpa: int, map_name: str) -> None:
+        """Reject a fixed GPA wider than the input of the G map ``map_name`` walks through."""
+        g_mode = self._g_mode_for_map(map_name)
+        bits = resolve.gpa_draw_bits(g_mode)
+        if gpa >> bits:
+            raise ValueError(f"{what} fixes GPA 0x{gpa:x}, wider than the {bits}-bit GPA space of the {g_mode.name.lower()} G-stage")
 
     def _build_spaces(self) -> None:
         """Declare the mapping-engine spaces RiescueD needs.
 
-        Every RiescueD map (map_os + user ``;#page_map`` s) is one VA space, explicitly
-        ``Stage.VS`` when the test is two-stage (it walks into the shared G-stage space)
-        or ``Stage.SINGLE`` otherwise. When the test is two-stage there is one shared
-        G-stage space ``map_hyp`` (``Stage.G``): identity-mapped when the VS stage is
-        enabled (RiescueD's identity G-stage, GPA == HPA == PA), or a non-identity
-        G-stage source when the VS stage is bare (the guest walks hgatp directly,
-        GPA -> HPA). The engine's own physical leaf domain (``builder.phys``) is where
-        single-stage / bare-VS PA/HPA pages live; RiescueD mints no leaf space of its own.
+        Every first-stage map is one VA space, ``Stage.VS`` when the test is two-stage (it
+        walks into its bound G map) or ``Stage.SINGLE`` otherwise. When two-stage, every G map
+        is a ``Stage.G`` space mapping GPAs to independently drawn HPAs: the VS tree's GPAs, or
+        the guest's own addresses when the VS stage is bare (the guest walks hgatp directly).
+        The engine's own physical
+        leaf domain (``builder.phys``) is where single-stage / bare-VS PA/HPA pages live;
+        RiescueD mints no leaf space of its own.
         """
         env = self._space_env()
         vs_stage = Stage.VS if self.twostage else Stage.SINGLE
         for map_name in self._map_names():
-            self.spaces_by_name[map_name] = Space(paging_mode=self._paging_mode_for_map(map_name), stage=vs_stage, **env)
+            info = self.pool.get_page_map(map_name)
+            self.spaces_by_name[map_name] = Space(paging_mode=info.paging_mode, stage=vs_stage, **env)
             self.page_reqs_by_map[map_name] = []
+            if self.twostage:
+                assert info.gstage is not None, f"two-stage map {map_name} has no G map"
+                self.gmap_of[map_name] = info.gstage
         if self.twostage:
-            # One shared G-stage space walked by every VS map. When VS is enabled the VA -> GPA
-            # mappings into it are identity mappings (RiescueD's identity G-stage, GPA == HPA);
-            # when VS is bare it is itself a plain G-stage source (GPA -> HPA). Identity is
-            # declared per mapping (see _emit_page_mapping), not on the space.
-            self.spaces_by_name[GSTAGE_MAP_ID] = Space(paging_mode=self.featmgr.paging_g_mode, stage=Stage.G, **env)
-            self.page_reqs_by_map[GSTAGE_MAP_ID] = []
+            # Identity is declared per mapping (see _emit_page_mapping), not on the space.
+            for info in self.pool.get_page_maps().values():
+                if info.stage is MapStage.G:
+                    self.spaces_by_name[info.name] = Space(paging_mode=info.paging_mode, stage=Stage.G, **env)
+                    self.page_reqs_by_map[info.name] = []
+            hs = self.pool.hs_map()
+            if hs is not None:
+                # Under a bare VS stage a U-mode guest must not force u=1 on the HS tree.
+                hs_env = env if self._paging_mode_for_map(self.runtime_map) != RV.RiscvPagingModes.DISABLE else dict(env, priv_mode=RV.RiscvPrivileges.SUPER)
+                self.spaces_by_name[hs.name] = Space(paging_mode=hs.paging_mode, stage=Stage.SINGLE, **hs_env)
+                self.hs_map = hs.name
 
-    # -- PMA regions ---------------------------------------------------------
+    # -- Attribute regions ---------------------------------------------------
 
-    def _build_regions(self) -> None:
-        """Declare each PMA selected by an ``in_pma`` address.
+    @staticmethod
+    def _need_owner(parsed: ParsedRandomAddress) -> NeedOwner:
+        return NeedOwner(name=parsed.name, source=f";#random_addr({parsed.name})", addr=parsed.name)
 
-        New PMAs are floating NAPOT regions that RieMap places. Existing PMAs are
-        fixed regions at their programmed base. In both cases every member carries
-        an explicit region constraint; matching attributes alone do not constrain
-        an address draw to the PMA's range.
+    def _member_spec(self, parsed: ParsedRandomAddress) -> RecipeAddrSpec:
+        """Spec of an address RieMap places inside the region its needs resolve to, aligned as its ``and_mask`` asks."""
+        mask = parsed.and_mask
+        align = (mask & -mask) if mask else 1
+        qualifiers = {RV.AddressQualifiers.ADDRESS_MMIO} if parsed.io else set()
+        return RecipeAddrSpec(and_mask=~(align - 1) & 0xFFFFFFFFFFFFFFFF, bits=parsed.addr_bits, qualifiers=qualifiers, needs=parsed.needs, owner=self._need_owner(parsed))
+
+    def _need_spec(self, name: str) -> Optional[RecipeAddrSpec]:
+        """Spec of the ``pma_*`` / ``pmp_*`` address ``name`` without an exact size, else None."""
+        if not self.pool.parsed_random_addr_exists(addr_name=name):
+            return None
+        parsed = self.pool.get_parsed_addr(name)
+        if not parsed.needs or self._is_exact(parsed):
+            return None
+        return self._member_spec(parsed)
+
+    @staticmethod
+    def _is_exact(parsed: ParsedRandomAddress) -> bool:
+        return any(need.exact_size is not None for need in parsed.needs.values())
+
+    def _needs_spec(self, parsed: ParsedRandomAddress, pagesize: int = 0x1000, lin: Optional[ParsedRandomAddress] = None, shared: int = 0x1000) -> RecipeAddrSpec:
+        """PA spec of an exact-size address: a page-aligned draw whose ``span`` lies in the region of every need.
+
+        The address's ``and_mask`` / ``or_mask`` constrain the span's start; the page draw (``pagesize``)
+        takes their bits at and above it. The span offset also lands in ``lin``'s VA, so ``lin``'s mask
+        bits below ``shared`` (the bytes VA and PA offsets agree on) constrain it too, and ``lin``'s
+        ``size`` bytes from the VA stay in the page. A default
+        ``and_mask`` aligns the span naturally (at most 4 KiB).
         """
-        # Deferred import: generator.py imports this module at top level, so importing it
-        # back here at module scope would cycle.
-        from riescue.dtest_framework.generator.generator import PmaRegionBinding
+        full = 0xFFFFFFFFFFFFFFFF
+        and_mask = parsed.and_mask if parsed.and_mask is not None else full
+        or_mask = parsed.or_mask or 0
+        page_and, page_or = and_mask | (pagesize - 1), or_mask & ~(pagesize - 1)
+        extent = None
+        if lin is not None:
+            # lin's size from the moved VA stays in the page (a lin wider than it pins the offset to 0)
+            extent = min(lin.size, shared)
+            lin_and = lin.and_mask if lin.and_mask is not None else full
+            lin_or = lin.or_mask or 0
+            and_mask &= lin_and | ~(shared - 1) & full
+            or_mask |= lin_or & (shared - 1)
+        align = min(1 << max(parsed.size - 1, 0).bit_length(), 0x1000) if and_mask == full else 1
+        qualifiers = {RV.AddressQualifiers.ADDRESS_MMIO} if parsed.io else set()
+        return RecipeAddrSpec(
+            and_mask=page_and,
+            or_mask=page_or,
+            bits=parsed.addr_bits if parsed.addr_bits is not None else self._default_addr_bits(True),
+            qualifiers=qualifiers,
+            needs=parsed.needs,
+            owner=self._need_owner(parsed),
+            span=Span(size=parsed.size, align=align, and_mask=None if and_mask == full else and_mask, or_mask=or_mask, extent=extent),
+        )
 
-        mapped_spans: Dict[str, int] = {}
-        for ppm in self.pool.get_parsed_page_mappings().values():
-            pagesize = ppm.final_pagesize or RV.RiscvPageSizes.S4KB
-            phys_name = self._phys_name(ppm.lin_name, ppm)
-            mapped_spans[phys_name] = max(
-                mapped_spans.get(phys_name, 0),
-                RV.RiscvPageSizes.memory(pagesize),
-            )
-
-        region_members: Dict[Any, List[Any]] = {}
-        for parsed in self.pool.get_parsed_addrs().values():
-            region_id = self._pma_region_of(parsed.name)
-            if region_id is not None:
-                region_members.setdefault(region_id, []).append(parsed)
-
-        seen: set = set()
-        for _name, parsed in self.pool.get_parsed_addrs().items():
-            region_id = self._pma_region_of(parsed.name)
-            if region_id is None or region_id in seen:
-                continue
-            seen.add(region_id)
-            pma_info = parsed.pma_info
-            member_span = sum(max(member.size or 0x1000, mapped_spans.get(member.name, 0)) for member in region_members[region_id])
-            floating = bool(pma_info.pma_name and pma_info.pma_name.startswith("pma_") and pma_info.pma_address == 0)
-            if floating:
-                requested_size = max(pma_info.pma_size, member_span)
-                size = 1 << max(12, (requested_size - 1).bit_length())
-                align = size
-                base = None
-            else:
-                size = pma_info.pma_size
-                align = 0x1000
-                base = pma_info.pma_address
-            # ADDRESS_MMIO is an AddrGen claim about the platform memory map, not a
-            # pmacfg attribute. It applies only when anchoring a new floating
-            # region from the page's random_addr.io flag; fixed/adopted windows
-            # (including io-typed decoys) place by geometry alone. Never derive it
-            # from pma_memory_type -- that type may legally overlay any PA range.
-            members = region_members[region_id]
-            qualifiers = {RV.AddressQualifiers.ADDRESS_MMIO} if floating and any(member.io for member in members) else set()
-            region = MemoryRegion(
-                size=size,
-                align=align,
-                base=base,
-                qualifiers=qualifiers,
-            )
-            self.regions_by_id[region_id] = region
-            self.regions.append(region)
-            binding = self.pma_region_bindings.get(id(pma_info))
-            if binding is None:
-                # Standalone construction (no generator provenance map): default to
-                # registering once, the safe choice for a caller that has no other
-                # bookkeeping tracking this PmaInfo.
-                binding = PmaRegionBinding(info=pma_info, register_on_readback=True)
-            self.region_pma[region] = binding
-            if pma_info.pma_randomized:
-                self.decoy_region_ids.add(region_id)
+    def _mapped_needs_spec(self, lin_name: str, phys_name: str, ppm: ParsedPageMapping) -> RecipeAddrSpec:
+        """:meth:`_needs_spec` of a mapped page: the span offset also moves ``lin_name``'s VA."""
+        leaf = RV.RiscvPageSizes.memory(ppm.final_pagesize or RV.RiscvPageSizes.S4KB)
+        gleaf = RV.RiscvPageSizes.memory(ppm.gstage_vs_leaf_final_pagesize) if self.twostage and ppm.gstage_vs_leaf_final_pagesize else leaf
+        shared = min(leaf, gleaf)
+        lin = self.pool.get_parsed_addr(lin_name) if self.pool.parsed_random_addr_exists(addr_name=lin_name) else None
+        if lin is not None and (lin.or_mask or 0) & (leaf - 1) & ~(shared - 1):
+            raise ValueError(f"random_addr {lin_name}: or_mask=0x{lin.or_mask:x} sets bits between the 0x{shared:x} bytes {phys_name}'s span offset moves and its 0x{leaf:x} page")
+        return self._needs_spec(self.pool.get_parsed_addr(phys_name), max(leaf, gleaf), lin, shared)
 
     def _build_custom_regions(self) -> None:
         """One fixed tagged MemoryRegion per memory-map range a ``custom_region`` resolves to.
@@ -625,40 +733,15 @@ class PageTableRequestBuilder:
     def _custom_region_id(region_name: str) -> str:
         return f"custom::{region_name}"
 
-    def _pma_region_of(self, name: str) -> "str | None":
-        """The PMA region id an ``in_pma`` address must be placed in."""
-        if not self.pool.parsed_random_addr_exists(addr_name=name):
-            return None
-        parsed = self.pool.get_parsed_addr(name)
-        if not parsed.in_pma or parsed.pma_info is None:
-            return None
-        region = parsed.pma_info
-        if region.pma_name:
-            return region.pma_name
-        return f"pma@{id(region)}"
-
-    def _in_pma_addr_spec(self, region_id: str) -> RecipeAddrSpec:
-        """``AddrSpec`` for an address placed inside PMA region ``region_id``.
-
-        A region adopted from ``pool.pma_random_exclusions`` (a decoy) IS one of the
-        builder's declared exclusion windows; a member drawn inside it would otherwise
-        veto its own placement, so the draw must not carry the exclusion set at all
-        (``exclude=()``). Every other region (new floating PMA, reused hint, or a
-        custom_region -- which never reaches here) keeps the default ``exclude=None``,
-        i.e. the builder's normal exclusion set still applies to that draw.
-        """
-        exclude = () if region_id in self.decoy_region_ids else None
-        return RecipeAddrSpec(region=self.regions_by_id[region_id], exclude=exclude)
-
     # -- section pages -------------------------------------------------------
 
     def _build_section_requests(self) -> None:
         """Turn RiescueD's section layout (``pool.section_specs``) into recipes.
 
         Each section page is one page recipe (joining the same emission machinery as
-        an ordinary page mapping). A mapped page joins every VS/single map (map_os
-        primary + a SameAs copy per other map; g-stage is derived by the identity
-        emitter, so sections are not added to the G map). A ``skip_page_map`` page
+        an ordinary page mapping). A mapped page joins every VS/single map (runtime-map
+        primary + a SameAs copy per other map; each page's GPA and G leaf are emitted with
+        its VS mapping, so sections are not added to the G map). A ``skip_page_map`` page
         (M-mode runtime/CSR pages) needs no translation -- it becomes a bare page
         recipe in the physical domain (a linker section only, no leaf PTE).
         Contiguity is expressed as ``OffsetFrom`` an anchor section; a fixed address
@@ -668,12 +751,20 @@ class PageTableRequestBuilder:
             return
         by_name = {s.name: s for s in specs}
         maps = self._map_names()
+        # A page_mapping fixing both the physical page and the GPA of a fixed MMIO section
+        # (``--map_imsic_pages`` / ``--map_aclint_pages``) maps the same VA, so the section
+        # takes that GPA too.
+        fixed_gpas = {
+            int(ppm.phys_addr, 0) & ~0xFFF: ppm.guest_phys_addr & ~0xFFF
+            for ppm in self.pool.get_parsed_page_mappings().values()
+            if ppm.guest_phys_addr is not None and ppm.phys_addr_specified and not ppm.lin_addr_specified and ppm.lin_addr_link is None
+        }
 
         def anchor_id(section_name: str) -> str:
             anchor = by_name.get(section_name)
             if anchor is not None and anchor.skip_page_map:
                 return f"secaddr::{section_name}"
-            return f"sec::{section_name}::{DEFAULT_MAP_ID}"
+            return f"sec::{section_name}::{self.runtime_map}"
 
         def side_spec(pl: "_Placement", dram: bool) -> RecipeAddrSpec:
             if pl.exact is not None:
@@ -696,14 +787,19 @@ class PageTableRequestBuilder:
                 anchor_va = spec.phys.anchor is not None and (anchor is None or not anchor.skip_page_map)
                 self.address_reqs.append(_AddrReq(request_id=req_id, addr_type=RV.AddressType.PHYSICAL, size=spec.size, addr=side_spec(spec.phys, dram=True), anchor_va=anchor_va))
                 self.sections_raw.append((spec, req_id, False))
+                if spec.gshadow_size:
+                    self._add_gshadow(req_id, spec)
                 continue
-            primary_id = f"sec::{spec.name}::{DEFAULT_MAP_ID}"
+            primary_id = f"sec::{spec.name}::{self.runtime_map}"
             pa = side_spec(spec.phys, dram=True)
-            # A section's declared size can exceed one page: the C-section anchor owns a
-            # whole contiguous region (e.g. c_stack = 400 pages) that its OffsetFrom
+            # A section's declared size can exceed one page: a multi-page anchor owns a
+            # whole contiguous region (e.g. link_text = 512 pages) that its OffsetFrom
             # followers land inside. Reserve that full span up-front so no unrelated free
             # draw can slip into the region before the followers force-place into it.
             reserve = spec.size if spec.size > RV.RiscvPageSizes.memory(RV.RiscvPageSizes.S4KB) else None
+            if spec.identity and self.twostage and spec.phys.exact is not None and self._paging_mode_for_map(self.runtime_map) == RV.RiscvPagingModes.DISABLE:
+                # Under a bare VS-stage the fixed address is the section's GPA too.
+                self._check_gpa_width(f"section {spec.name}", spec.phys.exact, self.runtime_map)
             if spec.identity:
                 # Identity map (VA == PA): give the page only its physical spec and record
                 # it as identity. The recipe -> Page conversion pins its destination
@@ -716,11 +812,22 @@ class PageTableRequestBuilder:
             else:
                 va = side_spec(spec.lin, dram=False)
                 primary = _PageReq(page_id=primary_id, pagesize=RV.RiscvPageSizes.S4KB, attrs=attrs, va=va, pa=pa, va_reserve_size=reserve, pa_reserve_size=reserve)
-            self.page_reqs_by_map.setdefault(DEFAULT_MAP_ID, []).append(primary)
+            if self.twostage:
+                # Contiguous in GPA with a mapped anchor, as in VA/PA; anything else draws freely.
+                anchor = spec.phys.anchor
+                mapped_anchor = anchor is not None and not spec.identity and not (anchor in by_name and by_name[anchor].skip_page_map)
+                if mapped_anchor:
+                    primary.gpa = RecipeAddrSpec(relation=RecipeOffsetFrom(anchor_id(anchor), spec.phys.offset))
+                elif spec.identity and spec.phys.exact is not None and spec.phys.exact & ~0xFFF in fixed_gpas:
+                    primary.gpa = RecipeAddrSpec(exact=fixed_gpas[spec.phys.exact & ~0xFFF])
+                else:
+                    primary.gpa = RecipeAddrSpec()
+                primary.gpa_reserve_size = reserve
+            self.page_reqs_by_map.setdefault(self.runtime_map, []).append(primary)
             self.names_by_id[primary_id] = (spec.name, spec.phys_name)
             self.sections_raw.append((spec, primary_id, True))
             for map_name in maps:
-                if map_name == DEFAULT_MAP_ID:
+                if map_name == self.runtime_map:
                     continue
                 copy_id = f"sec::{spec.name}::{map_name}"
                 copy = _PageReq(
@@ -729,9 +836,24 @@ class PageTableRequestBuilder:
                     attrs=attrs,
                     va=RecipeAddrSpec(relation=RecipeSameAs(primary_id)),
                     pa=RecipeAddrSpec(relation=RecipeSameAs(primary_id)),
+                    copy_of=primary_id,
                 )
                 self.page_reqs_by_map.setdefault(map_name, []).append(copy)
                 self.names_by_id[copy_id] = (spec.name, spec.phys_name)
+
+    def _add_gshadow(self, req_id: str, spec: "SectionSpec") -> None:
+        """Reserve the default G space over an untranslated section's page-aligned span."""
+        page = RV.RiscvPageSizes.memory(RV.RiscvPageSizes.S4KB)
+        if spec.phys.exact is not None:
+            start = spec.phys.exact & ~(page - 1)
+            addr = RecipeAddrSpec(exact=start)
+            end = spec.phys.exact + spec.gshadow_size
+        else:
+            # A free or relative draw of a page-sized section is page-aligned.
+            addr = RecipeAddrSpec(relation=RecipeSameAs(req_id))
+            start, end = 0, spec.gshadow_size
+        size = (end - start + page - 1) & ~(page - 1)
+        self.gshadow_specs[f"gshadow::{spec.name}"] = _RawPageSpec(space_name=self.gmap_of[self.runtime_map], pagesize=RV.RiscvPageSizes.S4KB, addr=addr, reserve_size=size)
 
     def _section_attrs(self, spec: "SectionSpec") -> Dict[str, object]:
         """The PTE attributes a section leaf needs.
@@ -747,6 +869,11 @@ class PageTableRequestBuilder:
             if self.twostage:
                 for lvl in range(5):
                     attrs[f"x_level{lvl}_glevel0"] = 1
+        if not spec.writable:
+            attrs["w_level0"] = 0
+            if self.twostage:
+                for lvl in range(5):
+                    attrs[f"w_level{lvl}_glevel0"] = 0
         if self.featmgr.paging_mode != RV.RiscvPagingModes.DISABLE:
             attrs["u_level0"] = 0
         if (not spec.always_super and self.featmgr.priv_mode == RV.RiscvPrivileges.USER) or spec.always_user:
@@ -757,8 +884,8 @@ class PageTableRequestBuilder:
 
     def _build_page_requests(self) -> None:
         for (lin_name, _key_map), ppm in self.pool.get_parsed_page_mappings().items():
-            # The generator maps one page (one VA/PA) into map_os plus each map named
-            # in page_maps=[...]. The map_os copy is the primary that actually chooses
+            # The generator maps one page (one VA/PA) into the runtime map plus each map named
+            # in page_maps=[...]. The runtime-map copy is the primary that actually chooses
             # the address; every other map holds a copy pinned to it via SameAs, so a
             # shared page has one address across all its page tables.
             maps = self._maps_for_mapping(ppm)
@@ -773,47 +900,139 @@ class PageTableRequestBuilder:
                 self.page_source_by_id[request.page_id] = (map_name, ppm)
 
     def _shared_page_request(self, lin_name: str, map_name: str, primary_map: str, ppm: ParsedPageMapping) -> _PageReq:
-        """A copy of a page in a non-primary map: same VA and PA as the map_os copy."""
+        """A copy of a page in a non-primary map: same VA, PA and GPA as the primary copy."""
         primary_id = self._page_id(lin_name, primary_map)
-        return self._make_page_request(
+        req = self._make_page_request(
             page_id=self._page_id(lin_name, map_name),
+            map_name=map_name,
             ppm=ppm,
             va=RecipeAddrSpec(relation=RecipeSameAs(primary_id)),
             pa=RecipeAddrSpec(relation=RecipeSameAs(primary_id)),
         )
+        req.copy_of = primary_id
+        return req
 
     def _maps_for_mapping(self, ppm: ParsedPageMapping) -> List[str]:
-        """The maps a single mapping's page joins: map_os plus its page_maps list.
-
-        Under ``--private_maps`` a *shared* (non-private) mapping must additionally
-        join every private map so all harts see it -- e.g. a cross-hart IPC buffer
-        declared with no ``page_maps=``. A private mapping
-        (``in_private_map``) stays in its own map only.
-        """
-        if ppm.in_private_map and ppm.page_maps:
-            # A private declaration belongs only to its own private map(s): the pool
-            # registers it under those maps alone (never map_os), so two private
-            # mappings may reuse one VA with independent PAs.
-            return list(dict.fromkeys(ppm.page_maps))
-        maps = [DEFAULT_MAP_ID]
-        for m in ppm.page_maps:
-            if m not in maps:
-                maps.append(m)
-        if self.featmgr.private_maps and not ppm.in_private_map:
-            for m in self._map_names():
-                if m != DEFAULT_MAP_ID and m not in maps:
-                    maps.append(m)
-        return maps
+        return self.pool.maps_for_mapping(ppm, self.featmgr.private_maps)
 
     def _page_request(self, lin_name: str, map_name: str, ppm: ParsedPageMapping) -> _PageReq:
+        self._check_handle_types(lin_name, ppm)
         va = self._va_spec(lin_name, ppm)
         pa = self._pa_spec(lin_name, map_name, ppm)
-        return self._make_page_request(
+        gpa_ref = self._guest_phys_ref_spec(ppm)
+        if gpa_ref is not None and self.virtualized:
+            # The GPA is the VA under a bare VS-stage and the HPA under a bare G-stage; that handle takes the reference.
+            if self.twostage and self._paging_mode_for_map(map_name) == RV.RiscvPagingModes.DISABLE:
+                if self._lin_side_declared(lin_name, ppm):
+                    raise ValueError(
+                        f"page_mapping {ppm.lin_name}: under a bare VS-stage its GPA is its VA, so guest_phys_name={ppm.guest_phys_name} and lin_name/lin_addr cannot both name an address"
+                    )
+                self._check_guest_phys_ref_gmap(ppm, self.gmap_of[map_name])
+                va = gpa_ref
+            elif not self.twostage:
+                if self._phys_side_declared(lin_name, ppm):
+                    raise ValueError(
+                        f"page_mapping {ppm.lin_name}: under a bare G-stage its GPA is its HPA, so guest_phys_name={ppm.guest_phys_name} and phys_name/phys_addr cannot both name an address"
+                    )
+                pa = gpa_ref
+        req = self._make_page_request(
             page_id=self._page_id(lin_name, map_name),
+            map_name=map_name,
             ppm=ppm,
             va=va,
             pa=pa,
         )
+        if self.twostage:
+            req.gpa = self._gpa_spec(lin_name, ppm)
+            fixed = req.gpa.exact if self._paging_mode_for_map(map_name) != RV.RiscvPagingModes.DISABLE else va.exact
+            if fixed is not None:
+                # A bare-VS page's GPA is its VA.
+                self._check_gpa_width(f"page_mapping {ppm.lin_name}", fixed, map_name)
+        return req
+
+    def _gpa_spec(self, lin_name: str, ppm: ParsedPageMapping) -> RecipeAddrSpec:
+        """A page's GPA: ``guest_phys_addr``, else contiguous with its phys window, else a free draw aligned like its phys.
+
+        An alias draws its own GPA (the G-stage maps it onto the shared HPA). Qualifiers stay on the HPA.
+        """
+        gpa_ref = self._guest_phys_ref_spec(ppm)
+        if gpa_ref is not None:
+            if ppm.guest_phys_addr is not None:
+                raise ValueError(f"page_mapping {ppm.lin_name}: guest_phys_addr and guest_phys_name={ppm.guest_phys_name} both fix its GPA")
+            return gpa_ref
+        if ppm.guest_phys_addr is not None:
+            return RecipeAddrSpec(exact=self._align_down_to_final_pagesize(ppm.guest_phys_addr, ppm))
+        phys_name = self._phys_name(lin_name, ppm)
+        if ppm.lin_addr_link is not None:
+            # A linked child follows its VA family's base page, so an alias block stays contiguous in its own GPAs.
+            parent, offset = ppm.lin_addr_link
+            entry = self._page_addr_domains().get(parent)
+            if entry is not None and entry[0] == "lin":
+                return RecipeAddrSpec(relation=RecipeOffsetFrom(entry[1], offset))
+        if not ppm.alias:
+            if ppm.phys_addr_link is not None:
+                parent, offset = ppm.phys_addr_link
+                return RecipeAddrSpec(relation=RecipeOffsetFrom(self._gpa_window(parent), offset))
+            if not ppm.phys_addr_specified and self.pool.parsed_random_addr_exists(addr_name=phys_name):
+                if not self._addr_is_region_constrained(self.pool.get_parsed_addr(phys_name)):
+                    return RecipeAddrSpec(relation=RecipeSameAs(self._gpa_window(phys_name)))
+        return RecipeAddrSpec(and_mask=self._folded_mask(ppm.phys_address_mask, phys_name))
+
+    def _guest_phys_ref(self, ppm: ParsedPageMapping) -> "Optional[Tuple[str, int, bool]]":
+        """The ``type=guest_physical`` ``;#random_addr`` ``guest_phys_name`` names: (name, offset, is_offset).
+
+        Resolved like ``phys_name``: a declared guest_physical address (or ``name+offset`` into one)
+        is referenced; ``&random`` and an undeclared name are drawn by the page (an undeclared name
+        shared by several mappings is one GPA). A private-map copy references the bare name."""
+        if ppm.guest_phys_addr_link is not None:
+            name, offset = ppm.guest_phys_addr_link
+            is_offset = True
+        else:
+            name = self.pool.split_name_map(ppm.guest_phys_name)[0] or ppm.guest_phys_name
+            offset, is_offset = 0, False
+        if not name or name == "&random" or not self.pool.parsed_random_addr_exists(addr_name=name):
+            return None
+        if self._addr_type(self.pool.get_parsed_addr(name)) != RV.AddressType.GUEST_PHYSICAL:
+            raise ValueError(f"page_mapping {ppm.lin_name}: guest_phys_name={ppm.guest_phys_name} names a random_addr that is not type=guest_physical")
+        return name, offset, is_offset
+
+    def _guest_phys_ref_spec(self, ppm: ParsedPageMapping) -> Optional[RecipeAddrSpec]:
+        ref = self._guest_phys_ref(ppm)
+        if ref is None:
+            return None
+        name, offset, is_offset = ref
+        rel = RecipeOffsetFrom(f"addr::{name}", offset) if is_offset else RecipeSameAs(f"addr::{name}")
+        return RecipeAddrSpec(relation=rel)
+
+    def _check_guest_phys_ref_gmap(self, ppm: ParsedPageMapping, gmap: str) -> None:
+        ref = self._guest_phys_ref(ppm)
+        if ref is None:
+            return
+        home = self._guest_phys_gmap(ref[0], self.pool.get_parsed_addr(ref[0]))
+        if home != gmap:
+            raise ValueError(f"page_mapping {ppm.lin_name}: guest_phys_name={ppm.guest_phys_name} is a GPA of G map {home}, but the page's GPA is in {gmap}")
+
+    def _check_handle_types(self, lin_name: str, ppm: ParsedPageMapping) -> None:
+        """lin_name / phys_name must not name a ``type=guest_physical`` address."""
+        lin = ppm.lin_addr_link[0] if ppm.lin_addr_link is not None else lin_name
+        phys = ppm.phys_addr_link[0] if ppm.phys_addr_link is not None else self._phys_name(lin_name, ppm)
+        for key, name in (("lin_name", lin), ("phys_name", phys)):
+            if self.pool.parsed_random_addr_exists(addr_name=name) and self._addr_type(self.pool.get_parsed_addr(name)) == RV.AddressType.GUEST_PHYSICAL:
+                raise ValueError(f"page_mapping {ppm.lin_name}: {key}={name} names a type=guest_physical random_addr; use guest_phys_name")
+
+    def _lin_side_declared(self, lin_name: str, ppm: ParsedPageMapping) -> bool:
+        return ppm.lin_addr_specified or ppm.lin_addr_link is not None or self.pool.parsed_random_addr_exists(addr_name=lin_name)
+
+    def _phys_side_declared(self, lin_name: str, ppm: ParsedPageMapping) -> bool:
+        phys_name = self._phys_name(lin_name, ppm)
+        return ppm.phys_addr_specified or ppm.phys_addr_link is not None or ppm.alias or self.pool.parsed_random_addr_exists(addr_name=phys_name)
+
+    def _gpa_window(self, name: str) -> str:
+        """Record the GPA window of bare phys ``addr::{name}`` and return its id."""
+        window_id = f"addr::{name}"
+        parsed = self.pool.get_parsed_addr(name)
+        self.gpa_windows[window_id] = (parsed.and_mask, self._bare_window_size(name, parsed))
+        return window_id
 
     def _phys_name(self, lin_name: str, ppm: ParsedPageMapping) -> str:
         """The name the page's physical address is known by.
@@ -836,7 +1055,7 @@ class PageTableRequestBuilder:
             return name_map[0]
         return ppm.phys_name
 
-    def _make_page_request(self, page_id: str, ppm: ParsedPageMapping, va: RecipeAddrSpec, pa: RecipeAddrSpec) -> _PageReq:
+    def _make_page_request(self, page_id: str, map_name: str, ppm: ParsedPageMapping, va: RecipeAddrSpec, pa: RecipeAddrSpec) -> _PageReq:
         pagesize = ppm.final_pagesize if ppm.final_pagesize else RV.RiscvPageSizes.S4KB
         gleaf = ppm.gstage_vs_leaf_final_pagesize
         gnonleaf = ppm.gstage_vs_nonleaf_final_pagesize
@@ -879,7 +1098,7 @@ class PageTableRequestBuilder:
             pa=pa,
             gstage_vs_leaf_size=gleaf if self.twostage else None,
             gstage_vs_nonleaf_size=gnonleaf if self.twostage else None,
-            gstage_vs_nonleaf_size_options=self._gstage_nonleaf_size_options(ppm, gnonleaf) if self.twostage and gnonleaf is not None else (),
+            gstage_vs_nonleaf_size_options=self._gstage_nonleaf_size_options(ppm, gnonleaf, self._g_mode_for_map(map_name)) if self.twostage and gnonleaf is not None else (),
             # Reservation bytes are authoritative constraints riemap honors verbatim (the
             # engine derives bit widths / alignment). The VA reserves its whole pagesize,
             # widened by a declared window or the VS leaf-node isolation required by
@@ -892,18 +1111,49 @@ class PageTableRequestBuilder:
             pa_reserve_size=pa_reserve,
             modify_nonleaf_pt=bool(ppm.modify_nonleaf_pt),
             modify_leaf_pt=bool(ppm.modify_leaf_pt),
+            gpa_share=self._gpa_share(ppm) if self.twostage else None,
+            pte_needs=self._pte_needs(ppm, map_name, pagesize, gleaf, gnonleaf),
         )
 
-    def _gstage_nonleaf_size_options(self, ppm: ParsedPageMapping, preferred: RV.RiscvPageSizes) -> Tuple[RV.RiscvPageSizes, ...]:
-        """Allowed non-leaf frame geometries, with the seeded draw first."""
+    def _gpa_share(self, ppm: ParsedPageMapping) -> Optional[str]:
+        """The ``guest_phys_name`` shared by every page declaring it (see :meth:`Pool.shared_guest_phys_name`)."""
+        return self.pool.shared_guest_phys_name(ppm.guest_phys_name, ppm.phys_name) or None
+
+    def _pte_needs(
+        self,
+        ppm: ParsedPageMapping,
+        map_name: str,
+        pagesize: RV.RiscvPageSizes,
+        gleaf: Optional[RV.RiscvPageSizes],
+        gnonleaf: Optional[RV.RiscvPageSizes],
+    ) -> Dict[Tuple[Optional[int], Optional[int]], _FrameNeed]:
+        """The ``pma_*`` / ``pmp_*`` frames of this page's walk in ``map_name``: frame -> its needs, sized to the frame."""
+        if not ppm.pte_needs:
+            return {}
+        g_mode = self._g_mode_for_map(map_name) if self.twostage else RV.RiscvPagingModes.DISABLE
+        frames, _selectors = pte_pma_frames(self._paging_mode_for_map(map_name), g_mode, pagesize, gleaf, gnonleaf)
+        # A frame this map's walk lacks is skipped (the generator warned if no map's walk has it).
+        out = {}
+        for key, needs in ppm.pte_needs.items():
+            if key in frames:
+                name = pte_key_name(key)
+                sized = {domain: dataclasses.replace(need, size=RV.RiscvPageSizes.memory(frames[key])) for domain, need in needs.items()}
+                out[key] = _FrameNeed(sized, NeedOwner(name=f"pte_{ppm.lin_name}_{name}", source=f";#page_mapping({ppm.lin_name})", frame=name))
+        return out
+
+    def _gstage_nonleaf_size_options(self, ppm: ParsedPageMapping, preferred: RV.RiscvPageSizes, g_mode: RV.RiscvPagingModes) -> Tuple[RV.RiscvPageSizes, ...]:
+        """Allowed non-leaf frame geometries in the bound G map's ``g_mode``, with the seeded draw first."""
         if self.featmgr.all_4kb_pages:
             return (preferred,)
         if ppm.gstage_vs_nonleaf_pagesizes:
             allowed = [RV.RiscvPageSizes.str_to_enum(value) for value in ppm.gstage_vs_nonleaf_pagesizes]
         else:
-            allowed = list(RV.RiscvPagingModes.supported_pagesizes(self.featmgr.paging_g_mode))
-            root_level = RV.RiscvPagingModes.max_levels(self.featmgr.paging_g_mode) - 1
+            allowed = list(RV.RiscvPagingModes.supported_pagesizes(g_mode))
+            root_level = RV.RiscvPagingModes.max_levels(g_mode) - 1
             allowed = [size for size in allowed if size == preferred or RV.RiscvPageSizes.pt_leaf_level(size) != root_level]
+            # Keep a test-named pointer force off the g-stage root (see generator.pick_pagesize).
+            if any(key.endswith("_gnonleaf") for key in self._gstage_forced_attrs(ppm)):
+                allowed = [size for size in allowed if size == preferred or RV.RiscvPageSizes.pt_leaf_level(size) + 1 != root_level]
         ordered = [preferred]
         ordered.extend(size for size in allowed if size != preferred)
         return tuple(ordered)
@@ -1011,8 +1261,8 @@ class PageTableRequestBuilder:
             return RecipeAddrSpec(exact=self._align_down_to_final_pagesize(int(ppm.phys_addr, 0), ppm))
         # A VA that names a free-draw ``;#random_addr`` SameAs that bare ``addr::``
         # recipe (window / derive / free live on the bare draw). Region-constrained
-        # names (in_pma) stay page-owned so the page PA/VA is the in_region member --
-        # a SameAs follower of a bare in_region addr cannot nest its BACKING claim
+        # names (``pma_*`` / ``pmp_*``) stay page-owned so the page PA/VA is the region member --
+        # a SameAs follower of a bare region member cannot nest its BACKING claim
         # inside the region's reservation.
         if self.pool.parsed_random_addr_exists(addr_name=lin_name):
             parsed = self.pool.get_parsed_addr(lin_name)
@@ -1020,9 +1270,9 @@ class PageTableRequestBuilder:
                 return RecipeAddrSpec(relation=RecipeSameAs(f"addr::{lin_name}"))
             if parsed.derive_from is not None:
                 return self._derived_addr_spec(parsed)
-        region_id = self._pma_region_of(lin_name)
-        if region_id is not None:
-            return self._in_pma_addr_spec(region_id)
+        member = self._need_spec(lin_name)
+        if member is not None:
+            return member
         and_mask = self._folded_mask(ppm.address_mask, lin_name)
         # ``modify_nonleaf_pt`` must keep the complete VS leaf-table family together so
         # no unrelated leaf PTE occupies the frame whose g-stage walk is rewritten.
@@ -1053,14 +1303,7 @@ class PageTableRequestBuilder:
         carries no duplicate qualifier: RieMap derives its address class and secure PTE
         tag from this root.
         """
-        for (_lin, _map), ppm in self.pool.get_parsed_page_mappings().items():
-            if not ppm.secure:
-                continue
-            if ppm.phys_addr_link is not None and ppm.phys_addr_link[0] == name:
-                return True
-            if self._phys_name(ppm.lin_name, ppm) == name:
-                return True
-        return False
+        return name in self._bare_addr_facts.secure_phys
 
     def _pa_spec(self, lin_name: str, map_name: str, ppm: ParsedPageMapping) -> RecipeAddrSpec:
         # Alias: this mapping shares another mapping's physical page.
@@ -1080,10 +1323,12 @@ class PageTableRequestBuilder:
             parsed = self.pool.get_parsed_addr(phys_name)
             if not self._addr_is_region_constrained(parsed):
                 return RecipeAddrSpec(relation=RecipeSameAs(f"addr::{phys_name}"))
-        # in_pma phys: the page owns its PA, constrained to its PMA region.
-        region_id = self._pma_region_of(phys_name)
-        if region_id is not None:
-            return self._in_pma_addr_spec(region_id)
+            if parsed.needs and self._is_exact(parsed):
+                return self._mapped_needs_spec(lin_name, phys_name, ppm)
+        # ``pma_*`` / ``pmp_*`` phys: the page owns its PA, placed in the region its needs resolve to.
+        member = self._need_spec(phys_name)
+        if member is not None:
+            return member
         # custom_region phys: the page's PA is placed inside the named user range, exactly
         # as the bare custom_region draw is (same qualifiers/masks); no secure promotion.
         custom = self._custom_region_pa_spec(phys_name)
@@ -1166,7 +1411,7 @@ class PageTableRequestBuilder:
         ``addr::`` + page ``SameAs`` follower cannot re-claim that span through the
         forced-relation path, so those names stay page-owned.
         """
-        if parsed.in_pma:
+        if parsed.in_pma or parsed.in_pmp:
             return True
         return parsed.custom_region is not None and self._addr_type(parsed) == RV.AddressType.PHYSICAL
 
@@ -1196,12 +1441,106 @@ class PageTableRequestBuilder:
         return owned
 
     def _address_request(self, name: str, parsed: ParsedRandomAddress) -> _AddrReq:
+        if self._addr_type(parsed) == RV.AddressType.GUEST_PHYSICAL:
+            return self._guest_phys_address_request(name, parsed)
         return _AddrReq(
             request_id=f"addr::{name}",
             addr_type=self._addr_type(parsed),
             size=self._bare_window_size(name, parsed),
             addr=self._addr_spec(parsed),
         )
+
+    def _guest_phys_address_request(self, name: str, parsed: ParsedRandomAddress) -> _AddrReq:
+        """A ``type=guest_physical`` address: a draw in its G map's GPA space (``gstage=``, else the
+        runtime map's). Without a G-stage the GPA is the HPA, so it is drawn physical."""
+        for key, bad in (
+            ("io", parsed.io),
+            ("secure", parsed.secure),
+            ("pma_*", parsed.in_pma or parsed.pma_info is not None),
+            ("pmp_*", parsed.in_pmp or parsed.pmp_info is not None),
+            ("custom_region", parsed.custom_region),
+            ("derive_from", parsed.derive_from),
+        ):
+            if bad:
+                raise ValueError(f"random_addr {name}: {key} does not apply to type=guest_physical (it is a property of the backing HPA)")
+        gmap = self._guest_phys_gmap(name, parsed)
+        if parsed.fixed_addr is not None:
+            if gmap is not None:
+                self._check_gpa_width(f"random_addr {name}", parsed.fixed_addr, self._first_map_bound_to(gmap))
+            addr = RecipeAddrSpec(exact=parsed.fixed_addr)
+        else:
+            bits = resolve.gpa_draw_bits(self._paging_mode_for_map(gmap)) if gmap is not None else self.featmgr.physical_addr_bits
+            if parsed.addr_bits is not None:
+                bits = min(bits, parsed.addr_bits)
+            addr = RecipeAddrSpec(and_mask=parsed.and_mask, or_mask=parsed.or_mask, bits=bits)
+        return _AddrReq(
+            request_id=f"addr::{name}",
+            addr_type=RV.AddressType.GUEST_PHYSICAL,
+            size=self._bare_window_size(name, parsed),
+            addr=addr,
+            space_name=gmap,
+        )
+
+    def _guest_phys_gmap(self, name: str, parsed: ParsedRandomAddress) -> Optional[str]:
+        """The G map a guest_physical address lives in, or None without a G-stage."""
+        if parsed.gstage is not None:
+            info = self.pool.page_maps.get(parsed.gstage)
+            if info is None or info.stage is not MapStage.G:
+                raise ValueError(f"random_addr {name}: gstage={parsed.gstage} is not a G map (declare it with ;#page_map(name={parsed.gstage}, stage=g))")
+        if not self.twostage:
+            return None
+        gmap = parsed.gstage or self.gmap_of.get(self.runtime_map)
+        if gmap is None or gmap not in self.gmap_of.values():
+            raise ValueError(f"random_addr {name}: G map {gmap} has no first-stage map bound to it")
+        return gmap
+
+    def _first_map_bound_to(self, gmap: str) -> str:
+        return next(m for m, g in self.gmap_of.items() if g == gmap)
+
+    @cached_property
+    def _bare_addr_facts(self) -> _BareAddrFacts:
+        """Collect, in one pass over the page mappings, what each bare recipe needs by name.
+
+        See :meth:`_bare_window_size`, :meth:`_bare_modify_nonleaf_span` and
+        :meth:`_phys_needs_secure`.
+        """
+        facts = _BareAddrFacts()
+        widen = facts.widen
+        span_by_name = facts.nonleaf_span
+        secure = facts.secure_phys
+        widen_gleaf = self.twostage and not self.featmgr.reserve_partial_phys_memory
+
+        for ppm in self.pool.get_parsed_page_mappings().values():
+            pagesize = ppm.final_pagesize if ppm.final_pagesize else RV.RiscvPageSizes.S4KB
+            leaf = RV.RiscvPageSizes.memory(pagesize)
+            # A linked page widens its link target; its own name is widened too unless it
+            # is that same target.
+            lin_link = ppm.lin_addr_link
+            if lin_link is not None:
+                widen(lin_link[0], lin_link[1] + leaf)
+            if lin_link is None or lin_link[0] != ppm.lin_name:
+                widen(ppm.lin_name, max(leaf, ppm.address_size or 0))
+            gleaf_bytes = 0
+            if widen_gleaf:
+                gleaf_bytes = RV.RiscvPageSizes.memory(ppm.gstage_vs_leaf_final_pagesize or RV.RiscvPageSizes.S4KB)
+            phys_name = self._phys_name(ppm.lin_name, ppm)
+            phys_link = ppm.phys_addr_link
+            if phys_link is not None:
+                widen(phys_link[0], max(phys_link[1] + leaf, gleaf_bytes))
+            if phys_link is None or phys_link[0] != phys_name:
+                widen(phys_name, max(leaf, ppm.phys_address_size or 0, gleaf_bytes))
+            if ppm.secure:
+                secure.add(phys_name)
+                if phys_link is not None:
+                    secure.add(phys_link[0])
+            gpa_ref = self._guest_phys_ref(ppm) if self.virtualized else None
+            if gpa_ref is not None:
+                gleaf = RV.RiscvPageSizes.memory(ppm.gstage_vs_leaf_final_pagesize or RV.RiscvPageSizes.S4KB)
+                widen(gpa_ref[0], gpa_ref[1] + max(leaf, gleaf))
+            span = self._modify_nonleaf_vs_span(ppm, pagesize)
+            if span is not None and span > span_by_name.get(ppm.lin_name, 0):
+                span_by_name[ppm.lin_name] = span
+        return facts
 
     def _bare_window_size(self, name: str, parsed: ParsedRandomAddress) -> int:
         """Bytes the bare ``addr::`` recipe must own for its SameAs / OffsetFrom followers.
@@ -1214,24 +1553,7 @@ class PageTableRequestBuilder:
         Under two-stage without ``--reserve_partial_phys_memory``, named phys followers
         also widen by the g-stage leaf window (same policy as :meth:`_phys_reserve_size`).
         """
-        need = parsed.size if parsed.size else 0x1000
-        widen_gleaf = self.twostage and not self.featmgr.reserve_partial_phys_memory
-        for (_lin, _map), ppm in self.pool.get_parsed_page_mappings().items():
-            pagesize = ppm.final_pagesize if ppm.final_pagesize else RV.RiscvPageSizes.S4KB
-            leaf = RV.RiscvPageSizes.memory(pagesize)
-            if ppm.lin_addr_link is not None and ppm.lin_addr_link[0] == name:
-                need = max(need, ppm.lin_addr_link[1] + leaf)
-            elif ppm.lin_name == name:
-                need = max(need, leaf, ppm.address_size or 0)
-            gleaf_bytes = 0
-            if widen_gleaf:
-                gleaf = ppm.gstage_vs_leaf_final_pagesize or RV.RiscvPageSizes.S4KB
-                gleaf_bytes = RV.RiscvPageSizes.memory(gleaf)
-            if ppm.phys_addr_link is not None and ppm.phys_addr_link[0] == name:
-                need = max(need, ppm.phys_addr_link[1] + leaf, gleaf_bytes)
-            elif self._phys_name(ppm.lin_name, ppm) == name:
-                need = max(need, leaf, ppm.phys_address_size or 0, gleaf_bytes)
-        return need
+        return max(parsed.size if parsed.size else 0x1000, self._bare_addr_facts.window_need.get(name, 0))
 
     def _bare_modify_nonleaf_span(self, name: str) -> "int | None":
         """Largest ``modify_nonleaf_pt`` VS leaf-table span among anchors named ``name``.
@@ -1239,21 +1561,15 @@ class PageTableRequestBuilder:
         Free-draw pages ``SameAs(addr::{name})`` do not carry the span in their own
         ``and_mask``; the span folds onto the bare recipe so the window stays leaf-table aligned.
         """
-        span = None
-        for (_lin, _map), ppm in self.pool.get_parsed_page_mappings().items():
-            if ppm.lin_name != name:
-                continue
-            pagesize = ppm.final_pagesize if ppm.final_pagesize else RV.RiscvPageSizes.S4KB
-            s = self._modify_nonleaf_vs_span(ppm, pagesize)
-            if s is not None:
-                span = max(span or 0, s)
-        return span
+        return self._bare_addr_facts.nonleaf_span.get(name)
 
     @staticmethod
     def _addr_type(parsed: ParsedRandomAddress) -> RV.AddressType:
         """Map a parsed ``type=`` (an enum default or the parser's raw string) to an
-        :class:`AddressType`; linear if declared linear, else physical (generator's
+        :class:`AddressType`; linear or guest_physical if declared so, else physical (generator's
         handle_random_addr rule)."""
+        if parsed.type in (RV.AddressType.GUEST_PHYSICAL, "guest_physical"):
+            return RV.AddressType.GUEST_PHYSICAL
         is_linear = parsed.type == RV.AddressType.LINEAR or str(parsed.type).startswith("linear")
         return RV.AddressType.LINEAR if is_linear else RV.AddressType.PHYSICAL
 
@@ -1265,20 +1581,21 @@ class PageTableRequestBuilder:
         is_physical = self._addr_type(parsed) == RV.AddressType.PHYSICAL
         if parsed.custom_region is not None:
             if parsed.in_pma:
-                raise ValueError(f"random_addr {parsed.name}: in_pma=1 cannot be combined with custom_region (region placement ignores the bound)")
+                raise ValueError(f"random_addr {parsed.name}: pma_* keys cannot be combined with custom_region (region placement ignores the bound)")
+            if parsed.in_pmp:
+                raise ValueError(f"random_addr {parsed.name}: pmp_* keys cannot be combined with custom_region (region placement ignores the bound)")
             # custom_region constrains only the physical draw (generator handle_random_addr);
             # a linear custom_region is a no-op there, so fall through to a free draw.
             if is_physical:
                 return RecipeAddrSpec(region=self.regions_by_id[self._custom_region_of(parsed.name)], and_mask=parsed.and_mask, or_mask=parsed.or_mask, bits=parsed.addr_bits)
-        region_id = self._pma_region_of(parsed.name)
-        if region_id is not None:
-            return self._in_pma_addr_spec(region_id)
+        if parsed.needs:
+            return self._needs_spec(parsed) if self._is_exact(parsed) else self._member_spec(parsed)
         qualifiers = set()
         # io/secure are physical address-map claims, stamped only on a PHYSICAL draw;
         # a LINEAR draw never gets either.
         if parsed.io and is_physical:
             qualifiers.add(RV.AddressQualifiers.ADDRESS_MMIO)
-        elif is_physical and (self._draw_secure(parsed.secure, is_physical) or self._phys_needs_secure(parsed.name)):
+        elif is_physical and (self._draw_secure(parsed.secure, is_physical, non_secure=bool(parsed.non_secure)) or self._phys_needs_secure(parsed.name)):
             qualifiers.add(RV.AddressQualifiers.ADDRESS_SECURE)
         and_mask = parsed.and_mask
         # Free-draw SameAs pages leave the modify_nonleaf span out of their own VA
@@ -1303,17 +1620,21 @@ class PageTableRequestBuilder:
             return self.featmgr.physical_addr_bits
         return RV.RiscvPagingModes.linear_addr_bits(self.featmgr.paging_mode)
 
-    def _draw_secure(self, explicit_secure: bool, is_physical: bool) -> bool:
+    def _draw_secure(self, explicit_secure: bool, is_physical: bool, non_secure: bool = False) -> bool:
         """Whether a physical PA/address draw takes the secure address class.
 
         Explicit ``secure`` always qualifies; otherwise, in secure mode, a randomly
         placed physical address is promoted with ``secure_access_probability`` (the
         generator rolled this at every random PA/addr site). The run's seeded RNG drives
-        the roll -- never the global ``random`` -- so it stays reproducible."""
+        the roll -- never the global ``random`` -- so it stays reproducible.
+
+        ``non_secure`` (random_addr ``non_secure=1``) pins the draw outside the secure
+        class. The roll is still taken so the rest of the draws keep their seed order."""
         if explicit_secure:
             return True
         if is_physical and self.featmgr.secure_mode and self.rng is not None:
-            return self.rng.with_probability_of(self.featmgr.secure_access_probability)
+            promoted = self.rng.with_probability_of(self.featmgr.secure_access_probability)
+            return promoted and not non_secure
         return False
 
     def _derived_addr_spec(self, parsed: ParsedRandomAddress) -> RecipeAddrSpec:
@@ -1425,61 +1746,51 @@ class PageTableRequestBuilder:
         """Globally unique id for a page recipe (riescue-internal only)."""
         return f"page::{map_name}::{lin_name}"
 
-    def _pbmt_ncio_value(self) -> Choice[int]:
-        """The per-page NC/IO domain for ``--pbmt_ncio``.
+    def _pbmt_frame_value(self) -> Choice[int]:
+        """The NC(1)/IO(2) domain for a leaf only the page-table walker reads.
 
-        RiescueD owns the policy and makes a seeded preferred draw for every eligible
-        leaf.  RieMap receives both legal values so pages sharing structural state can
-        agree without discarding an explicit test force.  Where no sharing pressure
-        exists, the preferred values provide seeded per-page variety.
+        Both values are legal so pages sharing structural state can agree; the seeded
+        preferred draw supplies per-page variety where no sharing pressure exists.
         """
-        assert self.rng is not None
         if self.pbmt_rng is None:
             raise RuntimeError("PBMT policy RNG is unavailable")
         preferred = 1 if self.pbmt_rng.with_probability_of(50) else 2
         return Choice(preferred=preferred, alternatives=(2 if preferred == 1 else 1,))
 
     def _attrs(self, ppm: ParsedPageMapping) -> Dict[str, object]:
+        declared = vars(ppm)
         attrs: Dict[str, object] = {}
         for key in _BASE_ATTRS:
-            val = getattr(ppm, key, None)
+            val = declared.get(key)
             if val is not None:
                 attrs[key] = val
         # G-stage leaf/non-leaf forcing (v_leaf_gnonleaf=0, g_nonleaf_gnonleaf=1, ...).
-        # The builder's resolve layer needs these to materialize the forced PTE; a
-        # value equal to the bit's default is a no-op there, so forwarding every set
-        # field is safe. None-valued forms stay absent so the resolver skips them.
+        # The builder's resolve layer needs these to materialize the forced PTE. Defaults
+        # are forwarded too; _resolve_gstage_forcing re-applies the test-named forces on top,
+        # since under bare VS a default can land on the same key as a force.
+        # None-valued forms stay absent so the resolver skips them.
         for key in _GSTAGE_FORCING_ATTRS:
-            val = getattr(ppm, key, None)
+            val = declared.get(key)
             if val is not None:
                 attrs[key] = val
         # Single-/VS-stage per-level PTE forcing (``{base}_level{n}``, e.g. v_level1=0 for
-        # an invalid VS non-leaf PTE). generator.randomize_pt_attrs expands the scenario's
+        # an invalid VS non-leaf PTE). The generator's resolve.pt_attrs pass expands the scenario's
         # {base}/{base}_nonleaf shorthand into these concrete keys on the ppm; forward them
         # so the builder can materialize the forced PTE. Without this forwarding the
         # VS-stage non-leaf forcing never reaches a PTE and the walk wrongly succeeds
         # (hypervisor_paging_faults_vs SID_HPBVMS_018_nonleaf). None-valued forms stay
         # absent so the resolver skips them.
-        for base in resolve.LEVEL_TYPES:
-            for lvl in resolve.LEVELS:
-                key = f"{base}_level{lvl}"
-                val = getattr(ppm, key, None)
-                if val is not None:
-                    attrs[key] = val
-        # PBMT NC/IO randomization is RiescueD policy: under --pbmt_ncio,
-        # every mapped leaf gets a random NC(1)/IO(2) memory type.
-        # Sections opt out simply by not going through here.
-        #
-        # The concrete leaf key has to be written too, not just the bare base:
-        # ParsedPageMapping declares ``pbmt_level0..4`` with a DEFAULT of 0, the loop above
-        # forwards every non-None field, and ``pt_node_levels_with_leaf`` lets an explicit
-        # ``pbmt_level{leaf}`` beat a bare base -- so on a 4 KiB page the forwarded default 0
-        # silently won and the bare roll never reached a PTE. Overwriting the level key
-        # makes the roll beat every pbmt_level* for every page in every map.
-        if self.featmgr.pbmt_ncio and self.rng is not None:
-            pbmt = self._pbmt_ncio_value()
-            attrs["pbmt"] = pbmt
-            attrs[f"pbmt_level{RV.RiscvPageSizes.pt_leaf_level(ppm.final_pagesize or RV.RiscvPageSizes.S4KB)}"] = pbmt
+        for key in _LEVEL_ATTRS:
+            val = declared.get(key)
+            if val is not None:
+                attrs[key] = val
+        # Both keys must be written: ``pt_node_levels_with_leaf`` lets the level key beat a bare
+        # base, so a page that named only ``pbmt`` needs that value mirrored onto its leaf level.
+        # A ``pbmt_level{n}`` the test did not name stays absent (None) and the builder's own
+        # default applies -- forwarding a 0 here would read as a declared PMA type.
+        leaf_key = f"pbmt_level{RV.RiscvPageSizes.pt_leaf_level(ppm.final_pagesize or RV.RiscvPageSizes.S4KB)}"
+        if ppm.pbmt is not None and declared.get(leaf_key) is None:
+            attrs[leaf_key] = ppm.pbmt
         # Svadu A/D randomization, likewise RiescueD policy. With Svadu the hardware may set
         # A/D itself, so a leaf starting at 0 is legal and worth exercising; without it a 0
         # would fault on first access, so the bits stay absent and the builder's a_level0
@@ -1505,8 +1816,8 @@ class PageTableRequestBuilder:
 
         The g-stage slice of :meth:`_attrs` minus every knob still sitting at its
         ``ParsedPageMapping`` default. Feeds the ``PTGPage`` declarations only; ``attrs`` keeps
-        the full set, so the default identity matrix the walker seeds every g-stage identity
-        from (``Pagetables._emit_gstage_identity``) is untouched and no emitted PTE moves.
+        the full set, so the default matrix the walker seeds every synthesized g-stage frame
+        translation from (``Pagetables._emit_gstage_identity``) is untouched and no emitted PTE moves.
 
         A test that names a knob and gives it the bit's default value is indistinguishable from
         one that stays silent, and reads as silent here. That costs nothing: the value it asks
@@ -1541,23 +1852,21 @@ class PageTableRequestBuilder:
             physical_addr_bits=self.featmgr.physical_addr_bits,
             priv_mode=self.featmgr.priv_mode,
         )
-        g_mode = self.featmgr.paging_g_mode
         for map_name, reqs in self.page_reqs_by_map.items():
             paging_mode = self._paging_mode_for_map(map_name)
+            g_mode = self._g_mode_for_map(map_name)
             for req in reqs:
                 # Both dicts get the SAME expansion, so a force lands on the same concrete key
                 # in each: ``attrs`` is the full matrix the walker seeds identities from, and
                 # ``gstage_forced_attrs`` the test-named subset the PTGPages declare.
+                gleaf = req.gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB
+                gnonleaf = req.gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB
                 for attrs in (req.attrs, req.gstage_forced_attrs):
-                    resolve.apply_gstage_leaf_nonleaf_attrs(
-                        attrs=attrs,
-                        config=config,
-                        paging_mode=paging_mode,
-                        paging_g_mode=g_mode,
-                        final_pagesize_vs=req.pagesize,
-                        gstage_vs_leaf_pagesize=req.gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB,
-                        gstage_vs_nonleaf_pagesize=req.gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB,
-                    )
+                    resolve.apply_gstage_leaf_nonleaf_attrs(attrs, config, paging_mode, g_mode, req.pagesize, gleaf, gnonleaf)
+                # Under bare VS the g-selector is dropped, so a default knob (v_leaf_gleaf=1) and a
+                # test force (v_leaf_gnonleaf=0) land on the same {base}_level{n} key and the
+                # later one in GSTAGE_FORCING_ATTRS order wins. The test force must win.
+                req.attrs.update(req.gstage_forced_attrs)
                 # After the expansion: ParsedPageMapping declares every ``pbmt_*_g*`` knob with
                 # a DEFAULT of 0, and the expansion materializes those defaults into concrete
                 # keys -- rolling first would just be overwritten by them. ``gstage_forced_attrs``
@@ -1569,10 +1878,10 @@ class PageTableRequestBuilder:
         """Declare the NC/IO memory type on this page's GPA -> HPA g-stage leaf.
 
         Under ``--pbmt_ncio``, RiescueD declares PBMT policy for every eligible
-        leaf, including identity leaves fronting g-stage page-table pages. The channel is the
+        leaf, including the leaves fronting VS page-table pages. The channel is the
         ``{base}_level{vs}_glevel{g}`` key ``resolve.gstage_leaf_attrs_for`` copies onto the
         declared GPA -> HPA leaf, at the g-stage leaf level ``gstage_vs_leaf_size`` selects (the
-        same rule ``setup_uwrx_bit`` uses to seed U/R/W/X/A/D). PBMT is leaf-only, so no other
+        same rule ``resolve.uwrx_bit_writes`` uses to seed U/R/W/X/A/D). PBMT is leaf-only, so no other
         g-level gets a value.
 
         The identities fronting this page's VS-stage PT-node frames use the same
@@ -1595,26 +1904,33 @@ class PageTableRequestBuilder:
             return
         vs_leaf = RV.RiscvPageSizes.pt_leaf_level(req.pagesize)
         g_leaf = RV.RiscvPageSizes.pt_leaf_level(req.gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB)
-        key = f"pbmt_level{vs_leaf}_glevel{g_leaf}"
-        # Whatever the test itself named wins; the expansion above has already landed those,
-        # and ``gstage_forced_attrs`` holds exactly the test-named concrete forces.
-        if key not in req.gstage_forced_attrs:
-            # ``attrs`` only: the GPA -> HPA leaf is declared explicitly
-            # (``resolve.gstage_leaf_pt_node_levels`` reads ``attrs``), so it needs no PTGPage --
-            # and a PTGPage at the VS leaf level would describe the identity of a "frame" that
-            # is really the data page, colliding with that declaration.
-            req.attrs[key] = self._pbmt_ncio_value()
-
+        # Policy never types a DATA leaf: RiescueD does not know which accesses a page carries,
+        # and on some cores an NC/IO leaf revokes atomics. Whoever generates the accesses
+        # declares the type instead (a generator per page; a directed test via ``pbmt``/
+        # ``pbmt_leaf_gleaf``). PT-node frames below are safe -- no access targets them.
+        #
         # Each non-leaf VS node owns a frame whose GPA is itself translated by the
         # g-stage non-leaf pagesize. Put the choice on the PTGPage channel as well as the full attrs
         # matrix; unlike a scalar force, compatible Choice domains do not require
         # separate frames.
         frame_g_leaf = RV.RiscvPageSizes.pt_leaf_level(req.gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB)
+        # With Svadu the walker also WRITES the frame holding the VS leaf PTE (the level-(vs_leaf+1) node): any
+        # test may set menvcfg/henvcfg.ADUE at run time (not only the boot-time featmgr.svadu roll), and the
+        # hardware A/D update needs cacheable, reservable memory -- an NC or IO frame access-faults (whisper
+        # Hart isWritableCallback). Higher frames are only read, so they keep their NC/IO variety.
+        leaf_frame_takes_ad_updates = self.featmgr.is_feature_supported("svadu")
+        # The frame key's g-level follows this page's own gstage_vs_nonleaf_size draw. Free pages that
+        # disagree are split into separate tables, but exact-VA pages (identity-mapped IMSIC/ACLINT/...)
+        # cannot move: two in one slot with different frame keys are an unsolvable coloring conflict.
+        pa_pinned = req.pa.exact is not None or req.pa.pinned
+        va_pinned = req.va.exact is not None or req.va.pinned or (req.page_id in self.identity_page_ids and pa_pinned)
         for vs_level in range(vs_leaf + 1, RV.RiscvPagingModes.max_levels(paging_mode)):
             frame_key = f"pbmt_level{vs_level}_glevel{frame_g_leaf}"
             if frame_key in req.gstage_forced_attrs:
                 continue
-            choice = self._pbmt_ncio_value()
+            choice = self._pbmt_frame_value()
+            if va_pinned or (leaf_frame_takes_ad_updates and vs_level == vs_leaf + 1):
+                continue  # drawn all the same, so the seeded stream does not shift
             req.attrs[frame_key] = choice
             req.gstage_forced_attrs[frame_key] = choice
 
@@ -1628,15 +1944,62 @@ class PageTableRequestBuilder:
 # exactly one place.
 
 
-def _vs_gstage_pt_nodes(req: "_PageReq", pinned_frames: Optional[Dict[Any, str]] = None, max_levels: int = 0, source_levels: int = 0) -> Dict[Any, PTNode]:
+def _vs_gstage_pt_nodes(
+    req: "_PageReq",
+    pinned_frames: Optional[Dict[Any, str]] = None,
+    max_levels: int = 0,
+    source_levels: int = 0,
+) -> Dict[Any, PTNode]:
     """Build VS ``pt_nodes`` and their synthesized g-stage frame declarations.
 
     ``source_levels`` removes attributes for levels absent from the source mode. A pinned
     frame replaces the corresponding :class:`PTGPage`; its explicit GPA-to-HPA mapping owns
-    that frame's g-stage attributes and geometry.
+    that frame's g-stage attributes and geometry. Every call gets its own PTNode / PTGPage
+    objects, which RieMap keys by identity; only the shared template is memoized.
+    RieMap draws each synthesized frame's GPA apart from its HPA.
     """
     leaf_level = RV.RiscvPageSizes.pt_leaf_level(req.pagesize)
-    levels = resolve.pt_node_levels_with_leaf(req.attrs, leaf_level)
+    pinned = pinned_frames or {}
+    args = (
+        attrs_key(req.attrs),
+        attrs_key(req.gstage_forced_attrs),
+        leaf_level,
+        max_levels,
+        source_levels,
+        req.gstage_vs_nonleaf_size,
+        req.gstage_vs_nonleaf_size_options,
+    )
+    try:
+        template = _vs_gstage_pt_node_template(*args)
+    except TypeError:  # an unhashable attr value
+        template = _vs_gstage_pt_node_template.__wrapped__(*args)
+    pt_nodes: Dict[Any, PTNode] = {}
+    for key, node in template.items():
+        page = node.page
+        if isinstance(page, PTGPage):
+            if _frame_key(leaf_level if key is LEAF else key, leaf_level) in pinned:
+                pt_nodes[key] = PTNode(attrs=node.attrs)
+                continue
+            page = PTGPage(
+                pt_nodes={g: PTNode(page=n.page, attrs=n.attrs, choice=n.choice) for g, n in page.pt_nodes.items()},
+                pagesize=page.pagesize,
+            )
+        pt_nodes[key] = PTNode(page=page, attrs=node.attrs, choice=node.choice)
+    return pt_nodes
+
+
+@lru_cache(maxsize=256)
+def _vs_gstage_pt_node_template(
+    attrs: tuple,
+    gstage_forced_attrs: tuple,
+    leaf_level: int,
+    max_levels: int,
+    source_levels: int,
+    gstage_vs_nonleaf_size: Optional[RV.RiscvPageSizes],
+    gstage_vs_nonleaf_size_options: Tuple[RV.RiscvPageSizes, ...],
+) -> Dict[Any, PTNode]:
+    """:func:`_vs_gstage_pt_nodes` before frame pinning, from :func:`attrs_key` contents; never handed out."""
+    levels = resolve.pt_node_levels_with_leaf({name: value for name, _, value in attrs}, leaf_level)
     if source_levels:
         # Parsed attributes cover every architectural level; emit only levels this source
         # mode can walk.
@@ -1644,25 +2007,19 @@ def _vs_gstage_pt_nodes(req: "_PageReq", pinned_frames: Optional[Dict[Any, str]]
     pt_nodes = resolve.pt_nodes_from_levels(levels, leaf_level)
     # ``gstage_forced_attrs``, not ``attrs``: only a TEST-NAMED force belongs on a PTGPage. A
     # PTGPage is coloring-visible -- ``builder._color_sig`` signs it, splitting the page into a
-    # node of its own so no sibling's default identity can win their shared frame. Built from
+    # node of its own so no sibling's default translation can win their shared frame. Built from
     # ``attrs`` it would sign the seeded defaults too, and those carry the page's random
     # g-stage non-leaf pagesize (``randomize_gstage_pt_attrs`` keys the g-level off
     # ``pt_leaf_level(pagesize)``), so two pages with identical g-stage intent would demand
     # separate nodes -- unsatisfiable, and reported as a collision, when both VAs are fixed
     # inside one node the way a virtualized test's ACLINT/IMSIC pages are.
-    frame_size: Any = req.gstage_vs_nonleaf_size
-    if len(req.gstage_vs_nonleaf_size_options) > 1:
+    frame_size: Any = gstage_vs_nonleaf_size
+    if len(gstage_vs_nonleaf_size_options) > 1:
         frame_size = Choice(
-            preferred=req.gstage_vs_nonleaf_size_options[0],
-            alternatives=req.gstage_vs_nonleaf_size_options[1:],
+            preferred=gstage_vs_nonleaf_size_options[0],
+            alternatives=gstage_vs_nonleaf_size_options[1:],
         )
-    resolve.attach_gstage_ptgpages(pt_nodes, req.gstage_forced_attrs, leaf_level, frame_size, max_levels)
-    for key, node in list(pt_nodes.items()):
-        if not isinstance(node.page, PTGPage):
-            continue
-        frame_level = leaf_level if key is LEAF else key
-        if _frame_key(frame_level, leaf_level) in (pinned_frames or {}):
-            pt_nodes[key] = PTNode(attrs=node.attrs)
+    resolve.attach_gstage_ptgpages(pt_nodes, {name: value for name, _, value in gstage_forced_attrs}, leaf_level, frame_size, max_levels)
     return pt_nodes
 
 
@@ -1784,18 +2141,24 @@ def _phys_page_id(owner: str, mode_of_req: Dict[str, RV.RiscvPagingModes], twost
     return _pa_slot_id(owner, mode_of_req.get(owner), twostage)
 
 
-def _emit_vs_two_stage(req, map_name, mode, g_mode, page_ids, reqs_by_id, mode_of_req, twostage, va_geom, pa_geom, pages, mappings, identity, window_sink):
-    """The VS-enabled two-stage shape: VA -> GPA (VS-stage leaf) + GPA -> HPA (g-stage leaf).
+def _emit_vs_two_stage(req, map_name, gmap, mode, g_mode, page_ids, reqs_by_id, mode_of_req, gmap_of_req, twostage, va_geom, pa_geom, pages, mappings, identity, window_sink, gpa_sink, gpa_ctx):
+    """The VS-enabled two-stage shape: VA -> GPA (VS-stage leaf) + GPA -> HPA (g-stage leaf in ``gmap``).
 
-    Identity is not a flag: the GPA is constrained ``SameAs`` a physical HPA page (GPA ==
-    HPA), and the builder's structural emitter makes the VS table's intermediate g-stage PT
-    nodes identity. The consumer-declared GPA -> HPA leaf then wins over synthesized identity
-    for the final page (``_explicit_target_gpas``). The canonical owner (following PA-side
-    ``SameAs`` aliases/copies) owns one shared HPA + GPA page and the single GPA -> HPA leaf;
-    aliases/copies reuse them and add only their VA -> GPA leaf. An ``identity`` VA source
-    is itself drawn physically (its own destination pins ``SameAs`` it), so VA == GPA == HPA."""
+    The canonical owner (following PA-side ``SameAs`` aliases/copies) owns one shared HPA
+    page; the GPA is drawn independently of it (see :func:`_emit_gpa`), and a copy in
+    a map bound to another G map gets its own GPA page there (``{base}__gpa@{gmap}``) and G
+    leaf onto the shared HPA. An ``identity`` page keeps VA == HPA; its GPA is drawn freely too."""
     # VA source page stays in its VS map.
-    if identity:
+    hpa_anchor = identity and pa_geom.exact is None and pa_geom.relation is None
+    if hpa_anchor:
+        # A free identity draw is physical: the HPA draws it and the VA follows, below the VA sign bit.
+        src = _RawPageSpec(
+            space_name=map_name,
+            pagesize=req.pagesize,
+            addr=RecipeAddrSpec(relation=RecipeSameAs(_phys_page_id(req.page_id, mode_of_req, twostage))),
+            reserve_granule=req.va_reserve_granule,
+        )
+    elif identity:
         src = _RawPageSpec(
             space_name=map_name,
             pagesize=req.pagesize,
@@ -1817,14 +2180,15 @@ def _emit_vs_two_stage(req, map_name, mode, g_mode, page_ids, reqs_by_id, mode_o
     # The HPA page uses the ``__dst`` id so a linked child's PA-side OffsetFrom (rewritten by
     # _rewrite_pa_relation to _phys_page_id) still lands on its parent's physical page.
     hpa_id = _phys_page_id(owner, mode_of_req, twostage)
-    if mode_of_req.get(owner) == RV.RiscvPagingModes.DISABLE:
-        # Bare-VS owner (its map walks hgatp directly): the owner's source page already
-        # lives in the GPA domain and owns the GPA -> HPA leaf, so the alias's VS leaf
-        # targets it directly -- there is no separate __gpa page. (A bare owner is never
-        # this req: owner != req.page_id, so the creation branches below stay idle.)
-        gpa_id = owner
+    gpa_owner = req.copy_of or req.page_id
+    if mode_of_req.get(gpa_owner) == RV.RiscvPagingModes.DISABLE:
+        # A copy of a bare-VS page: its source page is the GPA.
+        gpa_id = gpa_owner
     else:
-        gpa_id = owner + "__gpa"
+        gpa_id = _gpa_id(_gpa_base(req.page_id, reqs_by_id), gmap)
+    gpa_sink[req.page_id] = (gpa_id, hpa_id)
+    dst_role = _DerivedRole(_RoleKind.DST, owner)
+    gpa_role = _DerivedRole(_RoleKind.GPA, owner)
     # The g-stage leaf level derives from this page's pagesize (see pagetables.py
     # generate_pt_constraints), so the GPA/HPA pages take the g-stage leaf pagesize.
     gstage_leaf_ps = req.gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB
@@ -1853,77 +2217,148 @@ def _emit_vs_two_stage(req, map_name, mode, g_mode, page_ids, reqs_by_id, mode_o
     anchor_pa = not isinstance(req.pa.relation, RecipeOffsetFrom)
     leaf_granule = _next_level_span(g_mode, gstage_leaf_ps) if req.modify_leaf_pt and anchor_pa else None
 
-    if identity:
-        # Identity section (VA == PA): the VA source is identity-drawn (VA == its own PA);
-        # the GPA and HPA are pinned SameAs it so VA == GPA == HPA. (owner == req.page_id
-        # for an identity page: its PA carries a constraint, never a SameAs alias.) The HPA
-        # frame carries the secure qualifier so the g-stage leaf lands bit 55.
-        if gpa_id not in pages:
-            pages[gpa_id] = _RawPageSpec(
-                space_name=GSTAGE_MAP_ID,
-                pagesize=gstage_leaf_ps,
-                addr=RecipeAddrSpec(relation=RecipeSameAs(req.page_id)),
-                reserve_size=req.pa_reserve_size,
-                reserve_granule=leaf_granule,
-            )
-            pages[hpa_id] = _RawPageSpec(
-                space_name=_PHYS,
-                pagesize=gstage_leaf_ps,
-                addr=RecipeAddrSpec(
-                    relation=RecipeSameAs(gpa_id),
-                    qualifiers=secure_qual,
-                ),
-                reserve_size=req.pa_reserve_size,
-            )
-            mappings.append(_RawMapping(src_id=gpa_id, dst_id=hpa_id, pt_nodes=gstage_pt_nodes))
-    elif owner == req.page_id and hpa_id not in pages:
-        # Shared physical HPA page (the real PA) and a shared GPA page pinned SameAs it.
-        hpa_geom = _rewrite_pa_relation(pa_geom, page_ids, mode_of_req, twostage)
+    if hpa_anchor:
+        va_bits = min(gpa_ctx.physical_addr_bits, RV.RiscvPagingModes.linear_addr_bits(mode) - 1)
         pages[hpa_id] = _RawPageSpec(
             space_name=_PHYS,
             pagesize=gstage_leaf_ps,
-            addr=hpa_geom,
+            addr=dataclasses.replace(pa_geom, bits=va_bits, qualifiers=set(pa_geom.qualifiers) | secure_qual),
             reserve_size=req.pa_reserve_size,
+            role=dst_role,
         )
-        pages[gpa_id] = _RawPageSpec(
-            space_name=GSTAGE_MAP_ID,
+    elif identity:
+        pages[hpa_id] = _RawPageSpec(
+            space_name=_PHYS,
             pagesize=gstage_leaf_ps,
-            addr=RecipeAddrSpec(relation=RecipeSameAs(hpa_id)),
+            addr=RecipeAddrSpec(relation=RecipeSameAs(req.page_id), qualifiers=secure_qual),
             reserve_size=req.pa_reserve_size,
-            reserve_granule=leaf_granule,
+            role=dst_role,
         )
-        # The consumer-declared GPA -> HPA g-stage leaf (HPA == GPA -> identity).
-        mappings.append(_RawMapping(src_id=gpa_id, dst_id=hpa_id, pt_nodes=gstage_pt_nodes))
-    elif leaf_granule is not None and gpa_id in pages:
-        pages[gpa_id] = dataclasses.replace(
-            pages[gpa_id],
-            reserve_granule=leaf_granule,
+    elif owner == req.page_id and hpa_id not in pages:
+        pages[hpa_id] = _RawPageSpec(
+            space_name=_PHYS,
+            pagesize=gstage_leaf_ps,
+            addr=_rewrite_pa_relation(pa_geom, page_ids, mode_of_req, twostage),
+            reserve_size=req.pa_reserve_size,
+            role=dst_role,
         )
+    if gpa_id != gpa_owner:
+        _emit_gpa(req, gmap, gpa_id, hpa_id, gstage_leaf_ps, gstage_pt_nodes, leaf_granule, reqs_by_id, gmap_of_req, pages, mappings, gpa_ctx, gpa_role, dst_role)
 
-    # VA -> GPA (VS-stage leaf). The g-stage geometry that sizes the VS table's structural
-    # identity PT nodes rides those nodes themselves (a PTGPage per non-leaf level, from
+    # VA -> GPA (VS-stage leaf). The g-stage geometry of the VS table's synthesized frames
+    # rides those nodes themselves (a PTGPage per non-leaf level, from
     # ``_vs_gstage_pt_nodes``); the leaf's rides ``gpa_id``/``hpa_id``'s own pagesize above.
     # Source-stage forced per-level PTE bits ride as pt_nodes so coloring isolates conflicting
     # VS siblings, along with modify_pt and the g-stage glevel forces the walker synthesizes.
-    frames = _modify_pt_nodes(req, map_name, mode, twostage, (pa_geom if identity else va_geom).exact is not None, pages, mappings, window_sink, reqs_by_id, g_mode)
-    mappings.append(
-        _RawMapping(
-            src_id=req.page_id,
-            dst_id=gpa_id,
-            pt_nodes=_vs_gstage_pt_nodes(req, frames, RV.RiscvPagingModes.max_levels(mode), source_levels=RV.RiscvPagingModes.max_levels(mode)),
-            pt_node_frames=frames,
-        )
+    frames = _modify_pt_nodes(req, map_name, gmap, mode, (pa_geom if identity else va_geom).exact is not None, pages, mappings, window_sink, reqs_by_id, g_mode)
+    vs_mapping = _RawMapping(
+        src_id=req.page_id,
+        dst_id=gpa_id,
+        pt_nodes=_vs_gstage_pt_nodes(req, frames, RV.RiscvPagingModes.max_levels(mode), source_levels=RV.RiscvPagingModes.max_levels(mode)),
+        pt_node_frames=frames,
     )
+    mappings.append(vs_mapping)
+    # ``pma_*_leaf_g*`` / ``pma_*_glevel<G>``: the g-stage tables walking this page's GPA ride its GPA -> HPA leaf.
+    _apply_pte_needs(req, map_name, gmap, mode, g_mode, vs_mapping, frames, mappings.find(gpa_id), pages, mappings)
 
 
-def _emit_page_mapping(req, map_name, mode, g_mode, twostage, page_ids, reqs_by_id, mode_of_req, pages, mappings, identity, window_sink):
+#: Most G leaves one VS leaf larger than its G leaf is split into (a 1 GiB VS leaf over 2 MiB G leaves).
+MAX_GLEAF_PIECES = 512
+
+
+@dataclass
+class _GpaContext:
+    """Emission state for GPAs, which are drawn independently of HPAs."""
+
+    #: ``addr::`` window id -> (and_mask, size) of its GPA window (``PageTableRequestBuilder.gpa_windows``).
+    windows: Dict[str, Tuple[int, int]]
+    physical_addr_bits: int
+    #: ``addr::`` id of each ``type=guest_physical`` random_addr -> the G map it is drawn in.
+    guest_phys_addrs: Dict[str, str] = field(default_factory=dict)
+    #: GPA base id -> the G map its GPA is drawn in; the GPA in every other G map is ``SameAs`` it.
+    home: Dict[str, str] = field(default_factory=dict)
+
+
+def _gpa_base(page_id: str, reqs_by_id: Dict[str, _PageReq]) -> str:
+    """What a page's GPA is keyed by: its ``guest_phys_name``, else its primary copy."""
+    owner = reqs_by_id[page_id].copy_of or page_id
+    share = reqs_by_id[owner].gpa_share
+    return f"gpaname::{share}" if share else owner
+
+
+def _gpa_id(base: str, gmap: str) -> str:
+    return f"{base}__gpa@{gmap}"
+
+
+def _gpa_target(target: str, gmap: str, reqs_by_id: Dict[str, _PageReq], ctx: _GpaContext, pages: Dict[str, _RawPageSpec]) -> Optional[str]:
+    """The GPA page a GPA relation names in ``gmap``: a phys window's GPA window, or a page's GPA."""
+    if target in ctx.windows:
+        window_id = _gpa_id(target, gmap)
+        if window_id not in pages:
+            and_mask, size = ctx.windows[target]
+            pages[window_id] = _RawPageSpec(space_name=gmap, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec(and_mask=and_mask), reserve_size=size)
+        return window_id
+    if target in reqs_by_id:
+        return _gpa_id(_gpa_base(target, reqs_by_id), gmap)
+    if target in ctx.guest_phys_addrs:
+        if ctx.guest_phys_addrs[target] != gmap:
+            raise ValueError(f"{target[len('addr::'):]} is a GPA of G map {ctx.guest_phys_addrs[target]}; a page whose GPA is drawn in {gmap} cannot name it")
+        return target
+    return None
+
+
+def _emit_gpa(req, gmap, gpa_id, hpa_id, gstage_leaf_ps, gstage_pt_nodes, leaf_granule, reqs_by_id, gmap_of_req, pages, mappings, ctx, gpa_role, dst_role) -> None:
+    """Declare ``gpa_id`` (an independently drawn GPA) and its G leaves onto ``hpa_id``, once.
+
+    The GPA is drawn in the G map of its owner (or first ``guest_phys_name`` declarer) and pinned
+    ``SameAs`` that in any other G map. Relations in the owner's GPA spec land on the GPA of
+    the page or phys window they name. A VS leaf larger than the G leaf gets one G leaf per
+    piece (at most :data:`MAX_GLEAF_PIECES`), contiguous in GPA and HPA."""
+    if gpa_id in pages:
+        if leaf_granule is not None:
+            pages[gpa_id] = dataclasses.replace(pages[gpa_id], reserve_granule=leaf_granule)
+        return
+    base = _gpa_base(req.page_id, reqs_by_id)
+    owner = req.copy_of or req.page_id
+    home = ctx.home.setdefault(base, gmap_of_req.get(owner, gmap))
+    if home != gmap:
+        addr = RecipeAddrSpec(relation=RecipeSameAs(_gpa_id(base, home)))
+    else:
+        addr = reqs_by_id[owner].gpa or RecipeAddrSpec()
+        rel = addr.relation
+        if rel is not None:
+            target = _gpa_target(rel.target, gmap, reqs_by_id, ctx, pages)
+            addr = dataclasses.replace(addr, relation=None if target is None else dataclasses.replace(rel, target=target))
+    reserve = reqs_by_id[owner].gpa_reserve_size if home == gmap else None
+    pages[gpa_id] = _RawPageSpec(space_name=gmap, pagesize=gstage_leaf_ps, addr=addr, reserve_size=reserve, reserve_granule=leaf_granule, role=gpa_role)
+    mappings.append(_RawMapping(src_id=gpa_id, dst_id=hpa_id, pt_nodes=gstage_pt_nodes))
+    g_bytes = RV.RiscvPageSizes.memory(gstage_leaf_ps)
+    pieces = RV.RiscvPageSizes.memory(req.pagesize) // g_bytes
+    if pieces > MAX_GLEAF_PIECES:
+        raise ValueError(f"{req.page_id}: its VS leaf needs {pieces} G leaves of {gstage_leaf_ps.name[1:].lower()}, more than {MAX_GLEAF_PIECES}")
+    for k in range(1, pieces):
+        piece = f"{gpa_id}#{k}"
+        pages[piece] = _RawPageSpec(space_name=gmap, pagesize=gstage_leaf_ps, addr=RecipeAddrSpec(relation=RecipeOffsetFrom(gpa_id, k * g_bytes)), role=gpa_role)
+        hpa_piece = f"{hpa_id}#{k}"
+        if hpa_piece not in pages:
+            pages[hpa_piece] = _RawPageSpec(space_name=_PHYS, pagesize=gstage_leaf_ps, addr=RecipeAddrSpec(relation=RecipeOffsetFrom(hpa_id, k * g_bytes)), role=dst_role)
+        mappings.append(_RawMapping(src_id=piece, dst_id=hpa_piece, pt_nodes=gstage_pt_nodes))
+
+
+def _emit_page_mapping(req, map_name, gmap, mode, g_mode, twostage, page_ids, reqs_by_id, mode_of_req, gmap_of_req, pages, mappings, identity, window_sink, gpa_sink, gpa_ctx):
     """Turn one logical page request into recipe ``_RawPageSpec`` s + ``_RawMapping`` s.
 
     Four shapes: single-stage (VA -> PA leaf), single-stage disabled (one physical page,
-    VA == PA, no table), VS-enabled two-stage (VA -> GPA + GPA -> HPA with GPA == HPA, see
+    VA == PA, no table), VS-enabled two-stage (VA -> GPA + GPA -> HPA, see
     :func:`_emit_vs_two_stage`), and bare VS-stage (the guest walks hgatp directly: a
-    GPA -> HPA leaf in map_hyp). ``identity`` marks a VA == PA page (an identity section):
-    the source is given its physical spec and its destination is pinned ``SameAs`` it."""
+    GPA -> HPA leaf in ``gmap``). ``identity`` marks a VA == PA page (an identity section):
+    the source is given its physical spec and its destination the same address.
+
+    ``gpa_sink`` records each two-stage source's (GPA page id, HPA page id). ``gpa_ctx`` holds
+    the GPA draws of VS-enabled pages. A bare-VS page's GPA is its VA. Under
+    ``featmanager.bare_vs_over_gstage`` the generator only marks identity the sections the guest
+    reaches by literal address (saplic, imsic_sfile) or that ``--identity_map_code`` / wysiwyg
+    ask for; its M-only sections are untranslated."""
     va_geom = req.va
     pa_geom = req.pa
 
@@ -1934,13 +2369,13 @@ def _emit_page_mapping(req, map_name, mode, g_mode, twostage, page_ids, reqs_by_
         return
 
     if twostage and mode != RV.RiscvPagingModes.DISABLE:
-        # VS-enabled two-stage: two mappings (VA -> GPA -> HPA), GPA constrained SameAs HPA.
-        _emit_vs_two_stage(req, map_name, mode, g_mode, page_ids, reqs_by_id, mode_of_req, twostage, va_geom, pa_geom, pages, mappings, identity, window_sink)
+        # VS-enabled two-stage: two mappings (VA -> GPA -> HPA).
+        _emit_vs_two_stage(req, map_name, gmap, mode, g_mode, page_ids, reqs_by_id, mode_of_req, gmap_of_req, twostage, va_geom, pa_geom, pages, mappings, identity, window_sink, gpa_sink, gpa_ctx)
         return
 
     # Bare VS-stage (twostage, DISABLE mode: the guest walks hgatp directly) or single-stage:
     # one source -> leaf mapping.
-    src_space = GSTAGE_MAP_ID if twostage else map_name
+    src_space = gmap if twostage else map_name
     src_granule = req.va_reserve_granule
     if twostage and req.modify_leaf_pt and not isinstance(req.pa.relation, RecipeOffsetFrom):
         # Bare VS: the source page *is* the GPA; exclusivity is one level above its leaf.
@@ -1971,36 +2406,46 @@ def _emit_page_mapping(req, map_name, mode, g_mode, twostage, page_ids, reqs_by_
     # destination; otherwise this page owns a fresh destination.
     owner = _pa_owner(req.page_id, reqs_by_id)
     dst_id = _phys_page_id(owner, mode_of_req, twostage)
+    if twostage:
+        # Bare VS: the source page is the GPA (GPA == VA).
+        gpa_sink[req.page_id] = (req.page_id, dst_id)
+    dst_role = None if dst_id == owner else _DerivedRole(_RoleKind.DST, owner)
     if identity:
-        pages[dst_id] = _RawPageSpec(space_name=_PHYS, pagesize=req.pagesize, addr=RecipeAddrSpec(relation=RecipeSameAs(req.page_id)), reserve_size=req.pa_reserve_size)
+        # Under a bare VS-stage a fixed single-page identity section (saplic, imsic_sfile) pins
+        # the GPA and HPA to that value. A code block (``--identity_map_code`` / wysiwyg) has
+        # OffsetFrom members inside its reservation, so its HPA follows its GPA.
+        exact = twostage and pa_geom.exact is not None and pa_geom.relation is None and req.pa_reserve_size is None
+        dst_addr = RecipeAddrSpec(exact=pa_geom.exact) if exact else RecipeAddrSpec(relation=RecipeSameAs(req.page_id))
+        pages[dst_id] = _RawPageSpec(space_name=_PHYS, pagesize=req.pagesize, addr=dst_addr, reserve_size=req.pa_reserve_size, role=dst_role)
     elif owner == req.page_id and dst_id not in pages:
-        pages[dst_id] = _RawPageSpec(space_name=_PHYS, pagesize=req.pagesize, addr=_rewrite_pa_relation(pa_geom, page_ids, mode_of_req, twostage), reserve_size=req.pa_reserve_size)
+        pages[dst_id] = _RawPageSpec(space_name=_PHYS, pagesize=req.pagesize, addr=_rewrite_pa_relation(pa_geom, page_ids, mode_of_req, twostage), reserve_size=req.pa_reserve_size, role=dst_role)
 
     # Single-stage / bare-VS leaf. Source-stage forced per-level bits ride as pt_nodes so
     # coloring isolates conflicting siblings; a single-stage modify_pt page pins its PT-node
     # frames (a bare-VS g-stage source builds no VS table, so it declares none).
-    frames = _modify_pt_nodes(req, map_name, mode, twostage, (pa_geom if identity else va_geom).exact is not None, pages, mappings, window_sink, reqs_by_id, g_mode)
-    mappings.append(
-        _RawMapping(
-            src_id=req.page_id,
-            dst_id=dst_id,
-            # A bare-VS source's level keys are the NOMINAL indices of its absent VS stage,
-            # re-interpreted downstream rather than addressed in its own g-stage tree, so only
-            # the single-stage form has a level range to trim to.
-            pt_nodes=_vs_gstage_pt_nodes(req, frames, source_levels=(0 if twostage else RV.RiscvPagingModes.max_levels(mode))),
-            pt_node_frames=frames,
-        )
+    frames = _modify_pt_nodes(req, map_name, gmap if twostage else None, mode, (pa_geom if identity else va_geom).exact is not None, pages, mappings, window_sink, reqs_by_id, g_mode)
+    leaf_mapping = _RawMapping(
+        src_id=req.page_id,
+        dst_id=dst_id,
+        # A bare-VS source's level keys are the NOMINAL indices of its absent VS stage,
+        # re-interpreted downstream rather than addressed in its own g-stage tree, so only
+        # the single-stage form has a level range to trim to.
+        pt_nodes=_vs_gstage_pt_nodes(req, frames, source_levels=(0 if twostage else RV.RiscvPagingModes.max_levels(mode))),
+        pt_node_frames=frames,
     )
+    mappings.append(leaf_mapping)
+    # Bare VS: ``pma_*`` names the g-stage walk of this (GPA) source page itself.
+    _apply_pte_needs(req, map_name, gmap if twostage else None, mode, g_mode, leaf_mapping, frames, leaf_mapping if twostage else None, pages, mappings)
 
 
 def _modify_pt_nodes(
     req: _PageReq,
     map_name: str,
+    gmap: Optional[str],
     mode: "RV.RiscvPagingModes",
-    twostage: bool,
     src_exact: bool,
     pages: Dict[str, _RawPageSpec],
-    mappings: List["_RawMapping"],
+    mappings: _MappingList,
     window_sink: List[Tuple[str, int, str, str]],
     reqs_by_id: Dict[str, _PageReq],
     g_mode: "RV.RiscvPagingModes" = RV.RiscvPagingModes.DISABLE,
@@ -2009,7 +2454,7 @@ def _modify_pt_nodes(
     ``modify_nonleaf_pt`` map, returning the ``{level_or_LEAF: frame_id}`` frames to pin.
 
     A ``modify_pt`` test writes its own live page-table entries at runtime through the
-    symbols ``{lin}__pt_level{N}`` / ``{lin}__pt_level{N}__phys``. RieMap has no knowledge
+    symbols ``{lin}__pt_level{N}`` (VA) / ``__phys`` (HPA) / ``__gpa`` (VS map). RieMap has no knowledge
     of that read-back: RiescueD declares it entirely with ordinary primitives.
 
     For a ``modify_pt`` map, at every walk level ``L`` (leaf..root) this pins the node's
@@ -2027,12 +2472,10 @@ def _modify_pt_nodes(
     too, not just leaf+1..root.
 
     A frame lives in the physical leaf domain for a single-stage map and in the GPA domain
-    (``GSTAGE_MAP_ID``) for a VS-stage map -- the builder auto-identity-maps a ``Stage.G``
-    frame to its HPA, so a VS-stage window is a guest VA -> GPA (frame) -> HPA walk. A
-    bare-VS g-stage source builds no VS table (``mode`` DISABLE), so it
-    declares no windows. A frame carrying forced
-    g-stage PTE bits declares its own GPA -> HPA mapping rather than taking that plain
-    identity (:func:`_declare_frame_gstage_leaf`).
+    (``gmap``) for a VS-stage map, where it declares its own GPA -> HPA mapping onto an
+    independently drawn HPA (:func:`_declare_frame_gstage_leaf`), so a VS-stage window is a
+    guest VA -> GPA (frame) -> HPA walk. A bare-VS g-stage source builds no VS table
+    (``mode`` DISABLE), so it declares no windows.
 
     An *exact* source VA already fixes every level index (coloring never moves it), so a
     pure ``modify_nonleaf_pt`` (isolation-only) needs no frame pin there.
@@ -2054,7 +2497,8 @@ def _modify_pt_nodes(
     if leaf_level > root_level:
         return {}
     # A frame lives in the GPA domain for a VS-stage map, the physical leaf domain otherwise.
-    frame_space = GSTAGE_MAP_ID if twostage else _PHYS
+    twostage = gmap is not None
+    frame_space = gmap if twostage else _PHYS
     # Both flavours own every level's frame (leaf..root); only modify_pt windows them.
     frame_levels = list(range(leaf_level, root_level + 1))
     window_levels = list(frame_levels) if modify_pt else []
@@ -2084,9 +2528,11 @@ def _modify_pt_nodes(
             # Shared root frame (one satp/vsatp per space, so it can carry no per-page g-stage
             # geometry) -- and no g-stage force ever names it, see _declare_frame_gstage_leaf.
             frame_id = f"__ptroot::{map_name}"
+            frame_role = _DerivedRole(_RoleKind.ROOT, map_name)
             frame_ps: RV.RiscvPageSizes = RV.RiscvPageSizes.S4KB
         else:
             frame_id = f"{owner}__ptframe{level}"
+            frame_role = _DerivedRole(_RoleKind.FRAME, owner, level, vs=twostage)
             # Under g-stage a VS PT-node frame's *g-stage* geometry is the page's g-stage
             # non-leaf pagesize -- exactly what the engine's auto (unpinned) frame draw uses
             # (``Pagetables._gstage_nonleaf_geometry``, reading the PTGPage this pin replaces).
@@ -2105,6 +2551,7 @@ def _modify_pt_nodes(
                 pagesize=frame_ps,
                 addr=RecipeAddrSpec(),
                 reserve_granule=granule,
+                role=frame_role,
             )
             if twostage:
                 _declare_frame_gstage_leaf(
@@ -2113,7 +2560,7 @@ def _modify_pt_nodes(
                     frame_id,
                     pages,
                     mappings,
-                    identity_only=level == root_level,
+                    unforced=level == root_level,
                 )
         frames[_frame_key(level, leaf_level)] = frame_id
 
@@ -2122,7 +2569,7 @@ def _modify_pt_nodes(
         window_id = f"{req.page_id}__ptwin{level}"
         if window_id in pages:
             continue
-        pages[window_id] = _RawPageSpec(space_name=map_name, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec(and_mask=0xFFFFFFFFFFFFF000))
+        pages[window_id] = _RawPageSpec(space_name=map_name, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec(and_mask=0xFFFFFFFFFFFFF000), role=_DerivedRole(_RoleKind.WINDOW, req.page_id, level))
         mappings.append(
             _RawMapping(
                 src_id=window_id,
@@ -2134,6 +2581,236 @@ def _modify_pt_nodes(
     return frames
 
 
+def pte_pma_frames(
+    mode: "RV.RiscvPagingModes",
+    g_mode: "RV.RiscvPagingModes",
+    pagesize: "RV.RiscvPageSizes",
+    gleaf: "Optional[RV.RiscvPageSizes]",
+    gnonleaf: "Optional[RV.RiscvPageSizes]",
+) -> Tuple[Dict[Tuple[Optional[int], Optional[int]], "RV.RiscvPageSizes"], Dict[str, List[Tuple[Optional[int], Optional[int]]]]]:
+    """Every concrete ``(level, glevel)`` frame a page's walk has, with the frame's size,
+    plus the frames each symbolic selector (``PTE_SELECTORS``) names.
+
+    ``mode`` is the page's map mode and ``g_mode`` the g-stage mode (DISABLE when single
+    stage). A bare-VS page has no VS tables, only the g-stage walk of its GPA.
+    Under two-stage a VS frame below the root takes the page's g-stage non-leaf geometry,
+    as RieMap gives an unpinned one; the hgatp root is RieMap's 2 MiB root frame.
+    """
+    s4k = RV.RiscvPageSizes.S4KB
+
+    def walk(walk_mode: "RV.RiscvPagingModes", leaf: "RV.RiscvPageSizes") -> range:
+        return range(RV.RiscvPageSizes.pt_leaf_level(leaf), RV.RiscvPagingModes.max_levels(walk_mode))
+
+    frames: Dict[Tuple[Optional[int], Optional[int]], RV.RiscvPageSizes] = {}
+    selectors: Dict[str, List[Tuple[Optional[int], Optional[int]]]] = {name: [] for name in PTE_SELECTORS}
+
+    def gstage(level: Optional[int], leaf: "RV.RiscvPageSizes", stage: str) -> None:
+        g_root = RV.RiscvPagingModes.max_levels(g_mode) - 1
+        levels = walk(g_mode, leaf)
+        for g in levels:
+            frames[(level, g)] = RV.RiscvPageSizes.S2MB if g == g_root else s4k
+            selectors[f"{stage}_gleaf" if g == levels[0] else f"{stage}_gnonleaf"].append((level, g))
+
+    twostage = g_mode != RV.RiscvPagingModes.DISABLE
+    if mode == RV.RiscvPagingModes.DISABLE:
+        if twostage:
+            gstage(None, pagesize, "leaf")
+        return frames, selectors
+    root = RV.RiscvPagingModes.max_levels(mode) - 1
+    leaf_level = RV.RiscvPageSizes.pt_leaf_level(pagesize)
+    for level in walk(mode, pagesize):
+        frame = (gnonleaf or s4k) if twostage and level != root else s4k
+        frames[(level, None)] = frame
+        selectors["leaf" if level == leaf_level else "nonleaf"].append((level, None))
+        if twostage:
+            gstage(level, frame, "nonleaf")
+    if twostage:
+        gstage(None, gleaf or s4k, "leaf")
+    return frames, selectors
+
+
+@dataclass
+class _PteNeeds:
+    """A page's ``pte_needs`` by where each key is declared."""
+
+    #: Non-root own-walk level -> needs (``PTNode.needs``).
+    own: Dict[int, _FrameNeed] = field(default_factory=dict)
+    #: (non-root VS level, g-level below the g-root) -> needs (``PTGPage.pt_nodes[g].needs``).
+    frame_g: Dict[Tuple[int, int], _FrameNeed] = field(default_factory=dict)
+    #: G-level below the g-root of the walk translating the page's GPA -> needs.
+    data_g: Dict[int, _FrameNeed] = field(default_factory=dict)
+    #: (space name, None) for a root frame, (VS map name, g-level) for its g-stage walk -> needs.
+    roots: Dict[Tuple[str, Optional[int]], _FrameNeed] = field(default_factory=dict)
+
+
+def _page_label(page_id: str) -> str:
+    """``page::<map>::<lin>`` as the directive names it."""
+    parts = page_id.split("::")
+    return f"page_mapping {parts[2]} (map {parts[1]})" if len(parts) == 3 and parts[0] == "page" else page_id
+
+
+def pte_root_target(key: Tuple[Optional[int], Optional[int]], map_name: str, gmap: Optional[str], mode: "RV.RiscvPagingModes", g_mode: "RV.RiscvPagingModes") -> Optional[Tuple[str, Optional[int]]]:
+    """The space-wide root frame ``key`` names in ``map_name``'s walk, else None: ``(space, None)``
+    for a root table, ``(VS map, g-level)`` for the g-stage walk of its root (``gmap`` None: single stage)."""
+    level, glevel = key
+    if gmap is not None and glevel == RV.RiscvPagingModes.max_levels(g_mode) - 1:
+        return (gmap, None)
+    if level is not None and mode != RV.RiscvPagingModes.DISABLE and level == RV.RiscvPagingModes.max_levels(mode) - 1:
+        return (map_name, glevel)
+    return None
+
+
+def _same_needs(a: _FrameNeed, b: _FrameNeed) -> bool:
+    return dict(a.needs) == dict(b.needs)
+
+
+def _split_pte_needs(req: _PageReq, map_name: str, gmap: Optional[str], mode: "RV.RiscvPagingModes", g_mode: "RV.RiscvPagingModes") -> _PteNeeds:
+    """Route ``req.pte_needs`` to the declaration each key becomes (``gmap`` None: single stage)."""
+    out = _PteNeeds()
+    for (level, glevel), need in req.pte_needs.items():
+        target = pte_root_target((level, glevel), map_name, gmap, mode, g_mode)
+        if target is not None:
+            if not _same_needs(out.roots.get(target, need), need):
+                raise ValueError(f"pma_*/pmp_*: {_page_label(req.page_id)} places the root table of G map '{gmap}' in two different attribute regions")
+            out.roots[target] = need
+        elif level is None:
+            assert glevel is not None
+            out.data_g[glevel] = need
+        elif glevel is None:
+            out.own[level] = need
+        else:
+            out.frame_g[(level, glevel)] = need
+    return out
+
+
+def _put_needs(pt_nodes: Dict[Any, PTNode], level: int, leaf_level: int, need: _FrameNeed, who: str) -> Any:
+    """Declare ``need`` on the node at ``level``, keeping what it already declares; returns the node's key."""
+    key = LEAF if level == leaf_level and level not in pt_nodes and LEAF in pt_nodes else level
+    node = pt_nodes.get(key)
+    if node is None:
+        pt_nodes[key] = PTNode(needs=need.needs)
+        return key
+    if node.needs and dict(node.needs) != need.needs:
+        raise ValueError(f"pma_*/pmp_*: {who} place one page-table frame at level {level} in two different attribute regions")
+    pt_nodes[key] = PTNode(page=node.page, attrs=node.attrs, choice=node.choice, needs=need.needs)
+    return key
+
+
+def _put_mapping_needs(mapping: _RawMapping, level: int, leaf_level: int, need: _FrameNeed, who: str) -> None:
+    """:func:`_put_needs` on ``mapping``'s own node, recording the directive asking."""
+    key = _put_needs(mapping.pt_nodes, level, leaf_level, need, who)
+    mapping.need_owners.setdefault((key, None), need.owner)
+
+
+def _put_g_needs(mapping: _RawMapping, level: int, leaf_level: int, glevel: int, need: _FrameNeed, frame_size: "RV.RiscvPageSizes", who: str) -> None:
+    """Declare ``need`` on the g-level ``glevel`` frame translating the VS frame at ``level``."""
+    pt_nodes = mapping.pt_nodes
+    key = LEAF if level == leaf_level and level not in pt_nodes and LEAF in pt_nodes else level
+    node = pt_nodes.get(key)
+    ptg = node.page if node is not None and isinstance(node.page, PTGPage) else PTGPage(pagesize=frame_size)
+    pagesize = ptg.pagesize.preferred if isinstance(ptg.pagesize, Choice) else ptg.pagesize
+    g_nodes = dict(ptg.pt_nodes)
+    g_key = _put_needs(g_nodes, glevel, RV.RiscvPageSizes.pt_leaf_level(pagesize), need, who)
+    page = PTGPage(pt_nodes=g_nodes, pagesize=ptg.pagesize, identity=ptg.identity)
+    pt_nodes[key] = PTNode(page=page) if node is None else PTNode(page=page, attrs=node.attrs, choice=node.choice, needs=node.needs)
+    mapping.need_owners.setdefault((key, g_key), need.owner)
+
+
+def _frame_page_needs(pages: Dict[str, _RawPageSpec], frame_id: str, need: _FrameNeed, who: str) -> None:
+    """Declare ``need`` on a pinned frame: on its HPA when it is a VS frame."""
+    hpa_id = frame_id + "__hpa"
+    placed = hpa_id if hpa_id in pages else frame_id
+    spec = pages[placed]
+    if spec.addr.needs and spec.addr.needs != need.needs:
+        raise ValueError(f"pma_*/pmp_*: {who} place page-table frame {frame_id} in two different attribute regions")
+    pages[placed] = dataclasses.replace(spec, addr=dataclasses.replace(spec.addr, needs=need.needs, owner=need.owner))
+
+
+def _apply_pte_needs(
+    req: _PageReq,
+    map_name: str,
+    gmap: Optional[str],
+    mode: "RV.RiscvPagingModes",
+    g_mode: "RV.RiscvPagingModes",
+    mapping: _RawMapping,
+    frames: Dict[Any, str],
+    data_mapping: Optional[_RawMapping],
+    pages: Dict[str, _RawPageSpec],
+    mappings: _MappingList,
+) -> None:
+    """Declare ``req``'s non-root ``pma_*`` / ``pmp_*`` frames: needs on its own walk's nodes, or
+    on the frames it pins, and on the g-stage walk of its GPA through ``data_mapping``."""
+    if not req.pte_needs:
+        return
+    split = _split_pte_needs(req, map_name, gmap, mode, g_mode)
+    leaf_level = RV.RiscvPageSizes.pt_leaf_level(req.pagesize)
+    who = f"{_page_label(req.page_id)} and its sharers"
+    for level, need in split.own.items():
+        frame_id = frames.get(_frame_key(level, leaf_level))
+        if frame_id is not None:
+            _frame_page_needs(pages, frame_id, need, who)
+        else:
+            _put_mapping_needs(mapping, level, leaf_level, need, who)
+    for (level, glevel), need in split.frame_g.items():
+        frame_id = frames.get(_frame_key(level, leaf_level))
+        if frame_id is not None:
+            _put_mapping_needs(mappings.by_src(frame_id), glevel, RV.RiscvPageSizes.pt_leaf_level(pages[frame_id].pagesize), need, who)
+        else:
+            _put_g_needs(mapping, level, leaf_level, glevel, need, req.gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB, who)
+    if data_mapping is not None and split.data_g:
+        # Every sharer of the GPA (map copies, guest_phys_name) walks this one leaf.
+        data_leaf = RV.RiscvPageSizes.pt_leaf_level(pages[data_mapping.src_id].pagesize)
+        who = f"{_page_label(req.page_id)} and the mappings sharing its guest-physical page"
+        for glevel, need in split.data_g.items():
+            _put_mapping_needs(data_mapping, glevel, data_leaf, need, who)
+
+
+_RootNeeds = Dict[str, Tuple[Optional[_FrameNeed], Dict[int, _FrameNeed]]]
+
+
+def _declare_root_needs(trb: "PageTableRequestBuilder", pages: Dict[str, _RawPageSpec], mappings: _MappingList) -> _RootNeeds:
+    """Declare what the root frames ``pma_*`` / ``pmp_*`` name need: on the space (``Space.root_needs``), on the
+    frame a ``modify_pt`` family pins, or, for a VS root RiescueD declares itself, returned as
+    ``{map: (root need, {g-level: need})}`` for :func:`_declare_vs_root_frames`. A root
+    is shared by its whole space, so two mappings asking differently of it is an error."""
+    requested: Dict[Tuple[str, Optional[int]], Tuple[_FrameNeed, str]] = {}
+    for map_name, reqs in trb.page_reqs_by_map.items():
+        if trb.spaces_by_name[map_name].stage is Stage.G:
+            continue
+        mode = trb.spaces_by_name[map_name].paging_mode
+        gmap = trb.gmap_of.get(map_name)
+        g_mode = trb._g_mode_for_map(map_name)
+        for req in reqs:
+            for target, need in _split_pte_needs(req, map_name, gmap, mode, g_mode).roots.items():
+                first = requested.setdefault(target, (need, req.page_id))
+                if not _same_needs(first[0], need):
+                    what = "root table" if target[1] is None else f"g-level {target[1]} table translating the root"
+                    raise ValueError(f"pma_*/pmp_*: {_page_label(first[1])} and {_page_label(req.page_id)} place the {what} of address space '{target[0]}' in different attribute regions")
+    for target, needs in trb.pool.pte_root_needs.items():
+        if target[0] in trb.spaces_by_name:
+            owner = NeedOwner(name=f"pte_root_{target[0]}", source="--pte_in_pma_pct")
+            requested.setdefault(target, (_FrameNeed(needs, owner), "--pte_in_pma_pct"))
+    vs_roots: _RootNeeds = {}
+    for (space_name, glevel), (need, page_id) in requested.items():
+        pinned = f"__ptroot::{space_name}"
+        who = f"{_page_label(page_id)} and the modify_pt pin of the root"
+        if pinned in pages:
+            if glevel is None:
+                _frame_page_needs(pages, pinned, need, who)
+            else:
+                _put_mapping_needs(mappings.by_src(pinned), glevel, RV.RiscvPageSizes.pt_leaf_level(pages[pinned].pagesize), need, who)
+        elif trb.spaces_by_name[space_name].stage is Stage.VS:
+            root, g_levels = vs_roots.setdefault(space_name, (None, {}))
+            if glevel is None:
+                vs_roots[space_name] = (need, g_levels)
+            else:
+                g_levels[glevel] = need
+        else:
+            trb.spaces_by_name[space_name] = dataclasses.replace(trb.spaces_by_name[space_name], root_needs=need.needs)
+            trb.root_need_owners[(space_name, None)] = need.owner
+    return vs_roots
+
+
 def _declare_frame_gstage_leaf(
     req: _PageReq,
     level: int,
@@ -2141,7 +2818,7 @@ def _declare_frame_gstage_leaf(
     pages: Dict[str, _RawPageSpec],
     mappings: List["_RawMapping"],
     *,
-    identity_only: bool = False,
+    unforced: bool = False,
 ) -> None:
     """Declare a pinned PT-node frame's own GPA -> HPA g-stage mapping, carrying the g-stage
     PTE bits this page forces on that frame.
@@ -2154,23 +2831,22 @@ def _declare_frame_gstage_leaf(
     here: it is one table per space, so no single page may force its g-stage translation.
 
     An *unpinned* frame takes those bits from a :class:`~riescue.riemap.request.PTGPage` on the
-    VS node, because RieMap allocates and identity-maps that frame itself. A pinned frame is a
-    real declared :class:`~riescue.riemap.request.Page`, and RieMap synthesizes no identity
-    leaf for a GPA a consumer mapping already translates
-    (:meth:`PageTableBuilder._explicit_target_gpas`) -- so the forced bits must ride the
-    frame's OWN mapping, which also replaces the plain valid identity
-    :meth:`PageTableBuilder._prepare_pinned_frames` would otherwise auto-declare. Without a
-    force there is nothing to say and that auto identity stands.
+    VS node, because RieMap allocates and translates that frame itself. A pinned frame is a
+    real declared :class:`~riescue.riemap.request.Page`, so its G-stage translation is this
+    mapping, onto an HPA drawn apart from the frame's GPA. ``unforced`` (the shared root frame)
+    declares the plain valid leaf.
 
-    The g-stage leaf defaults to a valid identity (U comes from the engine's always-user
+    The g-stage leaf defaults to valid with R/W/X/A/D set (U comes from the engine's always-user
     g-stage default) with the forced bits overlaid; a force on a g-stage NON-leaf level lands
     on that level's pointer PTE."""
-    matrix = {} if identity_only else resolve.gstage_frame_pt_node_levels(req.attrs, level + 1)
+    matrix = {} if unforced else resolve.gstage_frame_pt_node_levels(req.attrs, level + 1)
     hpa_id = frame_id + "__hpa"
     if hpa_id in pages:
         return
-    frame_ps = pages[frame_id].pagesize
-    pages[hpa_id] = _RawPageSpec(space_name=_PHYS, pagesize=frame_ps, addr=RecipeAddrSpec(relation=RecipeSameAs(frame_id)), reserve_size=pages[frame_id].reserve_size)
+    frame = pages[frame_id]
+    frame_ps = frame.pagesize
+    role = None if frame.role is None else dataclasses.replace(frame.role, backing=True)
+    pages[hpa_id] = _RawPageSpec(space_name=_PHYS, pagesize=frame_ps, addr=RecipeAddrSpec(), reserve_size=frame.reserve_size, role=role)
     g_leaf_level = RV.RiscvPageSizes.pt_leaf_level(frame_ps)
     pt_nodes: Dict[Any, PTNode] = {}
     for g_level, bits in matrix.items():
@@ -2192,7 +2868,8 @@ def _materialize(page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMa
     file; this resolves purely by readiness, mirroring the allocator's own topological
     resolution at solve time. Unresolvable input is diagnosed by kind: a relation
     target no recipe declares is a *missing target*, and recipes still waiting once
-    nothing remains to ready them form a *dependency cycle*.
+    nothing remains to ready them form a *dependency cycle*. The VS table frames RieMap
+    synthesizes get GPAs apart from their HPAs.
     """
 
     def _resolve_relation(rel: RecipeRelation) -> Relation:
@@ -2231,12 +2908,16 @@ def _materialize(page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMa
         rel = spec.addr.relation
         addr = spec.addr.to_addrspec(None if rel is None else _resolve_relation(rel))
         space = phys if spec.space_name == _PHYS else spaces_by_name[spec.space_name]
+        physical = spec.space_name == _PHYS
         built[id_] = Page(
             space=space,
             pagesize=spec.pagesize,
             addr=addr,
             reserve_size=spec.reserve_size,
             reserve_granule=spec.reserve_granule,
+            span=spec.addr.span if physical else None,
+            # An exact-size need constrains the span, so it rides with it.
+            needs=(spec.addr.needs or {}) if physical or spec.addr.span is None else {},
         )
         ready.extend(dependents.get(id_, ()))
 
@@ -2272,13 +2953,13 @@ def _materialize(page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMa
                     continue
                 pt_nodes[level] = dataclasses.replace(
                     node,
-                    page=PTGPage(identity=True),
+                    page=PTGPage(),
                 )
             max_level = RV.RiscvPagingModes.max_levels(built[m.src_id].space.paging_mode) - 1
             for level in range(leaf_level + 1, max_level):
                 pt_nodes.setdefault(
                     level,
-                    PTNode(page=PTGPage(identity=True)),
+                    PTNode(page=PTGPage()),
                 )
         for level, frame_id in m.pt_node_frames.items():
             existing = pt_nodes.get(level)
@@ -2288,7 +2969,9 @@ def _materialize(page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMa
     return built, mappings
 
 
-def _declare_vs_root_frames(trb: "PageTableRequestBuilder", phys: Space, page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMapping]) -> List[Tuple[Page, Page, Mapping]]:
+def _declare_vs_root_frames(
+    trb: "PageTableRequestBuilder", phys: Space, page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMapping], root_needs: _RootNeeds
+) -> List[Tuple[Page, Page, Mapping]]:
     """Declare every unpinned VS map's root frame on its :class:`Space` (``root_frame``).
 
     A ``modify_pt`` / ``modify_nonleaf_pt`` map already pins its space's root frame --
@@ -2297,9 +2980,11 @@ def _declare_vs_root_frames(trb: "PageTableRequestBuilder", phys: Space, page_sp
     the recipes are materialized). ``Space`` is frozen, so each root-bearing space is
     replaced in ``trb.spaces_by_name`` before materialization can reference it.
 
-    The root pages and their GPA -> HPA identity mappings are constructed but NOT added to
+    The root pages (GPA drawn apart from its HPA) and their GPA -> HPA mappings are constructed but NOT added to
     the builder; they are returned ((root_hpa, root_gpa, mapping), in space order) so the
     caller hands them over alongside the materialized declarations as ordinary mappings.
+
+    ``root_needs`` is what a root's HPA and the g-stage tables translating its GPA need.
     """
     declarations: List[Tuple[Page, Page, Mapping]] = []
     for map_name, space in list(trb.spaces_by_name.items()):
@@ -2308,67 +2993,105 @@ def _declare_vs_root_frames(trb: "PageTableRequestBuilder", phys: Space, page_sp
         root_level = RV.RiscvPagingModes.max_levels(space.paging_mode) - 1
         if any(page_specs[m.src_id].space_name == map_name and root_level in m.pt_node_frames for m in mapping_specs):
             continue
-        gspace = next(
-            (
-                trb.spaces_by_name[page_specs[m.dst_id].space_name]
-                for m in mapping_specs
-                if page_specs[m.src_id].space_name == map_name and page_specs[m.dst_id].space_name in trb.spaces_by_name and trb.spaces_by_name[page_specs[m.dst_id].space_name].stage is Stage.G
-            ),
-            None,
-        )
-        if gspace is None:
+        if not any(page_specs[m.src_id].space_name == map_name for m in mapping_specs):
             continue
+        gspace = trb.spaces_by_name[trb.gmap_of[map_name]]
+        need, g_levels = root_needs.get(map_name, (None, {}))
         root_hpa = Page(
             space=phys,
             pagesize=RV.RiscvPageSizes.S4KB,
             addr=AddrSpec(
                 qualifiers={
                     RV.AddressQualifiers.ADDRESS_DRAM,
-                }
+                },
             ),
+            needs=need.needs if need is not None else {},
         )
+        if need is not None:
+            trb.need_owners[root_hpa] = need.owner
         root_gpa = Page(
             space=gspace,
             pagesize=RV.RiscvPageSizes.S4KB,
-            addr=AddrSpec(relation=SameAs(root_hpa)),
+            addr=AddrSpec(),
         )
-        declarations.append(
-            (
-                root_hpa,
-                root_gpa,
-                Mapping(
-                    src=root_gpa,
-                    dst=root_hpa,
-                    pt_nodes={
-                        LEAF: PTNode(
-                            attrs={
-                                "v": 1,
-                                "r": 1,
-                                "w": 1,
-                                "x": 1,
-                                "u": 1,
-                                "a": 1,
-                                "d": 1,
-                            }
-                        )
-                    },
-                ),
-            )
-        )
+        pt_nodes: Dict[Any, PTNode] = {LEAF: PTNode(attrs={"v": 1, "r": 1, "w": 1, "x": 1, "u": 1, "a": 1, "d": 1})}
+        for glevel, g_need in g_levels.items():
+            key = _put_needs(pt_nodes, glevel, 0, g_need, f"the pma_* requests on the root of '{map_name}'")
+            trb.need_owners[pt_nodes[key]] = g_need.owner
+        declarations.append((root_hpa, root_gpa, Mapping(src=root_gpa, dst=root_hpa, pt_nodes=pt_nodes)))
         trb.spaces_by_name[map_name] = dataclasses.replace(space, root_frame=root_gpa)
     return declarations
 
 
-def _emit_address_request(req: _AddrReq, pages: Dict[str, _RawPageSpec], page_ids: set, mode_of_req: Dict[str, RV.RiscvPagingModes], twostage: bool) -> None:
+_HS_COPIED_BITS = ("x", "u", "pbmt")
+
+
+def _emit_hs_mirror(trb: PageTableRequestBuilder, page_specs: Dict[str, _RawPageSpec], mapping_specs: List[_RawMapping]) -> None:
+    """Mirror every runtime-map translation into the HS satp tree as VA -> final HPA.
+
+    One mirror page per G leaf behind the source: ``SameAs`` the VA (piece 0) or ``OffsetFrom``
+    it by ``k`` G leaves, sized min(VS leaf, G leaf); a single G leaf keeps the VS leaf size.
+    Under a bare VS stage the source page is the GPA (VA == GPA). Leaves are v/r/w/a/d with
+    x/u/PBMT copied from the VS leaf (bare VS: x=1 and a section's declared u, e.g. ``always_user``;
+    a page_mapping's u follows the guest privilege)."""
+    hs_map = trb.hs_map
+    if hs_map is None:
+        return
+    runtime = trb.runtime_map
+    gmap = trb.gmap_of[runtime]
+    g_leaf = {m.src_id: m.dst_id for m in reversed(mapping_specs) if page_specs[m.src_id].space_name == gmap}
+    base_attrs = {"v": 1, "r": 1, "w": 1, "a": 1, "d": 1}
+
+    def mirror(src_id: str, k: int, delta: int, pagesize: RV.RiscvPageSizes, hpa_id: str, attrs: Dict[str, Any]) -> None:
+        mirror_id = f"hs::{src_id}" + (f"#{k}" if k else "")
+        rel = RecipeOffsetFrom(src_id, delta) if k else RecipeSameAs(src_id)
+        page_specs[mirror_id] = _RawPageSpec(space_name=hs_map, pagesize=pagesize, addr=RecipeAddrSpec(relation=rel))
+        mapping_specs.append(_RawMapping(src_id=mirror_id, dst_id=hpa_id, pt_nodes={LEAF: PTNode(attrs=attrs)}))
+
+    def leaf_attrs(m: _RawMapping, bits: Tuple[str, ...]) -> Dict[str, Any]:
+        leaf = m.pt_nodes.get(LEAF)
+        attrs = dict(base_attrs)
+        if leaf is not None:
+            attrs.update({bit: leaf.attrs[bit] for bit in bits if bit in leaf.attrs})
+        return attrs
+
+    if trb._paging_mode_for_map(runtime) == RV.RiscvPagingModes.DISABLE:
+        runtime_ids = {req.page_id for req in trb.page_reqs_by_map[runtime]}
+        # A bare-VS page_mapping's leaf u is its G-stage u (seeded 1), not a guest U bit; it must
+        # agree with a section at the same fixed MMIO GPA (--map_imsic_pages).
+        guest_u = {"u": 1} if trb.featmgr.priv_mode == RV.RiscvPrivileges.USER else {}
+        for m in [m for m in mapping_specs if m.src_id in runtime_ids]:
+            attrs = dict(base_attrs, **guest_u) if m.src_id in trb.page_source_by_id else leaf_attrs(m, ("u",))
+            mirror(m.src_id, 0, 0, page_specs[m.src_id].pagesize, m.dst_id, dict(attrs, x=1))
+        return
+
+    for m in [m for m in mapping_specs if page_specs[m.src_id].space_name == runtime]:
+        src = page_specs[m.src_id]
+        attrs = leaf_attrs(m, _HS_COPIED_BITS)
+        pieces = [m.dst_id]
+        while f"{m.dst_id}#{len(pieces)}" in g_leaf:
+            pieces.append(f"{m.dst_id}#{len(pieces)}")
+        if len(pieces) == 1:
+            mirror(m.src_id, 0, 0, src.pagesize, g_leaf[m.dst_id], attrs)
+            continue
+        g_ps = page_specs[m.dst_id].pagesize
+        g_bytes = RV.RiscvPageSizes.memory(g_ps)
+        for k, gpa_id in enumerate(pieces[: RV.RiscvPageSizes.memory(src.pagesize) // g_bytes]):
+            mirror(m.src_id, k, k * g_bytes, g_ps, g_leaf[gpa_id], attrs)
+
+
+def _emit_address_request(req: _AddrReq, pages: Dict[str, _RawPageSpec], page_ids: set, mode_of_req: Dict[str, RV.RiscvPagingModes], twostage: bool, runtime_map: str) -> None:
     """A bare address (no page table) becomes a bare ``Page``: physical addresses live
-    in the engine's physical leaf domain; linear ones live in RiescueD's default map
-    (map_os). A genuinely map-less "global" linear pool -- distinct from every VA
-    space -- has no equivalent in the reference-based engine; map_os is the practical
-    stand-in (the common case has exactly one VA space anyway). Under
-    ``--private_maps`` the guarantee narrows: a bare linear scratch
-    address is guaranteed unmapped in map_os but not independently reserved against
-    every *other* private map's own VA pool."""
-    space_name = _PHYS if req.addr_type == RV.AddressType.PHYSICAL else DEFAULT_MAP_ID
+    in the engine's physical leaf domain; linear ones live in the runtime map. A genuinely
+    map-less "global" linear pool -- distinct from every VA space -- has no equivalent in
+    the reference-based engine; the runtime map is the practical stand-in (the common case
+    has exactly one VA space anyway). Under ``--private_maps`` the guarantee narrows: a
+    bare linear scratch address is guaranteed unmapped in the runtime map but not
+    independently reserved against every *other* private map's own VA pool."""
+    if req.space_name is not None:
+        space_name = req.space_name
+    else:
+        space_name = runtime_map if req.addr_type == RV.AddressType.LINEAR else _PHYS
     rewrite_pa = req.addr_type == RV.AddressType.PHYSICAL and not req.anchor_va
     addr = _rewrite_pa_relation(req.addr, page_ids, mode_of_req, twostage) if rewrite_pa else req.addr
     pages[req.request_id] = _RawPageSpec(space_name=space_name, pagesize=RV.RiscvPageSizes.S4KB, addr=addr, reserve_size=req.size)
@@ -2380,7 +3103,6 @@ def _finalize_translation(trb: PageTableRequestBuilder, built: Dict[str, Page]) 
     translation = Translation()
     for map_name, space in trb.spaces_by_name.items():
         translation.space_names[space] = map_name
-    translation.region_pma = dict(trb.region_pma)
     for page_id, names in trb.names_by_id.items():
         if page_id in built:
             translation.page_names[built[page_id]] = names
@@ -2400,16 +3122,52 @@ def _finalize_translation(trb: PageTableRequestBuilder, built: Dict[str, Page]) 
     return translation
 
 
-def _failure_labels(trb: PageTableRequestBuilder, built: Dict[str, Page]) -> Dict[object, str]:
+def _owner_name(trb: PageTableRequestBuilder, page_id: str) -> str:
+    names = trb.names_by_id.get(page_id)
+    if names is not None:
+        return names[0]
+    return trb.addr_names_by_id.get(page_id, page_id)
+
+
+def _derived_label(trb: PageTableRequestBuilder, role: _DerivedRole) -> str:
+    """What a RiescueD-synthesized page is for, in the directive's own names."""
+
+    if role.kind is _RoleKind.ROOT:
+        what = f"page-table root frame of address space '{role.owner}'"
+    else:
+        owner = _owner_name(trb, role.owner)
+        if role.kind is _RoleKind.FRAME:
+            what = f"page-table frame for {owner} at {'VS level' if role.vs else 'level'} {role.level}"
+        elif role.kind is _RoleKind.WINDOW:
+            what = f"page-table read-back window for {owner} at level {role.level}"
+        elif role.kind is _RoleKind.DST:
+            names = trb.names_by_id.get(role.owner)
+            what = f"physical page {names[1]} of {owner}" if names is not None and names[1] else f"physical page of {owner}"
+        elif role.kind is _RoleKind.GPA:
+            what = f"guest-physical page of {owner}"
+        else:
+            raise AssertionError(role.kind)
+    return f"host-physical backing of {what}" if role.backing else what
+
+
+def _failure_labels(
+    trb: PageTableRequestBuilder,
+    built: Dict[str, Page],
+    page_specs: Dict[str, _RawPageSpec],
+) -> Dict[object, str]:
     """Consumer names for declarations that may appear in a RieMap failure."""
 
     labels: Dict[object, str] = {space: f"address space '{name}'" for name, space in trb.spaces_by_name.items()}
+    labels.update({region: f"region {region_id}" for region_id, region in trb.regions_by_id.items()})
     for page_id, page in built.items():
         names = trb.names_by_id.get(page_id)
+        spec = page_specs.get(page_id)
         if names is not None:
             labels[page] = f"{page_id} ({names[0]} -> {names[1]})"
         elif page_id in trb.addr_names_by_id:
             labels[page] = f"{page_id} ({trb.addr_names_by_id[page_id]})"
+        elif spec is not None and spec.role is not None:
+            labels[page] = f"{page_id} ({_derived_label(trb, spec.role)})"
         else:
             labels[page] = page_id
     return labels
@@ -2420,7 +3178,7 @@ def build_page_tables(
     featmgr,
     rng: RandNum,
     extra_reserved_spans: Optional[List[Tuple[RV.AddressType, int, int]]] = None,
-    pma_region_bindings: "Optional[Dict[int, PmaRegionBinding]]" = None,
+    on_plan: Optional[Callable[[DomainPlan], None]] = None,
 ) -> Tuple[AllocationResult, Translation]:
     """Translate ``pool``'s parsed directives and drive the riemap mapping engine.
 
@@ -2432,29 +3190,24 @@ def build_page_tables(
     bookkeeping and allocates in any order -- getting back an
     :class:`~riescue.riemap.result.AllocationResult`.
 
-    RiescueD's identity G-stage is expressed as an identity-mapped ``map_hyp`` GPA space;
-    every VS map's page maps VA -> GPA (== PA) into it. A single-stage map's PA lives in
-    the engine's physical leaf domain (``builder.phys``); a bare VS-stage walks
-    ``map_hyp`` (hgatp) directly.
+    Every VS map's page maps VA -> GPA into its bound G map, and the G map maps that GPA to
+    an independently drawn HPA. A single-stage map's PA lives in the engine's physical leaf
+    domain (``builder.phys``); a bare VS-stage walks its G map (hgatp) directly.
 
     ``extra_reserved_spans`` are ``(type, start, size)`` intervals RiescueD has already
     committed to in its own space (section LMAs/VMAs, ``;#reserve_memory``, the
     code/runtime region) and declares to the builder as constraints to avoid.
 
-    ``pma_region_bindings`` is the caller's id(PmaInfo) -> PmaRegionBinding provenance map
-    (see generator.PmaRegionBinding), recorded when the caller pre-allocated in_pma
-    addresses; it tells ``Translation.region_pma`` which regions are new (must be
-    registered into ``pool.pma_regions`` on read-back) versus reused/adopted/shared
-    (already tracked elsewhere). ``None`` defaults every region to registering once.
+    ``on_plan`` is called with RieMap's resolution of the ``pma_*`` / ``pmp_*`` needs (which
+    region serves each, how many are created) before anything is placed.
 
     Returns the :class:`AllocationResult` plus the object-keyed :class:`Translation` it
     was built from, so the caller can re-attach RiescueD symbol names to the allocated
     addresses.
     """
-    trb = PageTableRequestBuilder(pool, featmgr, rng, pma_region_bindings=pma_region_bindings).build()
+    trb = PageTableRequestBuilder(pool, featmgr, rng).build()
 
     twostage = trb.twostage
-    g_mode = featmgr.paging_g_mode
     mode_by_map = {name: space.paging_mode for name, space in trb.spaces_by_name.items()}
 
     # Phase 1: build the mapping engine (spaces, regions). The page requests already
@@ -2476,26 +3229,59 @@ def build_page_tables(
         # Attr-aware coloring (always on) separates conflicting siblings (forced per-level
         # PTE bits + pinned modify_pt/modify_nonleaf frames ride in Mapping.pt_nodes).
     )
+    for alias in pool.alias_exclusions:
+        builder.exclude_region(alias)
 
     # Phase 2: convert each logical page request recipe into page/mapping recipes.
     reqs_by_id = {req.page_id: req for reqs in trb.page_reqs_by_map.values() for req in reqs}
     page_ids = set(reqs_by_id)
     mode_of_req = {req.page_id: mode_by_map[map_name] for map_name, reqs in trb.page_reqs_by_map.items() for req in reqs}
+    gmap_of_req = {req.page_id: trb.gmap_of[map_name] for map_name, reqs in trb.page_reqs_by_map.items() if map_name in trb.gmap_of for req in reqs}
     page_specs: Dict[str, _RawPageSpec] = {}
-    mapping_specs: List[_RawMapping] = []
+    mapping_specs = _MappingList()
     # (src_page_id, level, window_id, frame_id) for every modify_pt read-back window.
     window_sink: List[Tuple[str, int, str, str]] = []
+    # two-stage src_page_id -> (gpa_page_id, hpa_page_id)
+    gpa_sink: Dict[str, Tuple[str, str]] = {}
+    gpa_ctx = _GpaContext(
+        windows=trb.gpa_windows,
+        physical_addr_bits=featmgr.physical_addr_bits,
+        guest_phys_addrs={r.request_id: r.space_name for r in trb.address_reqs if r.space_name is not None},
+    )
     for map_name, requests in trb.page_reqs_by_map.items():
         mode = mode_by_map[map_name]
+        gmap = trb.gmap_of.get(map_name)
+        g_mode = trb._g_mode_for_map(map_name)
         for req in requests:
-            _emit_page_mapping(req, map_name, mode, g_mode, twostage, page_ids, reqs_by_id, mode_of_req, page_specs, mapping_specs, req.page_id in trb.identity_page_ids, window_sink)
+            _emit_page_mapping(
+                req,
+                map_name,
+                gmap,
+                mode,
+                g_mode,
+                twostage,
+                page_ids,
+                reqs_by_id,
+                mode_of_req,
+                gmap_of_req,
+                page_specs,
+                mapping_specs,
+                req.page_id in trb.identity_page_ids,
+                window_sink,
+                gpa_sink,
+                gpa_ctx,
+            )
     for addr_req in trb.address_reqs:
-        _emit_address_request(addr_req, page_specs, page_ids, mode_of_req, twostage)
+        _emit_address_request(addr_req, page_specs, page_ids, mode_of_req, twostage, trb.runtime_map)
+    page_specs.update(trb.gshadow_specs)
 
     # Phase 2.5: declare each unpinned VS map's root frame on its Space. The recipes
     # must exist first (a modify_pt family's root pin is read off them), and the
     # root-bearing spaces must be in place before any Page/Mapping references them.
-    root_declarations = _declare_vs_root_frames(trb, builder.phys, page_specs, mapping_specs)
+    root_needs = _declare_root_needs(trb, page_specs, mapping_specs)
+    root_declarations = _declare_vs_root_frames(trb, builder.phys, page_specs, mapping_specs, root_needs)
+    # Phase 2.6: the HS satp tree mirroring the runtime map's composed VA -> HPA translation.
+    _emit_hs_mirror(trb, page_specs, mapping_specs)
 
     # Phase 3: register spaces + regions, materialize every recipe into real
     # Page/Mapping objects (order-independent -- resolved by readiness, not by recipe
@@ -2515,12 +3301,41 @@ def build_page_tables(
         builder.add_mapping(structural)
 
     translation = _finalize_translation(trb, built)
+    translation.need_owners.update(trb.need_owners)
+    for page_id, page in built.items():
+        owner = page_specs[page_id].addr.owner
+        if page.needs and owner is not None:
+            translation.need_owners[page] = owner
+    for raw, mapping in zip(mapping_specs, mappings):
+        for (key, g_key), owner in raw.need_owners.items():
+            node = mapping.pt_nodes[key]
+            if g_key is not None:
+                assert isinstance(node.page, PTGPage)
+                node = node.page.pt_nodes[g_key]
+            translation.need_owners[node] = owner
+    for (space_name, glevel), owner in trb.root_need_owners.items():
+        translation.need_owners[(trb.spaces_by_name[space_name], glevel)] = owner
     for src_id, level, window_id, frame_id in window_sink:
         if src_id in built and window_id in built and frame_id in built:
             translation.pt_windows.setdefault(built[src_id], []).append((level, built[window_id], built[frame_id]))
+    for src_id, (gpa_id, hpa_id) in gpa_sink.items():
+        if src_id in built:
+            translation.page_gpa[built[src_id]] = built[gpa_id]
+            translation.page_hpa[built[src_id]] = built[hpa_id]
     try:
+        plan = builder.resolve_domains()
+        if on_plan is not None:
+            on_plan(plan)
         result = builder.build()
+    except DomainConflict as error:
+        owner = translation.need_owners.get(error.member)
+        if owner is not None:
+            error.context["directive"] = owner.source
+            if owner.frame is not None:
+                error.context["frame"] = owner.frame
+        error.add_labels(_failure_labels(trb, built, page_specs))
+        raise
     except RieMapError as error:
-        error.add_labels(_failure_labels(trb, built))
+        error.add_labels(_failure_labels(trb, built, page_specs))
         raise
     return result, translation

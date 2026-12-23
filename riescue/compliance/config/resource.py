@@ -244,6 +244,10 @@ class Resource:
 
     # properties
     @property
+    def spike_first_pass(self) -> bool:
+        return self.first_pass_iss == "spike" or self.compare_iss
+
+    @property
     def fpgen_off(self):
         return not self.fpgen_on
 

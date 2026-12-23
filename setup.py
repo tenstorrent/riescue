@@ -15,7 +15,7 @@ if sys.version_info < (3, 9):
 
 from setuptools import setup
 
-CORETP_GIT_DEP = "coretp @ git+https://git@github.com/tenstorrent/riscv-coretp" "@6fd7e35d54d63dd15a1185c9e40d0ca8a7ede50d"
+CORETP_GIT_DEP = "coretp @ git+https://git@github.com/tenstorrent/riscv-coretp" "@db23ad558ad2d25d79b2dfad7d215f205b62a6ca"
 
 install_requires = [
     "sortedcontainers",
@@ -26,7 +26,6 @@ install_requires = [
     "sphinxcontrib.mermaid",
     "flake8",
     "black==25.1.0",
-    "intervaltree",
     "coverage",
     "pyright[nodejs]==1.1.407",
     "pyelftools",

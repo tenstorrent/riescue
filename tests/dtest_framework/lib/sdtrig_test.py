@@ -10,6 +10,7 @@ tdata1 write masks from ``dtest_framework/lib/whisper_config.json``.
 
 import unittest
 
+from riescue.lib.enums import Xlen
 from riescue.dtest_framework.lib.sdtrig import (
     EXEC_TRIGGER_SLOTS,
     ICOUNT_TRIGGER_SLOTS,
@@ -17,7 +18,9 @@ from riescue.dtest_framework.lib.sdtrig import (
     TriggerAction,
     TriggerMatch,
     TriggerType,
+    build_tdata1_etrigger,
     build_tdata1_icount,
+    build_tdata1_itrigger,
     build_tdata1_mcontrol6,
     legal_slots_for,
     size_to_encoding,
@@ -114,6 +117,10 @@ class TestMcontrol6Layout(unittest.TestCase):
         self.assertEqual((val >> 6) & 1, 1, "m[6]")
         self.assertEqual((val >> 4) & 1, 1, "s[4]")
         self.assertEqual((val >> 3) & 1, 1, "u[3]")
+
+    def test_dmode_bit(self):
+        self.assertEqual((build_tdata1_mcontrol6(TriggerType.EXECUTE) >> 59) & 1, 0)
+        self.assertEqual((build_tdata1_mcontrol6(TriggerType.EXECUTE, dmode=1) >> 59) & 1, 1, "dmode[59]")
 
     def test_each_priv_bit_is_pinned_individually(self):
         """Enable one mode at a time so a swapped pair (e.g. vs<->vu) cannot hide."""
@@ -267,6 +274,24 @@ class TestIcountLayout(unittest.TestCase):
         """The icount action coverpoint declares 5..63 illegal, so every encoder value must be < 5."""
         for action in TriggerAction:
             self.assertLess(action.value, 5, f"{action.name} would land in the illegal action range")
+
+
+class TestRv32Layout(unittest.TestCase):
+    """RV32 tdata1 keeps type in [31:28] and dmode in [27]; low fields do not move."""
+
+    def test_type_at_top_of_xlen(self):
+        for build, ttype in [
+            (lambda x: build_tdata1_mcontrol6(TriggerType.EXECUTE, priv_mode=("m",), xlen=x), 6),
+            (lambda x: build_tdata1_icount(count=1, priv_mode=("m",), xlen=x), 3),
+            (lambda x: build_tdata1_itrigger(priv_mode=("m",), xlen=x), 4),
+            (lambda x: build_tdata1_etrigger(priv_mode=("m",), xlen=x), 5),
+        ]:
+            rv32, rv64 = build(Xlen.XLEN32), build(Xlen.XLEN64)
+            self.assertEqual(rv32 >> 28, ttype)
+            self.assertEqual(rv32 & 0x0FFFFFFF, rv64 & 0x0FFFFFFF)
+
+    def test_icount_dmode_bit(self):
+        self.assertEqual(build_tdata1_icount(count=1, dmode=1, xlen=Xlen.XLEN32) >> 27 & 1, 1)
 
 
 if __name__ == "__main__":

@@ -45,8 +45,7 @@ class EnableEnvCfgAction(Action):
             return None
         self.expanded = True
 
-        # Derive the execution-mode token (m/s/u/vs/vu) the same way voyager2's
-        # _current_env_priv_token does: V=1 promotes S->vs and U->vu.
+        # Derive the execution-mode token (m/s/u/vs/vu): V=1 promotes S->vs and U->vu.
         base = ctx.env.priv.name[0].lower()
         if ctx.env.virtualized and base in ("s", "u"):
             token = "v" + base

@@ -112,6 +112,7 @@ eot__failed:
         beq t0, gp, 1f
         {self.num_hard_fails.increment("t0", "a0")}
     1:
+        {self.featmgr.call_hook(RV.HookPoint.PRE_MP_DONE)}
         # each hart increments num_harts_ended so that the first one waits till all harts have finished before writing to tohost
         eot__mark_done:
             {self.num_harts_ended.increment("t0", "t3")}
@@ -165,7 +166,7 @@ eot__failed:
     fence iorw, iorw
     ld t0, tohost_addr_mem
     li t1, 0x{self.featmgr.eot_pass_value:x}
-    {"sw" if not self.featmgr.big_endian else "sd"} t1, 0(t0)
+    {self._tohost_store()}
         """
         code += self.featmgr.call_hook(RV.HookPoint.POST_PASS)
         code += "\n    j eot__halt \n"
@@ -195,11 +196,17 @@ eot__failed:
     fence iorw, iorw
     ld t0, tohost_addr_mem
     li t1, 0x{self.featmgr.eot_fail_value:x}
-    {"sw" if not self.featmgr.big_endian else "sd"} t1, 0(t0)
+    {self._tohost_store()}
         """
         code += self.featmgr.call_hook(RV.HookPoint.POST_FAIL)
         code += "\n    j eot__halt \n"
         return code
+
+    def _tohost_store(self) -> str:
+        "Store t1 to tohost at t0. RV32 HTIF latches tohost+4 from earlier console writes, so clear it first"
+        if self.featmgr.xlen == RV.Xlen.XLEN32:
+            return "sw x0, 4(t0)\n    sw t1, 0(t0)"
+        return "sd t1, 0(t0)" if self.featmgr.big_endian else "sw t1, 0(t0)"
 
     def halt(self) -> str:
         """
@@ -219,9 +226,35 @@ eot__failed:
 
         # if hooks enabled, add them here.
         code += self.featmgr.call_hook(RV.HookPoint.PRE_HALT)
+        if self.featmgr.eot_private_halt and self.featmgr.num_cpus > 1:
+            code += self._private_halt()
         code += """
 eot__halt_loop:
     wfi
     j eot__halt_loop
         """
+        return code
+
+    def _private_halt(self) -> str:
+        """
+        Route each hart to its own halt loop so parked harts never share an I$ line.
+
+        With coherent I$, harts spinning in one shared line keep snooping each other's fills and
+        never quiesce. Each loop starts a 128B-aligned slot: the loop line plus a
+        padding line, so neither the fetch group nor a next-line prefetch reaches another hart.
+        Unmatched mhartids fall through to the shared ``eot__halt_loop``.
+        """
+        hart_ids = self.featmgr.get_hart_ids()
+        code = "\n    csrr t0, mhartid\n"
+        for idx, hart_id in enumerate(hart_ids):
+            code += f"    li t1, {hart_id}\n    beq t0, t1, eot__halt_loop_hart{idx}\n"
+        code += "    j eot__halt_loop\n"
+        for idx in range(len(hart_ids)):
+            code += f"""
+.balign 128
+eot__halt_loop_hart{idx}:
+    wfi
+    j eot__halt_loop_hart{idx}
+"""
+        code += "\n.balign 128\n"
         return code

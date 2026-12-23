@@ -59,6 +59,19 @@ class ExcludedRegion:
         first = self._first_masked_match_at_or_above(start & ~0xFFF, self.mask, self.value)
         return first is not None and first <= end
 
+    def covers(self, start: int, size: int) -> bool:
+        """Return whether every page of ``[start, start + max(size, 1))`` is in this set."""
+        end = start + max(size, 1) - 1
+        if self._interval is not None:
+            region_start, region_end = self._interval
+            return region_start <= start and end < region_end
+
+        assert self.mask is not None
+        first, last = start & ~0xFFF, end & ~0xFFF
+        # A contiguous page range takes both values of every bit at or below its top varying bit.
+        varying = (1 << (first ^ last).bit_length()) - 1
+        return (self.mask & varying & ~0xFFF) == 0 and (first & self.mask) == self.value
+
     @staticmethod
     def _first_masked_match_at_or_above(addr: int, mask: int, value: int) -> Optional[int]:
         """Return the smallest page-aligned matching address at or above ``addr``."""

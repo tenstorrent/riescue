@@ -17,11 +17,16 @@ class Counters:
     def __init__(self, rng: RandNum):
         self.rng = rng
 
-    """
-        init_regs randomizes and programs the relevant CSRs for enabling counting in tests
-    """
-
     def init_regs(self, event_path: Path) -> str:
+        """
+        Generate M-mode code that programs the hardware performance counters.
+
+        For each of ``mhpmevent3`` to ``mhpmevent31``, write the ``event_id`` of a random event from ``event_path``,
+        then zero ``mhpmcounter3`` to ``mhpmcounter31`` (and the ``h`` halves on RV32), since counters hold
+        an arbitrary value after reset. Last, write a random ``mcountinhibit``. Clobbers ``t0``.
+
+        :param event_path: JSON file of ``{event_name: {"event_id": ...}}``
+        """
         init_code = ""
 
         json_data = {}
@@ -34,10 +39,16 @@ class Counters:
             # pick a random event
             event = self.rng.choice(list(json_data.keys()))
             eventID = json_data[event]["event_id"]
-            csr = f"mhpmcounter{i}"
+            csr = f"mhpmevent{i}"
             init_code += f"            # For {csr}, event {event} chosen with eventID {eventID}\n"
             init_code += f"            li t0, {eventID}\n"
             init_code += f"            csrw {csr}, t0\n"
+            init_code += f"            csrw mhpmcounter{i}, zero\n"
+
+        init_code += "            .if XLEN == 32\n"
+        for i in range(3, 32):
+            init_code += f"            csrw mhpmcounter{i}h, zero\n"
+        init_code += "            .endif\n"
 
         # inhibit values
         mcountinhibit = 0

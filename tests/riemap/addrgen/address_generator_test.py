@@ -96,6 +96,40 @@ class TestPoolMirroring(unittest.TestCase):
         self.assertEqual(ag.generate_address(_window(address)), address)
 
 
+class TestReleaseMemory(unittest.TestCase):
+    def test_releasing_a_reservations_spans_undoes_it(self):
+        ag = _addrgen()
+        ag.make_space_pool("a")
+        va = 0x1_0000_0000
+        spans = ag.reserve_memory(RV.AddressType.LINEAR, va, 0x2000, space_key="a")
+        self.assertEqual(sorted(spans, key=lambda span: span[1] is None), [(RV.AddressType.LINEAR, "a", va, 0x2000), (RV.AddressType.LINEAR, None, va, 0x2000)])
+        for addr_type, key, start, size in spans:
+            ag.release_memory(addr_type, start, size, space_key=key)
+        self.assertEqual(ag.generate_address(_window(va)), va)
+        self.assertEqual(ag.generate_address(_window(va + 0x1000), space_key="a"), va + 0x1000)
+
+    def test_a_shared_mirror_survives_the_release(self):
+        # Space "b" already mirrored the VA globally, so "a" takes only its own pool.
+        ag = _addrgen()
+        ag.make_space_pool("a")
+        ag.make_space_pool("b")
+        va = 0x1_0000_0000
+        ag.reserve_memory(RV.AddressType.LINEAR, va, 0x1000, space_key="b")
+        spans = ag.reserve_memory(RV.AddressType.LINEAR, va, 0x1000, space_key="a")
+        self.assertEqual(spans, [(RV.AddressType.LINEAR, "a", va, 0x1000)])
+        for addr_type, key, start, size in spans:
+            ag.release_memory(addr_type, start, size, space_key=key)
+        self.assertTrue(ag.linear_overlap(va, 0x1000))
+        self.assertFalse(ag.linear_overlap(va, 0x1000, "a"))
+
+    def test_memory_release_frees_both_pools(self):
+        ag = _addrgen()
+        ag.reserve_memory(RV.AddressType.MEMORY, 0x9000_0000, 0x1000)
+        ag.release_memory(RV.AddressType.MEMORY, 0x9000_0000, 0x1000)
+        self.assertFalse(ag.physical_overlap(0x9000_0000, 0x1000))
+        self.assertFalse(ag.linear_overlap(0x9000_0000, 0x1000))
+
+
 class TestMemoryAddressType(unittest.TestCase):
     @staticmethod
     def _memory_constraint(start, exclude=None):

@@ -43,8 +43,9 @@ class BaseMem(ABC):
     start: int
     size: int
     name: str = ""
-    permissions: RV.PmpAttributes = RV.PmpAttributes.NONE  # ABC so this shouldn't ever be default
     tags: tuple[str, ...] = ()  # free-form labels a ``;#random_addr(custom_region=...)`` may select on
+    attrs: tuple[tuple[str, Any], ...] = ()  # the range's ``pma`` key, uninterpreted: the consumer gives it meaning
+    alias_of: str = ""  # name of the range whose storage this range shows at a second address
 
     @property
     def end(self) -> int:
@@ -137,6 +138,44 @@ class BaseMem(ABC):
             raise ValueError(f"duplicate tags {duplicates} in {context}")
         return tags
 
+    @staticmethod
+    def get_attrs(cfg: Mapping[str, Any], context: str) -> tuple[tuple[str, Any], ...]:
+        """
+        Parse the optional ``pma`` mapping of attribute name to value. The names and values are the
+        consumer's vocabulary; lists become tuples so the range stays hashable.
+
+        :raises ValueError: ``pma`` is not a mapping of strings to scalars or lists of scalars
+        """
+        raw = cfg.get("pma", {})
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"pma must be a mapping of attribute to value, got {type(raw).__name__} {raw!r} in {context}")
+        out: list[tuple[str, Any]] = []
+        for key, value in raw.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"pma attribute names must be non-empty strings, got {key!r} in {context}")
+            if isinstance(value, (list, tuple)):
+                value = tuple(value)
+            elif isinstance(value, Mapping):
+                raise ValueError(f"pma attribute {key!r} must be a scalar or a list, got a mapping in {context}")
+            out.append((key, value))
+        return tuple(sorted(out, key=lambda item: item[0]))
+
+    @staticmethod
+    def get_alias_of(cfg: Mapping[str, Any], context: str) -> str:
+        raw = cfg.get("alias_of", "")
+        if not isinstance(raw, str):
+            raise ValueError(f"alias_of must name a range, got {raw!r} in {context}")
+        return raw
+
+    def attrs_dict(self) -> dict[str, Any]:
+        "The ``pma`` and ``alias_of`` keys as ``to_dict`` writes them; empty when neither is set"
+        out: dict[str, Any] = {}
+        if self.attrs:
+            out["pma"] = {key: list(value) if isinstance(value, tuple) else value for key, value in self.attrs}
+        if self.alias_of:
+            out["alias_of"] = self.alias_of
+        return out
+
 
 @dataclass(frozen=True)
 class DramRange(BaseMem):
@@ -148,7 +187,6 @@ class DramRange(BaseMem):
     :param secure: if True, the range is secure
     :param cacheable: if True, range is cacheable.
     :param configurable: if True, range is configurable and can be modified by Runtime
-    :param permissions: PMP attributes of the range. E.g. "rwx", "rw", "r", "none". Determins the PMP permissions of the given range.Defaults to "rwx".
     :param tags: free-form labels; a ``;#random_addr(custom_region=<tag>)`` may select the range by any of them
     :param pma_randomization: if False, the range is a fixed window: kept out of the general DRAM pool and
         left alone by PMA randomization. Defaults to True; only an explicit key makes a fixed window.
@@ -185,9 +223,10 @@ class DramRange(BaseMem):
     cacheable: bool = False
     configurable: bool = False
     name: str = ""
-    permissions: RV.PmpAttributes = RV.PmpAttributes.R_W_X
     tags: tuple[str, ...] = ()
     pma_randomization: bool = True
+    attrs: tuple[tuple[str, Any], ...] = ()
+    alias_of: str = ""
 
     def __post_init__(self) -> None:
         _validate_geometry(self.start, self.size, f"{type(self).__name__}(name={self.name!r})", allow_empty=True)
@@ -198,10 +237,6 @@ class DramRange(BaseMem):
     def from_dict(cls, cfg: dict[str, Union[str, int, bool]], name: str = "") -> DramRange:
         start, size = cls.range_from_dict(cfg)
 
-        permissions = cfg.get("permissions", "rwx")
-        if not isinstance(permissions, str):
-            raise ValueError(f"permissions must be a string in {cfg=}")
-        pmp_attributes = RV.PmpAttributes.from_str(permissions)
         tags = cls.get_tags(cfg, f"dram range {name!r}")
         return cls(
             name=name,
@@ -210,9 +245,10 @@ class DramRange(BaseMem):
             secure=cls.get_bool(cfg, "secure", False),
             cacheable=cls.get_bool(cfg, "cacheable", False),
             configurable=cls.get_bool(cfg, "configurable", False),
-            permissions=pmp_attributes,
             tags=tags,
             pma_randomization=cls.get_bool(cfg, "pma_randomization", True),
+            attrs=cls.get_attrs(cfg, f"dram range {name!r}"),
+            alias_of=cls.get_alias_of(cfg, f"dram range {name!r}"),
         )
 
     def make_secure(self) -> DramRange:
@@ -233,9 +269,9 @@ class DramRange(BaseMem):
             "secure": self.secure,
             "cacheable": self.cacheable,
             "configurable": self.configurable,
-            "permissions": self.permissions.value,
             "tags": list(self.tags),
             "pma_randomization": self.pma_randomization,
+            **self.attrs_dict(),
         }
 
     def split(self, size: int) -> tuple[DramRange, DramRange]:
@@ -270,14 +306,15 @@ class CustomRange(BaseMem):
             "size": "0x100_0000"
         }
 
-    ``address`` and ``size`` are required. ``permissions`` and ``tags`` are optional (``permissions`` defaults to ``"rwx"``).
+    ``address`` and ``size`` are required. ``tags`` is optional.
     """
 
     start: int = 0
     size: int = 0
     name: str = ""
-    permissions: RV.PmpAttributes = RV.PmpAttributes.R_W_X
     tags: tuple[str, ...] = ()
+    attrs: tuple[tuple[str, Any], ...] = ()
+    alias_of: str = ""
 
     def __post_init__(self) -> None:
         _validate_geometry(self.start, self.size, f"{type(self).__name__}(name={self.name!r})", allow_empty=True)
@@ -287,19 +324,22 @@ class CustomRange(BaseMem):
     @classmethod
     def from_dict(cls, cfg: Mapping[str, Union[str, int, bool]], name: str = "") -> CustomRange:
         start, size = cls.range_from_dict(cfg)
-        cfg_permissions = cfg.get("permissions", "rwx")
-        if not isinstance(cfg_permissions, str):
-            raise ValueError(f"permissions must be a string in {cfg=}")
-        permissions = RV.PmpAttributes.from_str(cfg_permissions)
-        return cls(name=name, start=start, size=size, permissions=permissions, tags=cls.get_tags(cfg, f"custom range {name!r}"))
+        return cls(
+            name=name,
+            start=start,
+            size=size,
+            tags=cls.get_tags(cfg, f"custom range {name!r}"),
+            attrs=cls.get_attrs(cfg, f"custom range {name!r}"),
+            alias_of=cls.get_alias_of(cfg, f"custom range {name!r}"),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "address": self.start,
             "size": self.size,
-            "permissions": self.permissions.value,
             "tags": list(self.tags),
+            **self.attrs_dict(),
         }
 
 
@@ -329,8 +369,9 @@ class IoRange(BaseMem):
     size: int = 0
     test_access: bool = False
     name: str = ""
-    permissions: RV.PmpAttributes = RV.PmpAttributes.R_W
     tags: tuple[str, ...] = ()
+    attrs: tuple[tuple[str, Any], ...] = ()
+    alias_of: str = ""
 
     def __post_init__(self) -> None:
         _validate_geometry(self.start, self.size, f"{type(self).__name__}(name={self.name!r})", allow_empty=True)
@@ -342,18 +383,14 @@ class IoRange(BaseMem):
     @classmethod
     def from_dict(cls, cfg: Mapping[str, Union[str, int, bool]], name: str = "") -> IoRange:
         start, size = cls.range_from_dict(cfg)
-        cfg_permissions = cfg.get("permissions", "rw")
-        if not isinstance(cfg_permissions, str):
-            raise ValueError(f"permissions must be a string in {cfg=}")
-        permissions = RV.PmpAttributes.from_str(cfg_permissions)
-
         return cls(
             name=name,
             start=start,
             size=size,
             test_access=cls.get_bool(cfg, "test_access", False),
-            permissions=permissions,
             tags=cls.get_tags(cfg, f"io range {name!r}"),
+            attrs=cls.get_attrs(cfg, f"io range {name!r}"),
+            alias_of=cls.get_alias_of(cfg, f"io range {name!r}"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -362,8 +399,8 @@ class IoRange(BaseMem):
             "address": self.start,
             "size": self.size,
             "test_access": self.test_access,
-            "permissions": self.permissions.value,
             "tags": list(self.tags),
+            **self.attrs_dict(),
         }
 
 

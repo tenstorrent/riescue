@@ -2,18 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-from dataclasses import replace
 from typing import Any, TYPE_CHECKING, Optional
 
-from coretp.rv_enums import PmpAttribute
-
 from riescue.compliance.test_plan.types import Page, DataPage
-from riescue.riemap.memory import DramRange
+from riescue.dtest_framework.pool import alias_guest_phys_name
 from riescue.compliance.config import TpCfg
-import riescue.lib.enums as RV
 
 if TYPE_CHECKING:
-    from riescue.compliance.test_plan.actions import MemoryAction, CodePageAction, RequestPmpAction
+    from riescue.compliance.test_plan.actions import MemoryAction, CodePageAction
     from riescue.compliance.test_plan.context import LoweringContext
 
 log = logging.getLogger(__name__)
@@ -33,6 +29,8 @@ class MemoryRegistry:
     def __init__(self, cfg: Optional[TpCfg] = None, verbose: bool = True):
         self._data: dict[str, DataPage] = {}
         self._code: dict[str, Page] = {}
+        # alias sources whose GPA is shared with an alias: source name -> guest_phys_name
+        self._shared_guest_phys: dict[str, str] = {}
         self.verbose = verbose
 
         if cfg is None:
@@ -50,24 +48,30 @@ class MemoryRegistry:
         base_pa: Optional[int] = None
         if hasattr(data_memory, "resolve_base_pa"):
             base_pa = data_memory.resolve_base_pa(ctx)
-        # Allow an explicit start_addr kwarg from callers to override (used by
-        # request_data which computes its own).
-        start_addr = kwargs.pop("start_addr", base_pa)
+        start_addr = base_pa
 
         # VA->PA aliasing: when the action aliases another Memory step, share that source page's
         # physical name so the two regions map to the same physical page. The alias takes its own
         # (random) VA but never pins/declares its own PA, so clear any start_addr.
         aliased_phys_name: Optional[str] = None
+        guest_phys_name: Optional[str] = self._shared_guest_phys.get(name)
         alias_of = getattr(data_memory, "alias_of", None)
         if alias_of is not None:
             aliased_phys_name = f"{alias_of}_phys"
             start_addr = None
+            # alias_same_guest_phys: alias and source share one GPA, named on both page mappings.
+            if data_memory.alias_same_guest_phys:
+                guest_phys_name = self._shared_guest_phys.setdefault(alias_of, alias_guest_phys_name(alias_of))
+                if alias_of in self._data:
+                    self._data[alias_of].guest_phys_name = guest_phys_name
 
         self._data[name] = DataPage(
             name=name,
             size=data_memory.size,
             start_addr=start_addr,
+            lin_addr=data_memory.base_va,
             aliased_phys_name=aliased_phys_name,
+            guest_phys_name=guest_phys_name,
             page_size=data_memory.page_size,
             flags=data_memory.flags,
             exclude_flags=data_memory.exclude_flags,
@@ -78,6 +82,11 @@ class MemoryRegistry:
             modify_nonleaf=data_memory.modify_nonleaf,
             or_mask=data_memory.or_mask,
             secure=data_memory.secure,
+            pmp=data_memory.pmp,
+            pma=data_memory.pma,
+            pbmt=data_memory.pbmt,
+            pte_pmp=data_memory.pte_pmp,
+            pte_pma=data_memory.pte_pma,
             phys_alignment=data_memory.phys_alignment,
             # Pass inline g-stage and nonleaf fields
             nonleaf_flags=data_memory.nonleaf_flags,
@@ -108,6 +117,11 @@ class MemoryRegistry:
             modify_nonleaf=code_page.modify_nonleaf,
             or_mask=code_page.or_mask,
             secure=code_page.secure,
+            pmp=code_page.pmp,
+            pma=code_page.pma,
+            pbmt=code_page.pbmt,
+            pte_pmp=code_page.pte_pmp,
+            pte_pma=code_page.pte_pma,
             # Pass inline g-stage and nonleaf fields
             nonleaf_flags=code_page.nonleaf_flags,
             nonleaf_exclude_flags=code_page.nonleaf_exclude_flags,
@@ -122,65 +136,6 @@ class MemoryRegistry:
             nonleaf_gnonleaf_flags=code_page.nonleaf_gnonleaf_flags,
             nonleaf_gnonleaf_exclude_flags=code_page.nonleaf_gnonleaf_exclude_flags,
         )
-
-    def request_data(self, name: str, request_memory: "MemoryAction") -> None:
-        """
-        Requests a data section at build time.
-
-        If region can not be requested or allocated, no region is allocated in memory map
-        """
-
-        # assuming pmp is only use for request right now. Future work should be arbitrary requests
-
-        if isinstance(request_memory, RequestPmpAction):
-            requested_memory = self._request_pmp_region(name, request_memory)
-        else:
-            raise ValueError(f"Unsupported memory action type: {type(request_memory)}")
-
-        if requested_memory is None:
-            log.warning(f"Failed to request memory {name} {type(request_memory)}")
-            return
-        and_mask = (1 << (requested_memory.end ^ requested_memory.start).bit_length()) - 1
-        self.allocate_data(name, request_memory, and_mask=f"0x{and_mask:x}")
-
-    def _request_pmp_region(self, name: str, request_memory: "RequestPmpAction") -> Optional[DramRange]:
-        "Checks if a PMP region can be requested. If not, attempts to split a configurable DRAM region"
-
-        # check if a region matches the attributes of the request; cast to Rv.PmpAttribute
-        requested_region = request_memory.pmp_attributes
-        if requested_region == PmpAttribute.READ:
-            rv_pma_attr = RV.PmpAttributes.R
-        elif requested_region == (PmpAttribute.READ | PmpAttribute.WRITE):
-            rv_pma_attr = RV.PmpAttributes.R_W
-        elif requested_region == (PmpAttribute.READ | PmpAttribute.EXECUTE):
-            rv_pma_attr = RV.PmpAttributes.R_X
-        elif requested_region == (PmpAttribute.READ | PmpAttribute.WRITE | PmpAttribute.EXECUTE):
-            rv_pma_attr = RV.PmpAttributes.R_W_X
-        else:
-            raise ValueError(f"Unsupported PMP attributes: {requested_region}")
-
-        memory_map = self.cfg.featmgr.memory
-        for dram_range in memory_map.dram_ranges:
-            if dram_range.permissions == rv_pma_attr:
-                return dram_range
-
-        # if no region matches the attributes, try to split the first configurable region
-        new_drams: list[DramRange] = []
-        new_dram: Optional[DramRange] = None
-
-        for dram_range in memory_map.dram_ranges:
-            if new_dram is None and dram_range.configurable:
-                dram0, remainder = dram_range.split(request_memory.size // 2)  # split in half to get requested data.
-                new_dram = replace(remainder, permissions=rv_pma_attr)
-                new_drams.append(dram0)
-                new_drams.append(new_dram)
-            else:
-                new_drams.append(dram_range)
-        if new_dram is not None:
-            # ranges and Memory are immutable, so publish a replacement memory map
-            self.cfg.featmgr.memory = replace(memory_map, dram_ranges=tuple(new_drams))
-            return new_dram
-        return None
 
     def request_successful(self, name: str) -> bool:
         "Checks if a request was successful."

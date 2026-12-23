@@ -655,6 +655,69 @@ class TestSecure(unittest.TestCase):
         with self.assertRaises(ValueError):
             _generate({"s": {"paging_mode": "sv39", "secure_pt_probability": 50, "pages": [{"attributes": {"v": 1}}]}})
 
+    def test_secure_root_pt_probability_tags_the_satp_root(self):
+        lo, hi = SECURE_REGION
+        pages = [{"num_pages": 3, "id": "m", "attributes": {"v": 1, "r": 1}}]
+        out = _generate({"s": {"paging_mode": "sv39", "secure_root_pt_probability": 100, "pages": pages}}, mmap=SECURE_MMAP)
+        root = out.spaces["s"].top_base_addr
+        assert root is not None
+        self.assertTrue(root & _SECURE_BIT, f"satp root {root:#x} not tagged secure")
+        self.assertTrue(lo <= (root & ~_SECURE_BIT) < hi, f"satp root {root:#x} not in the secure region")
+        # Non-root nodes follow secure_pt_probability (0 here), not the root knob.
+        for pte_addr in out.entries:
+            if not (root <= pte_addr < root + 0x1000):
+                self.assertFalse(pte_addr & _SECURE_BIT, f"PT node {pte_addr:#x} tagged by the root knob")
+        # Default off: secure_pt_probability alone leaves the root clean.
+        nodes_only = _generate({"s": {"paging_mode": "sv39", "secure_pt_probability": 100, "pages": pages}}, mmap=SECURE_MMAP)
+        self.assertFalse(nodes_only.spaces["s"].top_base_addr & _SECURE_BIT)
+
+    def test_secure_root_pt_probability_two_stage(self):
+        # hgatp root is tagged; the vsatp root is a GPA and stays clean (only its HPA backing is secure).
+        pages = [{"num_pages": 2, "id": "m", "attributes": {"v": 1, "r": 1}}]
+        out = _generate({"s": {"twostage": True, "paging_mode": "sv39", "gstage_paging_mode": "sv39", "secure_root_pt_probability": 100, "pages": pages}}, mmap=SECURE_MMAP)
+        space = out.spaces["s"]
+        assert space.top_base_addr is not None and space.gstage_top_base_addr is not None
+        self.assertTrue(space.gstage_top_base_addr & _SECURE_BIT, f"hgatp root {space.gstage_top_base_addr:#x} not tagged")
+        self.assertFalse(space.top_base_addr & _SECURE_BIT, f"vsatp root GPA {space.top_base_addr:#x} tagged")
+        # entries is a memory image: the VS root PTEs live at the secure HPA backing the root GPA.
+        for va, entry in space.pages["m"].items():
+            (vs_root, g_steps), *_ = _split_two_stage(entry.ptes)[0]
+            hpa = _ppn_addr(out.entries[g_steps[-1].address])
+            self.assertEqual(hpa, space.top_base_addr | _SECURE_BIT, f"VA {va:#x}: vsatp root GPA not backed by its secure HPA")
+            self.assertNotIn(space.top_base_addr | (vs_root.address & 0xFFF), out.entries, f"VA {va:#x}: VS root PTE emitted at its GPA")
+
+    def test_secure_two_stage_vs_tables_are_imaged_at_their_hpa(self):
+        # Every VS table, root or not, is loaded where the g-stage maps its GPA (HPA|bit55 when secure).
+        pages = [{"num_pages": 2, "id": "m", "attributes": {"v": 1, "r": 1}}]
+        for key in ("secure_pt_probability", "secure_root_pt_probability"):
+            out = _generate({"s": {"twostage": True, "paging_mode": "sv39", "gstage_paging_mode": "sv39", key: 100, "pages": pages}}, mmap=SECURE_MMAP)
+            tagged = 0
+            for va, entry in out.spaces["s"].pages["m"].items():
+                for vs_pte, g_steps in _split_two_stage(entry.ptes)[0]:
+                    hpa = _ppn_addr(out.entries[g_steps[-1].address])
+                    label = f"{key} VA {va:#x} VS level {vs_pte.level}"
+                    self.assertEqual(vs_pte.address & ~0xFFF, hpa, f"{label}: walk step not at the g-stage HPA")
+                    self.assertIn(vs_pte.address, out.entries, f"{label}: PTE missing at HPA {hpa:#x}")
+                    if hpa & _SECURE_BIT:
+                        tagged += 1
+                        self.assertNotIn(vs_pte.address & ~_SECURE_BIT, out.entries, f"{label}: PTE emitted at the untagged HPA")
+            self.assertTrue(tagged, f"{key}: no VS table placed secure")
+
+    def test_secure_root_pt_probability_vs_only_tags_vsatp(self):
+        # VS-only (hgatp Bare): the vsatp root is a PA and carries bit 55.
+        pages = [{"num_pages": 2, "id": "m", "attributes": {"v": 1, "r": 1}}]
+        out = _generate({"s": {"twostage": True, "paging_mode": "sv39", "gstage_paging_mode": "disable", "secure_root_pt_probability": 100, "pages": pages}}, mmap=SECURE_MMAP)
+        self.assertTrue(out.spaces["s"].top_base_addr & _SECURE_BIT)
+
+    def test_secure_root_pt_probability_requires_a_secure_region(self):
+        with self.assertRaisesRegex(ValueError, "secure_root_pt_probability"):
+            _generate({"s": {"paging_mode": "sv39", "secure_root_pt_probability": 50, "pages": [{"attributes": {"v": 1}}]}})
+
+    def test_secure_root_pt_probability_range_is_validated(self):
+        for bad in (-1, 101, True, "50"):
+            with self.assertRaisesRegex(ValueError, "secure_root_pt_probability"):
+                _config({"s": {"paging_mode": "sv39", "secure_root_pt_probability": bad, "pages": [{}]}})
+
     def test_secure_pt_probability_range_is_validated(self):
         for bad in (-1, 101, "50"):
             with self.assertRaises(ValueError):

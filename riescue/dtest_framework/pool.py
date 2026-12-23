@@ -6,8 +6,9 @@ from __future__ import annotations
 import logging
 import re
 import copy
-from dataclasses import dataclass, field
-from typing import Optional, TYPE_CHECKING, Union, Tuple
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Collection, Optional, TYPE_CHECKING, Tuple
 
 if TYPE_CHECKING:
     from riescue.riemap.result import AllocationResult
@@ -27,13 +28,15 @@ from riescue.dtest_framework.parser import (
     ParsedCustomHandler,
     ParsedVectorDelegation,
     ParsedCsrAccess,
-    ParsedPmaHint,
     ParsedTriggerConfig,
+    ParsedDebugBlock,
     ParsedTriggerDisable,
     ParsedTriggerEnable,
+    AiaConfig,
 )
 from riescue.lib.address import Address
 from riescue.dtest_framework.lib.discrete_test import DiscreteTest
+from riescue.dtest_framework.page_maps import MAP_OS, MapRole, MapStage, PageMapInfo, is_predeclared_os_shared
 
 
 
@@ -46,7 +49,11 @@ class SectionInfo:
     (LMA) for a section. RiescueD's own concept -- riemap knows nothing about sections."""
 
     vma: int
-    lma: int
+    lma: int  # HPA
+    # True when the section was declared with ``;#init_memory.zero`` and must be
+    # emitted as BSS (NOBITS + NOLOAD) rather than file-backed PROGBITS.
+    bss: bool = False
+    gpa: Optional[int] = None  # set only for a mapped section in a virtualized test
 
 
 @dataclass
@@ -61,30 +68,26 @@ class PageInfo:
     name: str
     phys_name: str
     lin_addr: Optional[int] = None
-    phys_addr: Optional[int] = None
+    phys_addr: Optional[int] = None  # HPA
     alias: bool = False
     in_private_map: bool = False
+    guest_phys_name: str = ""
+    guest_phys_addr: Optional[int] = None  # set only in a virtualized test
 
 
-@dataclass
-class PageMapInfo:
-    """RiescueD's own lightweight per-page-table-space bookkeeping: the paging mode
-    and the resolved root address (``sptbr``), plus the named pages joined to this
-    map. Replaces riemap's walker ``PageMap`` as far as ``Pool`` is concerned --
-    RiescueD no longer builds or walks page tables itself (riemap does, and is read
-    back through ``AllocationResult``); this only holds what CSR programming
-    (``loader.py``) and RiescueD's own section lookups need."""
+def gpa_equate_name(lin_name: str) -> str:
+    """The ``<lin>__gpa`` equate naming a page's guest-physical address."""
+    return f"{lin_name}__gpa"
 
-    name: str
-    paging_mode: RV.RiscvPagingModes
-    sptbr: int = 0  # resolved root page-table frame address; set during page-table build
-    pages: dict[str, "PageInfo"] = field(default_factory=dict)
 
-    def add_page(self, page: "PageInfo") -> None:
-        self.pages[page.name] = page
+def phys_equate_name(lin_name: str) -> str:
+    """The ``<lin>__phys`` equate naming a page's (host-)physical address."""
+    return f"{lin_name}__phys"
 
-    def get_page(self, page_name: str) -> "PageInfo":
-        return self.pages[page_name]
+
+def alias_guest_phys_name(source_lin_name: str) -> str:
+    """The ``guest_phys_name`` a page and its aliases share when they opt into one GPA."""
+    return f"{source_lin_name}__guest_phys"
 
 
 class Pool:
@@ -99,7 +102,6 @@ class Pool:
     - misc information
     """
 
-    _OS_SHARED_MAP_NAMES = frozenset({"map_os", "map_hyp"})
     # Boundary between a linear/phys name and its page-map name. Map names must not
     # contain this character, so a plain join is unambiguous given a known map set.
     _map_separator: str = "."
@@ -112,12 +114,18 @@ class Pool:
         self.raw_parsed_page_mappings: list[ParsedPageMapping] = []
         self.parsed_page_mappings: dict[tuple[str, str], ParsedPageMapping] = dict()
         self.parsed_page_mappings_with_lin_name: dict[str, list[str]] = dict()
+        # base -> map suffixes of parsed_page_mappings_with_lin_name keys stored as ``base.suffix``
+        self._lin_name_suffixes: dict[str, set[str]] = dict()
+        # phys_name -> the parsed_page_mappings slots carrying it, in the order they joined
+        self._parsed_page_mappings_by_phys_name: dict[str, dict[tuple[str, str], ParsedPageMapping]] = dict()
         self.parsed_page_maps: dict[str, ParsedPageMap] = dict()
         self.parsed_test_header: Optional[ParsedTestHeader] = None
         self.parsed_discrete_tests: dict[str, str] = dict()
-        # ;#discrete_debug_test: list of body lines until next ;# or .section (only one per test file)
-        self.parsed_discrete_debug_test: Optional[list[str]] = None
+        # ;#debug_block() bodies in file order (code run in debug mode from the debug ROM)
+        self.parsed_debug_blocks: list[ParsedDebugBlock] = []
         self.parsed_init_mem_addrs: list[str] = []
+        # Linear names declared with ``;#init_memory.zero`` (BSS / NOBITS).
+        self.parsed_init_mem_zero_addrs: set[str] = set()
         self.parsed_vectored_interrupts: list[ParsedVectoredInterrupt] = []
         self.parsed_custom_handlers: list[ParsedCustomHandler] = []
         self.parsed_vector_delegations: list[ParsedVectorDelegation] = []
@@ -129,17 +137,17 @@ class Pool:
         self._interrupt_handler_pointers: dict[str, str] = {}
         self.parsed_csr_accesses: dict[str, dict[str, ParsedCsrAccess]] = {}
         self.parsed_sections: list[str] = []
-        self.init_aplic_interrupts = False
-        self.init_guest_imsic = False
-        self.ext_aplic_interrupts = dict[int, dict[str, Optional[Union[int, str]]]()]()
-        self.max_aplic_irq: int = 1023
-        self.parsed_pma_hints: dict[str, ParsedPmaHint] = dict()
+        self.aia = AiaConfig()
         self.parsed_trigger_configs: list[ParsedTriggerConfig] = []
         self.parsed_trigger_disable: list[ParsedTriggerDisable] = []
         self.parsed_trigger_enable: list[ParsedTriggerEnable] = []
         # Address pool from one or more ;#rand_mem_breakpoint_pool(addresses=[...]) directives.
         # All instances accumulate into this list; duplicates are filtered later by the apply step.
         self.parsed_rand_mem_bp_pool: list[str] = []
+        # Code label pool from ;#rand_code_breakpoint_pool(addresses=[...]) directives (--set_trigger execute breakpoints).
+        self.parsed_rand_code_bp_pool: list[str] = []
+        # ;#set_trigger_expect_all_fired: every trigger armed by --set_trigger must fire before the test may pass.
+        self.rand_breakpoint_expect_all_fired: bool = False
 
         # Structures to hold processed data
         self.discrete_tests: dict[str, DiscreteTest] = dict()
@@ -164,7 +172,10 @@ class Pool:
         self.pma_random_regions: list[PmaInfo] = []  # randomized decoys; kept out of PmaRegion consolidation
         # Generic ExcludedRegion list kept 1:1 with pma_random_regions; RieMap sees only this.
         self.pma_random_exclusions: list = []
+        self.alias_exclusions: list = []  # memory-map ranges that show another range's storage
         self.pmp_regions: PmpRegion = PmpRegion()
+        # --pte_in_pma_pct root draws: (space, None) root / (VS map, g-level) of its g-stage walk -> {domain: Need}
+        self.pte_root_needs: dict = {}
 
         # os include files
         self.runtime_files: list[str] = ["loader", "os", "exception"]
@@ -181,8 +192,17 @@ class Pool:
         self.pma_random_regions.extend(regions)
         self.pma_random_exclusions.extend(region.excluded_region() for region in regions)
 
-    def truncate_pma_random_regions(self, count: int) -> None:
-        """Truncate decoys and exclusions together so non-emitted decoys stop excluding draws."""
+    def truncate_pma_random_regions(self, count: int, keep: Optional[list[PmaInfo]] = None) -> None:
+        """Truncate decoys and exclusions together so non-emitted decoys stop excluding draws.
+
+        Decoys in ``keep`` (adopted as placement regions) move to the front first, so the
+        emitted prefix never drops one.
+        """
+        kept = [region for region in self.pma_random_regions if any(region is k for k in keep or ())]
+        if len(kept) > count:
+            raise ValueError(f"PMA randomization: {len(kept)} adopted decoy regions need emitting but only {count} PMA entries are left for decoys")
+        if kept:
+            self.set_pma_random_regions(kept + [region for region in self.pma_random_regions if not any(region is k for k in kept)])
         del self.pma_random_regions[count:]
         del self.pma_random_exclusions[count:]
 
@@ -264,7 +284,7 @@ class Pool:
         """Split a combined ``lin.map`` name produced by :meth:`append_map_to_name`.
 
         Uses the last ``_map_separator`` as the boundary. Returns ``("", "")`` unless
-        the suffix is a known private map (not ``map_os`` / ``map_hyp``), so bare
+        the suffix is a known private (non OS-shared) map, so bare
         dotted linear names like ``vzext.vf4_...`` do not false-split.
         """
         sep = self._map_separator
@@ -274,44 +294,104 @@ class Pool:
         if lin_name == "" or map_name == "":
             return ("", "")
         # Combined names are only produced for private maps. OS-shared maps are
-        # excluded so a bare ``foo.map_os`` cannot false-match, and so we do not
-        # rely on page_maps (which always includes map_os once built).
-        known_private_maps = {m for m in self.parsed_page_maps if m not in self._OS_SHARED_MAP_NAMES} | {m for m in self.page_maps if m not in self._OS_SHARED_MAP_NAMES}
-        if map_name not in known_private_maps:
+        # excluded so a bare ``foo.map_os`` cannot false-match.
+        if map_name not in self.parsed_page_maps and map_name not in self.page_maps:
+            return ("", "")
+        if self.is_os_shared_map(map_name):
             return ("", "")
         return (lin_name, map_name)
 
+    def shared_guest_phys_name(self, guest_phys_name: str, phys_name: str) -> str:
+        """The ``guest_phys_name`` a mapping's GPA is keyed by (empty for none, ``&random`` or a ``name+offset``).
+
+        Private-map copies share the GPA exactly when they share the HPA: the ``.map`` suffix is
+        dropped for a named phys and kept for ``&random`` (each copy draws its own HPA). A declared
+        ``type=guest_physical`` address is one GPA for every copy."""
+        if not guest_phys_name or "+" in guest_phys_name:
+            return ""
+        bare, _ = self.split_name_map(guest_phys_name)
+        if guest_phys_name == "&random" or bare == "&random":
+            return ""
+        if bare and self.parsed_random_addr_exists(bare):
+            # A declared guest_physical address is one GPA for every copy.
+            return bare
+        if not bare or self.split_name_map(phys_name)[0] == "&random":
+            return guest_phys_name
+        return bare
+
+    def _suffixed_lin_name(self, lin_name: str) -> Optional[str]:
+        """The stored ``lin_name.map`` key for the first page map carrying ``lin_name`` only in suffixed form."""
+        suffixes = self._lin_name_suffixes.get(lin_name)
+        if suffixes is None or self.split_name_map(lin_name)[0] != "":
+            return None
+        for m in self.page_maps:
+            if m in suffixes:
+                return self.append_map_to_name(lin_name, m)
+        return None
+
     def parsed_page_mapping_with_lin_name_exists(self, lin_name: str) -> bool:
-        ret = lin_name in self.parsed_page_mappings_with_lin_name
-        if not ret:
-            name_map = self.split_name_map(lin_name)
-            if name_map[0] == "":
-                # check if at least one linear name exists under a private-map suffix
-                for m in self.get_page_maps():
-                    lin_name_map = self.append_map_to_name(lin_name, m)
-                    ret = lin_name_map in self.parsed_page_mappings_with_lin_name
-                    if ret:
-                        break
-        return ret
+        return lin_name in self.parsed_page_mappings_with_lin_name or self._suffixed_lin_name(lin_name) is not None
 
     def get_parsed_page_mapping_with_lin_name(self, lin_name: str) -> list[str]:
-        return self.parsed_page_mappings_with_lin_name[lin_name]
+        map_names = self.parsed_page_mappings_with_lin_name.get(lin_name)
+        if map_names is not None:
+            return map_names
+        suffixed = self._suffixed_lin_name(lin_name)
+        if suffixed is None:
+            raise KeyError(lin_name)
+        return self.parsed_page_mappings_with_lin_name[suffixed]
 
     def add_parsed_page_mapping(self, parsed_page_mapping: ParsedPageMapping) -> None:
         lin_name = parsed_page_mapping.lin_name
         name_map = self.split_name_map(lin_name)
         if name_map[0] != "":
             lin_name = name_map[0]
-        if lin_name not in self.parsed_page_mappings_with_lin_name:
-            self.parsed_page_mappings_with_lin_name[lin_name] = []
+        map_names = self.parsed_page_mappings_with_lin_name.get(lin_name)
+        if map_names is None:
+            map_names = self.parsed_page_mappings_with_lin_name[lin_name] = []
+            # Unsplit ``lin.map`` names: the map may only become known later (see _suffixed_lin_name).
+            base, sep, suffix = lin_name.rpartition(self._map_separator)
+            if sep:
+                self._lin_name_suffixes.setdefault(base, set()).add(suffix)
         if (len(parsed_page_mapping.page_maps) == 0) or not parsed_page_mapping.in_private_map:
-            map_key = "map_os"
-            self.parsed_page_mappings[lin_name, map_key] = parsed_page_mapping
-            self.parsed_page_mappings_with_lin_name[lin_name].append(map_key)
+            map_keys = [MAP_OS]
         else:
-            for map_key in parsed_page_mapping.page_maps:
-                self.parsed_page_mappings[lin_name, map_key] = parsed_page_mapping
-                self.parsed_page_mappings_with_lin_name[lin_name].append(map_key)
+            map_keys = parsed_page_mapping.page_maps
+        groups = self._parsed_page_mappings_by_phys_name
+        phys_name = parsed_page_mapping.phys_name
+        for map_key in map_keys:
+            key = (lin_name, map_key)
+            replaced = self.parsed_page_mappings.get(key)
+            self.parsed_page_mappings[key] = parsed_page_mapping
+            if replaced is None:
+                map_names.append(map_key)
+            elif replaced.phys_name != phys_name:
+                old = groups[replaced.phys_name]
+                del old[key]
+                if not old:
+                    del groups[replaced.phys_name]
+            groups.setdefault(phys_name, {})[key] = parsed_page_mapping
+
+    def parsed_phys_name_exists(self, phys_name: str) -> bool:
+        """Whether any parsed page mapping added so far carries ``phys_name``."""
+        return phys_name in self._parsed_page_mappings_by_phys_name
+
+    def get_parsed_page_mappings_with_phys_name(self, phys_name: str) -> Collection[ParsedPageMapping]:
+        """The parsed page mappings carrying ``phys_name``, in the order their slots joined it."""
+        group = self._parsed_page_mappings_by_phys_name.get(phys_name)
+        return group.values() if group is not None else ()
+
+    def page_mapping_for_name(self, name: str) -> Optional[ParsedPageMapping]:
+        """The parsed page mapping an equate ``name`` denotes: as a lin_name first, else the first carrying it as phys_name."""
+        lin_name = name
+        map_names = self.parsed_page_mappings_with_lin_name.get(name)
+        if map_names is None and name in self._lin_name_suffixes:
+            lin_name = self._suffixed_lin_name(name) or name
+            map_names = self.parsed_page_mappings_with_lin_name.get(lin_name)
+        if map_names:
+            return self.parsed_page_mappings[lin_name, map_names[0]]
+        group = self._parsed_page_mappings_by_phys_name.get(name)
+        return next(iter(group.values())) if group else None
 
     def get_parsed_page_mappings(self) -> dict[tuple[str, str], ParsedPageMapping]:
         return self.parsed_page_mappings
@@ -331,8 +411,8 @@ class Pool:
         ppm = self.get_parsed_page_mapping(lin_name, map_name)
         if not ppm.alias:
             return lin_name
-        for (other_lin, other_map), other_ppm in self.parsed_page_mappings.items():
-            if other_map == map_name and other_ppm.phys_name == ppm.phys_name and not other_ppm.alias:
+        for (other_lin, other_map), other_ppm in self._parsed_page_mappings_by_phys_name[ppm.phys_name].items():
+            if other_map == map_name and not other_ppm.alias:
                 return other_lin
         return lin_name
 
@@ -362,18 +442,30 @@ class Pool:
     def get_parsed_discrete_test(self, key: str) -> str:
         return self.parsed_discrete_tests[key]
 
-    # discrete_debug_test: single body_lines when ;#discrete_debug_test() is used (only one per test file)
-    def set_parsed_discrete_debug_test(self, body_lines: list[str]) -> None:
-        if self.parsed_discrete_debug_test is not None:
-            raise ValueError("multiple ;#discrete_debug_test() not allowed; only one per test file")
-        self.parsed_discrete_debug_test = body_lines
+    # debug blocks: ;#debug_block() bodies, unique by name
+    def add_parsed_debug_block(self, block: ParsedDebugBlock) -> None:
+        if any(b.name == block.name for b in self.parsed_debug_blocks):
+            raise ValueError(f"duplicate ;#debug_block(name={block.name})")
+        self.parsed_debug_blocks.append(block)
 
-    def get_parsed_discrete_debug_test(self) -> Optional[list[str]]:
-        return self.parsed_discrete_debug_test
+    def get_parsed_debug_blocks(self) -> list[ParsedDebugBlock]:
+        return self.parsed_debug_blocks
 
     # init_mem_addrs setters and getters
-    def add_parsed_init_mem_addr(self, val: str) -> None:
+    def add_parsed_init_mem_addr(self, val: str, *, zero: bool = False) -> None:
         self.parsed_init_mem_addrs.append(val)
+        if zero:
+            self.parsed_init_mem_zero_addrs.add(val)
+
+    def is_parsed_init_mem_zero(self, val: str) -> bool:
+        return val in self.parsed_init_mem_zero_addrs
+
+    def init_mem_zero_size(self, section_name: str) -> int:
+        """Byte size of a ``;#init_memory.zero`` section: its ``random_addr`` size."""
+        lin_name = self.split_name_map(section_name)[0] or section_name
+        if lin_name not in self.parsed_random_addrs:
+            raise ValueError(f";#init_memory.zero @{section_name} needs a ;#random_addr named {lin_name} to size it")
+        return self.parsed_random_addrs[lin_name].size
 
     def get_parsed_init_mem_addr(self, key: int) -> str:
         return self.parsed_init_mem_addrs[key]
@@ -429,21 +521,6 @@ class Pool:
                 max_id = max(max_id, csr.csr_id)
         return max_id + 1
 
-    # parsed_pma_hint setters and getters
-    def add_parsed_pma_hint(self, parsed_pma_hint: ParsedPmaHint) -> None:
-        """Add parsed PMA hint to pool"""
-        if parsed_pma_hint.name in self.parsed_pma_hints:
-            log.warning(f"PMA hint {parsed_pma_hint.name} already exists, overwriting")
-        self.parsed_pma_hints[parsed_pma_hint.name] = parsed_pma_hint
-
-    def get_parsed_pma_hints(self) -> dict[str, ParsedPmaHint]:
-        """Get all parsed PMA hints"""
-        return self.parsed_pma_hints
-
-    def get_parsed_pma_hint(self, name: str) -> ParsedPmaHint:
-        """Get parsed PMA hint by name"""
-        return self.parsed_pma_hints[name]
-
     # parsed_trigger_config / disable / enable
     def add_parsed_trigger_config(self, cfg: ParsedTriggerConfig) -> None:
         self.parsed_trigger_configs.append(cfg)
@@ -486,6 +563,20 @@ class Pool:
     def get_parsed_rand_mem_bp_pool(self) -> list[str]:
         return self.parsed_rand_mem_bp_pool
 
+    # parsed_rand_code_bp_pool — code labels accumulated across
+    # ;#rand_code_breakpoint_pool(addresses=[...]) directive instances.
+    def add_parsed_rand_code_bp_addresses(self, labels: list[str]) -> None:
+        self.parsed_rand_code_bp_pool.extend(labels)
+
+    def get_parsed_rand_code_bp_pool(self) -> list[str]:
+        return self.parsed_rand_code_bp_pool
+
+    def set_rand_breakpoint_expect_all_fired(self) -> None:
+        self.rand_breakpoint_expect_all_fired = True
+
+    def get_rand_breakpoint_expect_all_fired(self) -> bool:
+        return self.rand_breakpoint_expect_all_fired
+
     # random structures
     # random_data setters and getters
     def add_random_datum(self, key: str, val: int) -> None:
@@ -503,29 +594,6 @@ class Pool:
             raise ValueError(f"{addr_name} already exist in random_addr, trying to add again")
         self.random_addrs[addr_name] = addr
 
-        # Also handle PMA info associated with the physical addresses
-        if addr.type == RV.AddressType.PHYSICAL:
-            # Check if this is has associated parsed_random_addr which has in_pma=1
-            if self.parsed_random_addr_exists(addr_name):
-                parsed_addr = self.get_parsed_addr(addr_name)
-                if parsed_addr.in_pma:
-                    if parsed_addr.pma_info is None:
-                        raise ValueError(f"PMA info is not specified for {addr_name}, {parsed_addr}")
-                    # Make sure if pma_size is not specified, we default to same as random_addr size
-                    if parsed_addr.pma_info.pma_size == 0:
-                        parsed_addr.pma_info.pma_size = parsed_addr.size
-
-                    # Anchor the region on first use (fixed-addr in_pma paths reach here unanchored)
-                    if parsed_addr.pma_info.pma_address == 0:
-                        parsed_addr.pma_info.pma_address = addr.address
-                        # Only add to pool if not already added (pre-allocated regions are already added)
-                        existing_region = self.pma_regions.find_region_for_address(addr.address)
-                        if existing_region is None or existing_region.pma_address != addr.address:
-                            self.pma_regions.add_entry(parsed_addr.pma_info)
-                    elif not (parsed_addr.pma_info.pma_address <= addr.address < parsed_addr.pma_info.get_end_address()):
-                        # Region bases are authoritative; pages are placed inside them. Outside means a placement bug.
-                        log.warning(f"Address {addr_name} (0x{addr.address:x}) lies outside its PMA region " f"'{parsed_addr.pma_info.pma_name}' at 0x{parsed_addr.pma_info.pma_address:x}")
-
     def get_random_addrs(self) -> dict[str, "Address"]:
         return self.random_addrs
 
@@ -541,6 +609,48 @@ class Pool:
 
     def get_page_maps(self) -> dict[str, "PageMapInfo"]:
         return self.page_maps
+
+    def runtime_map(self) -> "PageMapInfo":
+        return next(m for m in self.page_maps.values() if m.role is MapRole.RUNTIME)
+
+    def first_stage_map_names(self) -> list[str]:
+        """Every first-stage (VS/single) map: the runtime map, then the rest by name."""
+        runtime = self.runtime_map().name
+        return [runtime, *sorted(m.name for m in self.page_maps.values() if m.stage is MapStage.FIRST and m.name != runtime)]
+
+    def maps_for_mapping(self, ppm: ParsedPageMapping, private_maps: bool) -> list[str]:
+        """The maps a single mapping's page joins: the runtime map plus its page_maps list.
+
+        Under ``--private_maps`` a *shared* (non-private) mapping must additionally
+        join every private map so all harts see it -- e.g. a cross-hart IPC buffer
+        declared with no ``page_maps=``. A private mapping
+        (``in_private_map``) stays in its own map only.
+        """
+        if ppm.in_private_map and ppm.page_maps:
+            # A private declaration belongs only to its own private map(s): the pool
+            # registers it under those maps alone (never the runtime map), so two private
+            # mappings may reuse one VA with independent PAs.
+            return list(dict.fromkeys(ppm.page_maps))
+        maps = list(dict.fromkeys([self.runtime_map().name, *ppm.page_maps]))
+        if private_maps and not ppm.in_private_map:
+            maps += [m for m in self.first_stage_map_names() if m not in maps]
+        return maps
+
+    def hs_map(self) -> Optional["PageMapInfo"]:
+        """The HS satp mirror of the runtime map (virtualized with the G-stage on), else None."""
+        return next((m for m in self.page_maps.values() if m.role is MapRole.HS_MIRROR), None)
+
+    def gstage_of(self, map_name: str) -> Optional["PageMapInfo"]:
+        """The G map ``map_name`` walks through, or None when it is single-stage."""
+        gstage = self.page_maps[map_name].gstage
+        return self.page_maps[gstage] if gstage is not None else None
+
+    def is_os_shared_map(self, map_name: str) -> bool:
+        """Shared by every hart (runtime / G / HS maps), as opposed to a private user map."""
+        m = self.page_maps.get(map_name)
+        if m is None:
+            return is_predeclared_os_shared(map_name)
+        return m.is_os_shared
 
     # Page management
     def page_exists(self, name: str, map_name: str) -> bool:
@@ -565,20 +675,29 @@ class Pool:
                 mirror_page.phys_name,
                 Address(name=mirror_page.phys_name, type=orig.type, address=addr),
             )
+        src, dst = phys_equate_name(source_page.name), phys_equate_name(mirror_page.name)
+        if source_page.phys_addr is not None and self.random_addr_exists(src) and not self.random_addr_exists(dst):
+            self.add_random_addr(dst, Address(name=dst, type=RV.AddressType.PHYSICAL, address=source_page.phys_addr))
+        if source_page.guest_phys_addr is not None:
+            for src, dst in ((gpa_equate_name(source_page.name), gpa_equate_name(mirror_page.name)), (source_page.guest_phys_name, mirror_page.guest_phys_name)):
+                if src and self.random_addr_exists(src) and not self.random_addr_exists(dst):
+                    self.add_random_addr(dst, Address(name=dst, type=RV.AddressType.GUEST_PHYSICAL, address=source_page.guest_phys_addr))
 
     def add_page(self, page: "PageInfo", map_names: list[str]) -> None:
         for map_name in map_names:
             map_inst = self.get_page_map(map_name)
-            if map_inst.name == "map_os":
+            if map_inst.role is MapRole.RUNTIME:
                 p = page
-            elif not page.in_private_map and map_inst.name not in self._OS_SHARED_MAP_NAMES:
+            elif not page.in_private_map and not map_inst.is_os_shared:
                 # OS-shared pages mirrored into private maps need distinct names so
                 # per-map pagetable helper pages / equates do not collide.
                 # RieMap read-back calls add_page once per map, so do not require
-                # map_os to be present in this call's map_names list.
+                # the runtime map to be present in this call's map_names list.
                 p = copy.copy(page)
                 p.name = self.append_map_to_name(page.name, map_name)
                 p.phys_name = self.append_map_to_name(page.phys_name, map_name)
+                if page.guest_phys_name:
+                    p.guest_phys_name = self.append_map_to_name(page.guest_phys_name, map_name)
                 self._add_mirrored_page_addrs(page, p)
             elif page.in_private_map:
                 p = copy.copy(page)
@@ -604,31 +723,36 @@ class Pool:
     def get_section(self, section_name: str) -> SectionInfo:
         return self.sections[section_name]
 
-    def set_section(self, section_name: str, vma: int, lma: int) -> None:
+    def set_section(self, section_name: str, vma: int, lma: int, *, gpa: Optional[int] = None, bss: bool = False) -> None:
         """Register a section with explicit VMA/LMA (RieMap already chose them)."""
-        self.sections[section_name] = SectionInfo(vma=vma, lma=lma)
+        existing = self.sections.get(section_name)
+        if existing is not None:
+            bss = bss or existing.bss
+        self.sections[section_name] = SectionInfo(vma=vma, lma=lma, bss=bss, gpa=gpa)
 
-    def add_section(self, section_name: str, address: Optional[int] = None) -> None:
+    def add_section(self, section_name: str, address: Optional[int] = None, *, bss: bool = False) -> None:
         # Post process section_name and address
         # if section_name is a linear address => we need to find the physical address
         #                       physical addr => we can directly add address
         #                       number => then that's the physical address
         if address is not None:
             # Explicit address provided (e.g. pagetable sections) — VMA == LMA
-            self.sections[section_name] = SectionInfo(vma=address, lma=address)
+            self.sections[section_name] = SectionInfo(vma=address, lma=address, bss=bss)
             return
 
         alias_skip = False
         lin_address: Optional[int] = None
         phys_address: Optional[int] = None
+        gpa: Optional[int] = None
         name_map = self.split_name_map(section_name)
-        map_name = name_map[1] if name_map[0] != "" else "map_os"
+        map_name = name_map[1] if name_map[0] != "" else self.runtime_map().name
         if section_name.startswith("0x"):
             # Fixed-VA init sections: page is __auto_lin_<section>, possibly map-suffixed.
             page_name = f"__auto_lin_{section_name}"
             page = self.get_page(page_name=page_name, map_name=map_name)
             lin_address = page.lin_addr
             phys_address = page.phys_addr
+            gpa = page.guest_phys_addr
         else:
             rand_addr_inst = self.get_random_addr(addr_name=section_name)
             if rand_addr_inst.type == RV.AddressType.PHYSICAL:
@@ -637,13 +761,14 @@ class Pool:
             elif rand_addr_inst.type == RV.AddressType.LINEAR:
                 # Named linear init sections (including private-map suffixes like
                 # shared_buf_a.map_hart_0) live in map_name from split_name_map, not
-                # always map_os.
+                # always the runtime map.
                 page = self.get_page(page_name=section_name, map_name=map_name)
                 if page.alias:
                     # We want to skip this entry into linker script
                     alias_skip = True
                 lin_address = page.lin_addr
                 phys_address = page.phys_addr
+                gpa = page.guest_phys_addr
             else:
                 raise ValueError(f"Unsupported type {rand_addr_inst.type} in {self.add_section.__name__}")
 
@@ -653,7 +778,7 @@ class Pool:
 
         if phys_address is not None:
             assert lin_address is not None
-            self.sections[section_name] = SectionInfo(vma=lin_address, lma=phys_address)
+            self.sections[section_name] = SectionInfo(vma=lin_address, lma=phys_address, bss=bss, gpa=gpa)
 
 
     # discrete_test setters and getters

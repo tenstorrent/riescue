@@ -239,11 +239,12 @@ def process_whisper_sim_log(whisper_log: Path, csv: Path, full_trace: int = 1) -
             if len(fields) >= 8:
                 (rank, hart, mode, pc, opcode, resource, addr, value, instr) = fields[0:9]
 
-                if rank != current_rank:
+                # Ranks are per hart in a multi-hart log and the harts interleave, so key on (rank, hart).
+                if (rank, hart) != current_rank:
                     # New instruction: flush the previously accumulated record.
                     emit_record()
                     # Reset all per-record state.
-                    current_rank = rank
+                    current_rank = (rank, hart)
                     changes = []
                     acc_mem_addr = []
                     acc_store_data = []

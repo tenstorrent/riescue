@@ -5,13 +5,17 @@
 
 from __future__ import annotations
 import importlib.util
+import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Any, Iterable, Mapping, Union, cast
+
+from riescue.lib.rand import RandNum
 
 
 if TYPE_CHECKING:
     from .builder import FeatMgrBuilder
     from .featmanager import FeatMgr
+    from riescue.dtest_framework.lib.pma.entries import PmaEntries
 
 
 class Conf:
@@ -64,10 +68,33 @@ class Conf:
         rd.build()
         rd.simulate()
 
+    E.g. to randomize reproducibly, take the test's ``RandNum`` in ``setup(rng)`` so the same
+    ``--seed`` always gives the same draws. ``super().__init__(rng)`` keeps it as ``self.rng``:
+
+    .. code-block:: python
+
+        class RandomIrritatorConf(Conf):
+            def __init__(self, rng: RandNum):
+                super().__init__(rng)
+                self.enabled = rng.with_probability_of(50)
+
+            def pre_build(self, featmgr_builder: FeatMgrBuilder) -> None:
+                if self.enabled:
+                    featmgr_builder.mideleg = 1 << 5
+
+        def setup(rng: RandNum) -> Conf:
+            return RandomIrritatorConf(rng)
+
     """
 
-    def __init__(self):
-        pass
+    #: Test ``RandNum`` from ``__init__``; class attr is ``None`` if a subclass skips super()
+    rng: Optional[RandNum] = None
+
+    def __init__(self, rng: Optional[RandNum] = None):
+        """
+        :param rng: Test ``RandNum``, as handed to ``setup(rng)``; ``None`` when built outside a build
+        """
+        self.rng = rng
 
     def pre_build(self, featmgr_builder: FeatMgrBuilder) -> None:
         """
@@ -101,6 +128,21 @@ class Conf:
         Only called at TP configuration
         """
         pass
+
+    def get_pma_entries(self, featmgr: FeatMgr) -> Optional[PmaEntries]:
+        """
+        Returns the core's programmable PMA entries: what they can match, which attribute
+        sets are legal, and the code that programs them.
+
+        Default is ``None``. When no conf supplies entries, a cpuconfig whose memory-map ranges
+        carry ``pma`` keys is taken as a hardwired map with no programmable entries, and any other
+        cpuconfig gets the built-in Tenstorrent pmacfg entries.
+
+        See :class:`riescue.dtest_framework.lib.pma.entries.PmaEntries`.
+
+        :param featmgr: Built FeatMgr
+        """
+        return None
 
     def get_extension_enablement(self) -> dict[str, dict[str, str]]:
         """
@@ -203,10 +245,11 @@ class Conf:
         return {"enable": enable, "disable": disable}
 
     @staticmethod
-    def load_conf_from_path(path: Path) -> Conf:
+    def load_conf_from_path(path: Path, rng: Optional[RandNum] = None) -> Conf:
         """
         Dynamically loads Conf class from to a ``.py`` script.
         File must contain a ``Conf`` class definition and a setup() method that returns an initialized ``Conf`` object.
+        If ``setup`` takes a parameter it is called as ``setup(rng)``, otherwise as ``setup()``.
 
         Methods is used by ``RiescueD`` to load from the CLI ``--conf`` command-line option.
 
@@ -230,6 +273,8 @@ class Conf:
                 return MyConf()
 
 
+        :param path: Path to the conf ``.py`` file
+        :param rng: Test ``RandNum`` handed to ``setup(rng)``; ``None`` when loaded outside a build
         :raises FileNotFoundError: If the configuration file does not exist
         :raises ImportError: If the configuration module cannot be imported
         :raises RuntimeError: If the configuration module does not contain a a ``setup()`` method that returns a ``Conf`` object.
@@ -246,7 +291,7 @@ class Conf:
 
         if not hasattr(module, "setup"):
             raise RuntimeError(f"Configuration file {path} does not contain a setup() method. Define a setup() method that returns a Conf object.")
-        conf_obj = module.setup()
+        conf_obj = module.setup(rng) if inspect.signature(module.setup).parameters else module.setup()
         if not isinstance(conf_obj, Conf):
             raise RuntimeError(f"Configuration file {path} setup() method did not return a Conf object. Returned {type(conf_obj)}")
         return conf_obj

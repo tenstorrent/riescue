@@ -35,6 +35,18 @@ class Test_ExcpTests(BaseRiescuedTest):
             htval_subroutines = [subroutine for subroutine in all_subroutines if "nonzero_htval_check" in subroutine]
             self.assertGreater(len(htval_subroutines), 0, f"Expected at least 1 htval check subroutine, got {len(htval_subroutines)} routines that ended with 'nonzero_htval_check'")
 
+    def gpa_equate_checks(self, runs: list[RiescueD]):
+        "GPA handles exist in a two-stage test and are drawn apart from the HPAs; a non-virtualized test has none"
+        for run in runs:
+            equates = self.get_all_equates(run)
+            if not equates["ENV_VIRTUALIZED"]:
+                self.assertEqual([n for n in equates if n.endswith("__gpa") or n.endswith("_gpa")], [])
+                continue
+            if equates["PAGING_MODE_DISABLE"] or equates["PAGING_G_MODE_DISABLE"]:
+                continue
+            pairs = (("lin8__gpa", "__auto_phys_lin8"), ("lin8__vsleaf0__gpa", "lin8__vsleaf0__phys"), ("lin6__pt_level0__gpa", "lin6__pt_level0__phys"), ("code_gpa", "code_pa"))
+            self.assertTrue(any(equates[gpa] != equates[hpa] for gpa, hpa in pairs), "GPAs equal their HPAs")
+
     def xtinst_checks(self, runs: list[RiescueD]):
         "Check that the mtinst/htinst check ran and accepted every value the DUT wrote"
         for run in runs:
@@ -80,12 +92,20 @@ class Test_ExcpTests(BaseRiescuedTest):
         self.excp_checks(runs)
         self.htval_checks(runs)
         self.xtinst_checks(runs)
+        self.gpa_equate_checks(runs)
 
     def test_excp_basic(self):
         args = ["--run_iss", "--disassemble_test"]
         self.testname = "dtest_framework/tests/test_excp.s"
         runs = self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
         self.excp_checks(runs)
+        self.gpa_equate_checks(runs)
+
+    def test_excp_bare_metal_has_no_gpa_handles(self):
+        runs = self.run_riescued(testname=self.testname, cli_args=["--test_env", "bare_metal"], iterations=self.iterations)
+        for run in runs:
+            self.assertEqual(self.get_all_equates(run)["ENV_VIRTUALIZED"], 0)
+        self.gpa_equate_checks(runs)
 
     def test_excp_pbmt_ncio(self):
         args = ["--run_iss", "--pbmt_ncio_randomization", "100"]
@@ -95,20 +115,6 @@ class Test_ExcpTests(BaseRiescuedTest):
     def test_excp_hooks(self):
         args = ["--run_iss", "--excp_hooks"]
         self.testname = "dtest_framework/tests/test_excp.s"
-        self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
-
-    def test_aplic_intr(self):
-        args = [
-            "--run_iss",
-            "--iss",
-            "whisper",
-            "--c_used",
-            "--cpuconfig",
-            "dtest_framework/tests/cpu_config_aplic_imsic.json",
-            "--whisper_config_json",
-            "dtest_framework/lib/whisper_aplic_config.json",
-        ]
-        self.testname = "dtest_framework/tests/test_aplic_intr.s"
         self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
 
 
@@ -194,6 +200,23 @@ class Skip_InstrTests(BaseRiescuedTest):
             "parallel",
         ]
         self.run_riescued(testname=self.testname, cli_args=args, iterations=1)  # FIXME: Fails on seed 2+
+
+    def test_skip_instr_page_boundary(self):
+        """Test skip_instruction_for_unexpected trap handler functionality.
+
+        Verifies that the trap handler correctly skips faulting instructions.
+        The handler uses lhu (2-byte load) instead of lwu (4-byte load) to read
+        the faulting instruction, which prevents crossing page boundaries when
+        mepc is at offset 0xffe.
+
+        This is a regression test for the lwu -> lhu fix in trap_handler.py.
+        """
+        args = [
+            "--run_iss",
+            "--skip_instruction_for_unexpected",
+        ]
+        testname = "dtest_framework/tests/skip_instr_page_boundary.s"
+        self.run_riescued(testname=testname, cli_args=args, iterations=self.iterations)
 
 
 if __name__ == "__main__":

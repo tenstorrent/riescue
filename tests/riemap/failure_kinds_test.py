@@ -11,6 +11,7 @@ from riescue.riemap.addrgen import AddrGen
 from riescue.riemap.allocator import AllocRequest, BatchAllocationStrategy
 from riescue.riemap.builder import PageTableBuilder
 from riescue.riemap.config import PagingParams
+from riescue.riemap.frames import FrameContext, FramePlanner
 from riescue.riemap.errors import (
     AddressSpaceExhausted,
     AllocationConflict,
@@ -30,13 +31,12 @@ from riescue.riemap.layout import (
     SlotKey,
     TopologyConflict,
     TopologyPlan,
-    plan_topology,
 )
 from riescue.riemap.memory import Memory
 from riescue.riemap.page_map import Page as WalkerPage, PageMap
 from riescue.riemap.pagetables import PTAttrs, PTEntry, PTTable
-from riescue.riemap.planner import JointPlanningError, JointPlanner
-from riescue.riemap.request import AddrSpec, LEAF, Mapping, MemoryRegion, OffsetFrom, Page, PTNode, SameAs, Space, Stage
+from riescue.riemap.request import AddrSpec, LEAF, Mapping, MemoryRegion, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Stage
+from tests.riemap.root_policy import declare_vs_root_identity
 
 
 def _memory(size="0x80000000000000"):
@@ -53,6 +53,14 @@ def _leaf_attrs():
 
 def _mapping(space, phys, pagesize):
     return Mapping(Page(space, pagesize=pagesize), Page(phys, pagesize=pagesize))
+
+
+def _insert_all(*placed):
+    """Insert each ``(mapping, source address, target)`` into one topology plan."""
+    plan = TopologyPlan()
+    for mapping, address, target in placed:
+        plan.insert(mapping, address, target)
+    return plan
 
 
 class TestFailureKindDiagnostics(unittest.TestCase):
@@ -78,26 +86,22 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         return caught.exception
 
     def test_duplicate_source(self):
-        va = Space(paging_mode=RV.RiscvPagingModes.SV39)
-        pa = Space(paging_mode=RV.RiscvPagingModes.DISABLE)
-        source = Page(va)
-        first = Mapping(source, Page(pa))
-        second = Mapping(source, Page(pa))
-        error = self._raises(
-            TopologyConflict,
-            lambda: plan_topology(
-                [first, second],
-                {source: 0x3000, first.dst: 0x80003000, second.dst: 0x80004000},
-            ),
-        )
+        builder = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va = builder.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        source = builder.add_page(Page(va))
+        for target in (0x80003000, 0x80004000):
+            dst = builder.add_page(Page(builder.phys, addr=AddrSpec(exact=target)))
+            builder.add_mapping(Mapping(source, dst, pt_nodes={LEAF: PTNode(attrs=_leaf_attrs())}))
+        error = self._raises(TopologyConflict, builder.build)
         self._assert_good(
             error,
             FailureKind.DUPLICATE_SOURCE,
             phase=FailurePhase.TOPOLOGY,
             snippets=("two different destinations",),
         )
-        self.assertEqual(error.context["first_target"], 0x80003000)
-        self.assertEqual(error.context["second_target"], 0x80004000)
+        self.assertEqual({error.context["first_target"], error.context["second_target"]}, {0x80003000, 0x80004000})
+        # No other base for the free source can help, so it is not redrawn.
+        self.assertEqual(builder.allocator.stats.options, 1)
 
     def test_leaf_leaf(self):
         va = Space(paging_mode=RV.RiscvPagingModes.SV39)
@@ -106,14 +110,9 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         second = _mapping(va, pa, RV.RiscvPageSizes.S4KB)
         error = self._raises(
             TopologyConflict,
-            lambda: plan_topology(
-                [first, second],
-                {
-                    first.src: 0x3000,
-                    first.dst: 0x80003000,
-                    second.src: 0x3000,
-                    second.dst: 0x80004000,
-                },
+            lambda: _insert_all(
+                (first, 0x3000, 0x80003000),
+                (second, 0x3000, 0x80004000),
             ),
         )
         self._assert_good(
@@ -167,14 +166,9 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         small = _mapping(va, pa, RV.RiscvPageSizes.S4KB)
         error = self._raises(
             TopologyConflict,
-            lambda: plan_topology(
-                [large, small],
-                {
-                    large.src: 0x400000,
-                    large.dst: 0x80000000,
-                    small.src: 0x401000,
-                    small.dst: 0x90000000,
-                },
+            lambda: _insert_all(
+                (large, 0x400000, 0x80000000),
+                (small, 0x401000, 0x90000000),
             ),
         )
         self._assert_good(
@@ -187,25 +181,22 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         self.assertEqual(error.site.slot, 2)
 
     def test_required_translation(self):
-        va = Space(paging_mode=RV.RiscvPagingModes.SV39)
-        pa = Space(paging_mode=RV.RiscvPagingModes.DISABLE)
-        synthetic = _mapping(va, pa, RV.RiscvPageSizes.S2MB)
-        explicit = _mapping(va, pa, RV.RiscvPageSizes.S4KB)
-        plan = plan_topology(
-            [synthetic, explicit],
-            {
-                synthetic.src: 0x400000,
-                synthetic.dst: 0x400000,
-                explicit.src: 0x401000,
-                explicit.dst: 0x401000,
-            },
-            provenance={
-                synthetic: IntentProvenance.SYNTHETIC_FRAME,
-                explicit: IntentProvenance.EXPLICIT,
-            },
-            required_addresses={va: {0x401000, 0x402000}},
-        )
-        error = self._raises(TopologyConflict, plan.validate_required_coverage)
+        # A 2 MiB VS frame's G-stage identity leaf loses its slot to a finer explicit mapping.
+        g = Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G)
+        vs = Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.VS)
+        phys = Space(paging_mode=RV.RiscvPagingModes.DISABLE)
+        va, gpa, hpa = Page(vs), Page(g), Page(phys)
+        frame = PTNode(page=PTGPage(pagesize=RV.RiscvPageSizes.S2MB, identity=True))
+        explicit = Mapping(Page(g), Page(phys), pt_nodes={LEAF: PTNode(attrs=_leaf_attrs())})
+        mappings = [Mapping(va, gpa, pt_nodes={LEAF: PTNode(attrs=_leaf_attrs()), 0: frame, 1: PTNode(page=PTGPage(identity=True))}), Mapping(gpa, hpa), explicit]
+        planner = FramePlanner(FrameContext.build(phys, 56, mappings, {vs: (g,), g: (), phys: ()}, 1000))
+        resolved = {va: 0x3000, gpa: 0x8004_0000, hpa: 0x8004_0000}
+        demand = next(demand for demand in planner.begin(resolved).demands if demand.key.space is vs and demand.key.level == 1)
+        request = planner.materialize(demand, resolved, RandNum(seed=1))
+        for bundle, variant in (({request.page: 0x8020_0000}, request.variants[0]), ({explicit.src: 0x8020_1000, explicit.dst: 0x9000_1000}, None)):
+            planner.place(bundle, variant, resolved)
+            resolved.update(bundle)
+        error = planner.finish(resolved).error
         self._assert_good(
             error,
             FailureKind.REQUIRED_TRANSLATION,
@@ -236,7 +227,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         second = AllocRequest(page=Page(space), addr_type=RV.AddressType.PHYSICAL, size=0x1000, addr=AddrSpec(exact=0x80001000))
         error = self._raises(
             AllocationConflict,
-            lambda: BatchAllocationStrategy().solve([first, second], [], _addrgen(), RandNum(seed=1)),
+            lambda: BatchAllocationStrategy().solve_in_place([first, second], [], _addrgen(), RandNum(seed=1)),
         )
         self._assert_good(
             error,
@@ -250,7 +241,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         requests = [AllocRequest(page=Page(space), addr_type=RV.AddressType.PHYSICAL, size=0x1000, addr=AddrSpec(and_mask=0xFFFFFFFFFFFFF000)) for _ in range(2)]
         error = self._raises(
             AllocationConflict,
-            lambda: BatchAllocationStrategy().solve(requests, [], _addrgen(size="0x1000"), RandNum(seed=1)),
+            lambda: BatchAllocationStrategy().solve_in_place(requests, [], _addrgen(size="0x1000"), RandNum(seed=1)),
         )
         self._assert_good(
             error,
@@ -290,7 +281,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         )
         error = self._raises(
             AddressSpaceExhausted,
-            lambda: BatchAllocationStrategy().solve([member], [region], _addrgen(), RandNum(seed=1)),
+            lambda: BatchAllocationStrategy().solve_in_place([member], [region], _addrgen(), RandNum(seed=1)),
         )
         self._assert_good(
             error,
@@ -340,7 +331,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
             space_key=space,
             addr=AddrSpec(and_mask=~(slot - 1), bits=64),
         )
-        error = self._raises(PlanningExhausted, lambda: Budget16().solve([identity], [], addrgen, RandNum(seed=2)))
+        error = self._raises(PlanningExhausted, lambda: Budget16().solve_in_place([identity], [], addrgen, RandNum(seed=2)))
         self._assert_good(
             error,
             FailureKind.SEARCH_EXHAUSTED,
@@ -348,16 +339,23 @@ class TestFailureKindDiagnostics(unittest.TestCase):
             snippets=("backtracking limit",),
         )
 
-    def test_joint_planning(self):
-        def attempt(_addrgen, policy):
-            raise AllocationConflict(f"{policy.value} failed", kind=FailureKind.CLAIM_OVERLAP, phase=FailurePhase.ALLOCATION, summary="pinned overlap", reason="overlap", hints=("move it",))
-
-        error = self._raises(JointPlanningError, lambda: JointPlanner(_addrgen()).solve(attempt))
+    def test_frame_planning(self):
+        # A 2 MiB-only VS frame cannot fit in 3 MiB of DRAM beside its data page.
+        builder = PageTableBuilder(rng=RandNum(seed=1), memory=_memory("0x300000"))
+        g = builder.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = declare_vs_root_identity(builder, RV.RiscvPagingModes.SV39, g)
+        va = builder.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000)))
+        hpa = builder.add_page(Page(space=builder.phys, addr=AddrSpec(exact=0x80280000)))
+        gpa = builder.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+        frames = {1: PTNode(page=PTGPage(pagesize=RV.RiscvPageSizes.S2MB, identity=True)), 0: PTNode(page=PTGPage(identity=True))}
+        builder.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={LEAF: PTNode(attrs=_leaf_attrs()), **frames}))
+        builder.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        error = self._raises(PlanningExhausted, builder.build)
         self._assert_good(
             error,
-            FailureKind.JOINT_PLANNING,
+            FailureKind.FRAME_PLANNING,
             phase=FailurePhase.PLANNING,
-            snippets=("Every attempted policy failed", "preferred"),
+            snippets=("intermediate page-table frames", "S2MB"),
         )
 
     def test_pte_slot(self):
@@ -374,7 +372,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         second.pinned_frame_bases.update({2: 0x110000, 1: 0x130000})
         page_map.add_page(first)
         page_map.add_page(second)
-        error = self._raises(ConstraintConflict, lambda: page_map.create_pagetables(RandNum(seed=1)))
+        error = self._raises(ConstraintConflict, lambda: page_map.create_pagetables())
         self._assert_good(
             error,
             FailureKind.PTE_SLOT,
@@ -396,7 +394,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         deeper.pinned_frame_bases.update({2: 0x110000, 1: 0x120000})
         page_map.add_page(coarse)
         page_map.add_page(deeper)
-        error = self._raises(ConstraintConflict, lambda: page_map.create_pagetables(RandNum(seed=1)))
+        error = self._raises(ConstraintConflict, lambda: page_map.create_pagetables())
         self._assert_good(
             error,
             FailureKind.LEAF_DEEPER,
@@ -408,9 +406,9 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         featmgr = PagingParams(physical_addr_bits=56)
         table = PTTable(base_addr=0x1000, capacity=2)
         for index in range(2):
-            attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
+            attr = PTAttrs(level=0)
             table.insert_entry(PTEntry(basetable=PTTable(0x2000 + index * 0x1000, leaf=True), pt_attr=attr, level=0), index=index)
-        attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
+        attr = PTAttrs(level=0)
         error = self._raises(
             ConstraintConflict,
             lambda: table.insert_entry(PTEntry(basetable=PTTable(0x9000, leaf=True), pt_attr=attr, level=0), index=2),
@@ -436,7 +434,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
             snippets=("two different G-stage identity mappings",),
         )
 
-    def test_offset_inside_superpage_reports_leaf_pointer_through_planner(self):
+    def test_offset_inside_superpage_reports_leaf_pointer(self):
         builder = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
         va = builder.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
         large_src = builder.add_page(Page(space=va, pagesize=RV.RiscvPageSizes.S2MB))
@@ -445,14 +443,12 @@ class TestFailureKindDiagnostics(unittest.TestCase):
         small_dst = builder.add_page(Page(space=builder.phys, addr=AddrSpec(relation=OffsetFrom(large_dst, 0x1000))))
         builder.add_mapping(Mapping(src=large_src, dst=large_dst, pt_nodes={LEAF: PTNode(attrs=_leaf_attrs())}))
         builder.add_mapping(Mapping(src=small_src, dst=small_dst, pt_nodes={LEAF: PTNode(attrs=_leaf_attrs())}))
-        error = self._raises(JointPlanningError, builder.build)
-        nested = error.failures[0][1]
-        self.assertEqual(nested.kind, FailureKind.LEAF_POINTER)
+        error = self._raises(TopologyConflict, builder.build)
         self._assert_good(
             error,
-            FailureKind.JOINT_PLANNING,
-            phase=FailurePhase.PLANNING,
-            snippets=("topology.leaf_pointer", "one PTE cannot be both"),
+            FailureKind.LEAF_POINTER,
+            phase=FailurePhase.TOPOLOGY,
+            snippets=("one PTE cannot be both",),
         )
 
     def test_every_production_failure_kind_is_exercised(self):
@@ -473,7 +469,7 @@ class TestFailureKindDiagnostics(unittest.TestCase):
             FailureKind.REGION_EXHAUSTED,
             FailureKind.COLORING_EXHAUSTED,
             FailureKind.SEARCH_EXHAUSTED,
-            FailureKind.JOINT_PLANNING,
+            FailureKind.FRAME_PLANNING,
             FailureKind.PTE_SLOT,
             FailureKind.LEAF_DEEPER,
             FailureKind.FRAME_OVERPACKED,

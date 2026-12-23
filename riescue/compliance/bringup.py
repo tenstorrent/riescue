@@ -30,7 +30,12 @@ class BringupMode(BaseMode[Resource]):
     def add_arguments(parser: argparse.ArgumentParser) -> None:
         bringup_args = parser.add_argument_group("bringup", "bringup mode")
         bringup_args.add_argument("--json", "-js", type=Path, help="JSON File specifying the compliance args")
-        bringup_args.add_argument("--cpuconfig", type=Path, default=Path("dtest_framework/lib/config.json"), help="Path to cpu feature configuration to pass to riescued")
+        bringup_args.add_argument(
+            "--cpuconfig",
+            type=Path,
+            default=None,
+            help="Path to cpu feature configuration to pass to riescued. Defaults to dtest_framework/lib/config_spike.json when Spike runs the first pass, else dtest_framework/lib/config.json",
+        )
         bringup_args.add_argument("--output_file", "-o", type=str, help="Output Filename. The output is generated as <output_filename>{.s/.dis/.log/.S}")
         bringup_args.add_argument("--default_config", "-dcfg", type=Path, help="JSON File specifying default configuration")
         bringup_args.add_argument("--user_config", "-ucfg", type=Path, help="JSON File specifying user-defined configuration")

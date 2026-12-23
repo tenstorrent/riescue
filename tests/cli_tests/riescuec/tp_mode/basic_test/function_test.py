@@ -25,7 +25,7 @@ class FunctionTest(BasicTestBase):
 
         test_name = "test_code_page_with_instruction"
         scenario = self.code_page_scenario(name=test_name)
-        text = self.generator_from_scenario(isa="rv64imafd_zicsr", test_scenario=scenario)
+        text = self.generator_from_scenario(features=("i", "m", "a", "f", "d", "zicsr"), test_scenario=scenario)
         # manual checking
         self.assertNotIn("None", text, f"None found in generated test, {text}")
         self.assertIn("jalr", text, "No jalr instruction found in generated test")
@@ -40,7 +40,7 @@ class FunctionTest(BasicTestBase):
         # Check that branch to local_test_failed is generated
         self.assertIn("local_test_failed", text, "expected a jump to local_test_failed")
 
-        self.run_test_from_scenario(scenario, isa="rv64imafd_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        self.run_test_from_scenario(scenario, features=("i", "m", "a", "f", "d", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
 
     def test_code_page_with_instruction_check_fail(self):
         """
@@ -49,7 +49,7 @@ class FunctionTest(BasicTestBase):
 
         test_name = "test_code_page_with_instruction_check_fail"
         scenario = self.code_page_scenario_check_fail(name=test_name)
-        text = self.generator_from_scenario(isa="rv64imafd_zicsr", test_scenario=scenario)
+        text = self.generator_from_scenario(features=("i", "m", "a", "f", "d", "zicsr"), test_scenario=scenario)
 
         # print(text)
         # manual checking
@@ -66,7 +66,7 @@ class FunctionTest(BasicTestBase):
         # Check that branch to local_test_failed is generated
         self.assertIn("local_test_failed", text, "expected a jump to local_test_failed")
 
-        self.run_test_from_scenario(scenario, isa="rv64imafd_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]), should_fail=True)
+        self.run_test_from_scenario(scenario, features=("i", "m", "a", "f", "d", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]), should_fail=True)
 
     def test_cross_code_page_call(self):
         """
@@ -75,7 +75,7 @@ class FunctionTest(BasicTestBase):
 
         test_name = "test_cross_code_page_call"
         scenario = self.cross_code_page_call(name=test_name)
-        text = self.generator_from_scenario(isa="rv64imafd_zicsr", test_scenario=scenario)
+        text = self.generator_from_scenario(features=("i", "m", "a", "f", "d", "zicsr"), test_scenario=scenario)
 
         routines = self.text_to_instr_list(text)
         routine = routines.get(test_name)
@@ -85,7 +85,7 @@ class FunctionTest(BasicTestBase):
         # Check that branch to local_test_failed is generated
         self.assertIn("local_test_failed", text, "expected a jump to local_test_failed")
 
-        self.run_test_from_scenario(scenario, isa="rv64imafd_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        self.run_test_from_scenario(scenario, features=("i", "m", "a", "f", "d", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
 
     def test_code_page_complex_mem(self):
         """
@@ -105,12 +105,12 @@ class FunctionTest(BasicTestBase):
         call = Call(target=func)
 
         steps: list[TestStep] = [mem, func, call]
-        text = self.generator_from_steps(steps, "rv64imafd_zicsr")
+        text = self.generator_from_steps(steps, ("i", "m", "a", "f", "d", "zicsr"))
 
         self.assertNotIn("None", text)
         self.assertIn("jalr", text, "No jalr instruction found in generated test")
         self.assertIn("ret", text, "No ret instruction found in generated test")
-        self.run_test("test_code_page_complex_mem", steps, "rv64imafd_zicsr", env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
+        self.run_test("test_code_page_complex_mem", steps, ("i", "m", "a", "f", "d", "zicsr"), env=TestEnvCfg(priv_modes=[PrivilegeMode.M]))
 
     def test_function_call_doesnt_clobber_registers(self):
         """
@@ -128,7 +128,7 @@ class FunctionTest(BasicTestBase):
         steps = arith_steps
 
         test_name = "test_function_call"
-        text = self.generator_from_steps(steps, "rv64imafd_zicsr", test_scenario_name=test_name)
+        text = self.generator_from_steps(steps, ("i", "m", "a", "f", "d", "zicsr"), test_scenario_name=test_name)
         routines = self.text_to_instr_list(text)
 
         self.assertIn("code_mem0", routines, "No function called code_mem0 found in generated routines")

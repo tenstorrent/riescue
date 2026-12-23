@@ -25,7 +25,6 @@ Bug summary:
 import unittest
 
 from riescue.compliance import BringupMode
-from riescue.compliance.config import ResourceBuilder
 from riescue.lib.toolchain import Toolchain, Whisper, Spike
 from riescue.compliance.lib.instr_setup.integer.load_store import StoreSetup
 from riescue.compliance.lib.instr_setup.utils import get_store_size
@@ -205,7 +204,7 @@ class TestStoreBringupIntegration(BaseRiescueCTest):
 
     def _run_bringup_with_instrs(self, instrs: list, testcase_name: str):
         """Helper: run BringupMode for the given instruction list and check the ELF."""
-        resource = ResourceBuilder().build(seed=0, run_dir=self.test_dir)
+        resource = self.spike_resource_builder().build(seed=0, run_dir=self.test_dir)
         resource.testcase_name = testcase_name
         resource.include_instrs = instrs
         runner = BringupMode(self.test_dir)
@@ -248,7 +247,7 @@ class TestStoreBringupIntegration(BaseRiescueCTest):
         """
         for seed in range(5):
             with self.subTest(seed=seed):
-                resource = ResourceBuilder().build(seed=seed, run_dir=self.test_dir / f"seed_{seed}")
+                resource = self.spike_resource_builder().build(seed=seed, run_dir=self.test_dir / f"seed_{seed}")
                 resource.testcase_name = f"sh_seed{seed}"
                 resource.include_instrs = ["sh"]
                 runner = BringupMode(self.test_dir / f"seed_{seed}")

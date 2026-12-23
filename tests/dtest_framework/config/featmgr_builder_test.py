@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import unittest
 import argparse
 import logging
@@ -16,6 +17,10 @@ from riescue.dtest_framework.config import FeatMgrBuilder, FeatMgr
 from riescue.dtest_framework.config.candidate import Candidate
 from riescue.dtest_framework.parser import ParsedTestHeader
 from riescue.dtest_framework.config.conf import Conf
+from riescue.dtest_framework.lib.pma import tt_pmacfg
+from riescue.dtest_framework.lib.pma.attrs import AmoClass, PmaKind, from_label
+from riescue.dtest_framework.lib.pma.confs import tt_legacy, tt
+from riescue.dtest_framework.lib.pma.entries import SlotState
 import riescue.lib.enums as RV
 
 from tests.dtest_framework.config.data.example_conf import CandidateConf, PrivConfig
@@ -138,6 +143,44 @@ class TestFeatMgrBuilder(FeatMgrBuilderBase):
         self.assertEqual(featmgr.secure_mode, RiscvSecureModes.SECURE)
         self.assertTrue(featmgr.setup_pmp)
 
+    def test_swid_init_defaults_to_random(self):
+        seen = set()
+        for seed in range(20):
+            self.setUp()  # fresh builder: Candidate.choose() caches its pick and duplicate() shares it
+            args = self.parse_args(["--test_secure_mode", "on"])
+            seen.add(self.builder.with_args(args).build(rng=RandNum(seed=seed)).swid_init)
+        self.assertEqual(seen, {RV.RiscvSwid.SWID0, RV.RiscvSwid.SWID1})
+
+    def test_swid_init_forced(self):
+        for value, expected in (("0", RV.RiscvSwid.SWID0), ("1", RV.RiscvSwid.SWID1)):
+            with self.subTest(value=value):
+                args = self.parse_args(["--test_secure_mode", "on", "--swid_init", value])
+                featmgr = self.builder.duplicate().with_args(args).build(rng=RandNum(seed=0))
+                self.assertEqual(featmgr.swid_init, expected)
+
+    def test_swid_init_random_hits_both_values(self):
+        seen = set()
+        for seed in range(20):
+            args = self.parse_args(["--test_secure_mode", "on", "--swid_init", "random"])
+            seen.add(self.builder.duplicate().with_args(args).build(rng=RandNum(seed=seed)).swid_init)
+        self.assertEqual(seen, {RV.RiscvSwid.SWID0, RV.RiscvSwid.SWID1})
+
+    def test_swid_init_random_ignored_without_secure_mode(self):
+        args = self.parse_args(["--test_secure_mode", "off", "--swid_init", "random"])
+        featmgr = self.builder.with_args(args).build(rng=self.rng)
+        self.assertEqual(featmgr.swid_init, RV.RiscvSwid.SWID0, "non-secure: loader never writes matp, so SWID stays at reset 0")
+        self.assertEqual(featmgr.get_summary()["SWID_INIT"], 0)
+
+    def test_swid_init_forced_and_non_secure_do_not_draw(self):
+        "A forced --swid_init 0 or 1 draws no RNG bits for SWID"
+        draws = []
+        for argv in (["--test_secure_mode", "on", "--swid_init", "1"], ["--test_secure_mode", "on", "--swid_init", "0"]):
+            self.setUp()  # fresh builder: a prior build() mutates shared builder state
+            rng = RandNum(seed=7)
+            self.builder.with_args(self.parse_args(argv)).build(rng=rng)
+            draws.append(rng.random_nbit(64))
+        self.assertEqual(draws[0], draws[1])
+
     def test_tohost_argument(self):
         """Test that secure mode properly configures PMP setup"""
         args = self.parse_args(["--tohost", "0xBEEF"])
@@ -155,6 +198,40 @@ class TestFeatMgrBuilder(FeatMgrBuilderBase):
 
         featmgr = self.builder.with_test_header(header).build(rng=self.rng)
         self.assertEqual(featmgr.paging_mode, RiscvPagingModes.SV39)
+
+    def test_rv32_sv32_paging(self):
+        header = ParsedTestHeader(priv="super", arch="rv32", paging="sv32")
+        featmgr = self.builder.with_test_header(header).build(rng=self.rng)
+        self.assertEqual(featmgr.xlen, RV.Xlen.XLEN32)
+        self.assertEqual(featmgr.paging_mode, RiscvPagingModes.SV32)
+
+    def test_rv32_any_paging_excludes_rv64_modes(self):
+        header = ParsedTestHeader(priv="super", arch="rv32", paging="any")
+        for seed in range(10):
+            featmgr = self.builder.duplicate().with_test_header(header).build(rng=RandNum(seed=seed))
+            self.assertIn(featmgr.paging_mode, (RiscvPagingModes.DISABLE, RiscvPagingModes.SV32))
+
+    def test_rv32_unsupported_paging_mode_fails(self):
+        header = ParsedTestHeader(priv="super", arch="rv32", paging="sv39")
+        with self.assertRaises(ValueError):
+            self.builder.with_test_header(header).build(rng=self.rng)
+
+    def test_rv32_rejects_64bit_only_features(self):
+        header = ParsedTestHeader(priv="super", arch="rv32", paging="sv32")
+        for flag in ("big_endian", "needs_pma"):
+            builder = self.builder.duplicate().with_test_header(header)
+            setattr(builder.featmgr, flag, True)
+            with self.assertRaises(ValueError, msg=flag):
+                builder.build(rng=self.rng)
+        builder = self.builder.duplicate().with_test_header(header)
+        builder.secure_mode = Candidate(RiscvSecureModes.SECURE)
+        with self.assertRaises(ValueError):
+            builder.build(rng=self.rng)
+
+    def test_rv64_sv32_paging_mode_fails(self):
+        header = ParsedTestHeader(priv="super", arch="rv64", paging="sv32")
+        with self.assertRaises(ValueError):
+            self.builder.with_test_header(header).build(rng=self.rng)
 
     def test_mp_mode_off(self):
         header = ParsedTestHeader(
@@ -306,15 +383,24 @@ class TestFeatMgrBuilder(FeatMgrBuilderBase):
 
         self.assertTrue(featmgr.linux_mode)
 
-    def test_pbmt_ncio_randomization_enables_pbmt_ncio(self):
-        """--pbmt_ncio_randomization 100 must actually turn pbmt_ncio on.
+    def _enable_svpbmt(self):
+        # CpuConfig is frozen, so swap the whole thing rather than its features field.
+        features = FeatureDiscovery({"svpbmt": {"supported": True, "enabled": True, "randomize": 0}})
+        self.builder.featmgr.cpu_config = dataclasses.replace(self.builder.featmgr.cpu_config, features=features)
 
-        It only ever wrote featmgr.pbmt_ncio_randomization, which nothing read, so the flag
-        was a no-op: pbmt_ncio came solely from svpbmt feature discovery, which is
-        "randomize": 0 in every cpu_config in the tree. exception_test's test_excp_pbmt_ncio
-        has therefore never exercised PBMT at all."""
+    def test_pbmt_ncio_randomization_enables_pbmt_ncio_when_svpbmt_is_enabled(self):
+        """--pbmt_ncio_randomization 100 turns pbmt_ncio on -- but only on an Svpbmt target."""
+        self._enable_svpbmt()
         featmgr = self.builder.with_args(self.parse_args(["--pbmt_ncio_randomization", "100"])).build(rng=self.rng)
         self.assertTrue(featmgr.pbmt_ncio)
+
+    def test_pbmt_ncio_randomization_is_gated_on_svpbmt(self):
+        """PBMT is an Svpbmt field: without the feature the knob must stay off.
+
+        The loader keys menvcfg/henvcfg.PBMTE off svpbmt, so an ungated knob used to authorize
+        its own PBMTE and emit PBMT on a target that does not implement it."""
+        featmgr = self.builder.with_args(self.parse_args(["--pbmt_ncio_randomization", "100"])).build(rng=self.rng)
+        self.assertFalse(featmgr.pbmt_ncio)
 
     def test_pbmt_ncio_randomization_zero_leaves_it_off(self):
         featmgr = self.builder.with_args(self.parse_args(["--pbmt_ncio_randomization", "0"])).build(rng=self.rng)
@@ -510,6 +596,23 @@ class TestConfWithBuilder(FeatMgrBuilderBase):
             featmgr = self.builder.build(rng=self.rng)
             self.assertEqual(featmgr.priv_mode, RiscvPrivileges.SUPER)
 
+    def test_conf_init_stores_rng(self):
+        """``Conf(rng)`` keeps the ``RandNum`` as ``self.rng``; the default is ``None``."""
+        self.assertIs(Conf(self.rng).rng, self.rng)
+        self.assertIsNone(Conf().rng)
+
+    def test_conf_rng_set_before_pre_build(self):
+        """A conf built with ``rng`` sees it as ``self.rng`` in ``pre_build``."""
+        seen = []
+
+        class RngConf(Conf):
+            def pre_build(self, featmgr_builder: FeatMgrBuilder) -> None:
+                seen.append(self.rng)
+
+        self.builder.conf = [RngConf(self.rng)]
+        self.builder.build(rng=self.rng)
+        self.assertEqual(seen, [self.rng])
+
     def test_conf_comma_separated_paths(self):
         """
         --conf accepts a comma-separated list; the conf files are loaded in the order listed
@@ -519,16 +622,91 @@ class TestConfWithBuilder(FeatMgrBuilderBase):
         arg = ",".join([str(data / "hook_conf_a.py"), str(data / "hook_conf_b.py")])
         args = self.parse_args(["--conf", arg])
         self.builder.with_args(args)
+        featmgr = self.builder.build(rng=self.rng)
 
         self.assertEqual(len(self.builder.conf), 2)
         self.assertIsInstance(self.builder.conf[0], Conf)
         self.assertIsInstance(self.builder.conf[1], Conf)
 
         # First-listed conf registers its hook first -> emitted first.
-        featmgr = FeatMgr()
-        for conf in self.builder.conf:
-            conf.add_hooks(featmgr)
         self.assertEqual(featmgr.call_hook(RV.HookPoint.PRE_LOADER), "HOOK_A\nHOOK_B")
+
+    def test_conf_setup_receives_rng(self):
+        """--conf files are loaded in build() and ``setup(rng)`` gets the build rng for ``__init__``."""
+        path = Path(__file__).parent / "data" / "rng_conf.py"
+        self.builder.with_args(self.parse_args(["--conf", str(path)]))
+        self.assertEqual(self.builder.conf, [])  # deferred until build()
+        self.builder.build(rng=self.rng)
+
+        conf = self.builder.conf[0]
+        self.assertIs(conf.init_rng, self.rng)  # type: ignore[attr-defined]
+        self.assertIs(conf.rng, self.rng)
+
+    def test_conf_setup_rng_reproducible_per_seed(self):
+        """Same seed gives the same ``__init__`` draw; a different seed gives a different one."""
+        path = Path(__file__).parent / "data" / "rng_conf.py"
+
+        def draw(seed: int) -> int:
+            self.setUp()
+            self.builder.with_args(self.parse_args(["--conf", str(path)]))
+            self.builder.build(rng=RandNum(seed=seed))
+            return self.builder.conf[0].draw  # type: ignore[attr-defined]
+
+        self.assertEqual(draw(7), draw(7))
+        self.assertNotEqual(draw(7), draw(8))
+
+
+class TestPmaEntries(FeatMgrBuilderBase):
+    """The core's PMA entries: a ``--conf`` file's, else the built-in pmacfg ones."""
+
+    CONFS = Path(tt_pmacfg.__file__).parent / "confs"
+
+    def build(self, *args: str, conf: str = "") -> FeatMgr:
+        argv = list(args) + (["--conf", str(self.CONFS / conf)] if conf else [])
+        return self.builder.with_args(self.parse_args(argv)).build(rng=self.rng)
+
+    def ncio_atomics(self, featmgr: FeatMgr) -> bool:
+        entries = featmgr.pma_entries
+        assert entries is not None
+        legal = [from_label(label, entries.space) for label in entries.legal_labels()]
+        return any(a.amo is not AmoClass.NONE for a in legal if not (a.kind is PmaKind.MAIN and a.cacheable))
+
+    def custom_attrs(self, featmgr: FeatMgr) -> list[str]:
+        assert featmgr.pma_entries is not None
+        return [f.name for f in featmgr.pma_entries.attr_fields]
+
+    def test_default_is_the_current_pmacfg_core(self):
+        featmgr = self.build()
+        self.assertEqual(self.custom_attrs(featmgr), ["combining"])
+        self.assertFalse(self.ncio_atomics(featmgr))
+
+    def test_current_conf_matches_the_default(self):
+        featmgr = self.build(conf="tt.py")
+        self.assertEqual(self.custom_attrs(featmgr), ["combining"])
+        self.assertFalse(self.ncio_atomics(featmgr))
+
+    def test_legacy_conf_has_routing(self):
+        featmgr = self.build(conf="tt_legacy.py")
+        self.assertEqual(self.custom_attrs(featmgr), ["combining", "routing"])
+        self.assertFalse(self.ncio_atomics(featmgr))
+
+    def test_ncio_atomics_conf(self):
+        featmgr = self.build(conf="tt_ncio_atomics.py")
+        self.assertEqual(self.custom_attrs(featmgr), ["combining"])
+        self.assertTrue(self.ncio_atomics(featmgr))
+
+    def test_entries_are_sized_from_the_pma_settings(self):
+        featmgr = self.build("--num_pmas", "16", "--shift_pma_on_load", "2")
+        entries = featmgr.pma_entries
+        assert entries is not None
+        self.assertEqual(entries.count, 16)
+        self.assertEqual(entries.indices(SlotState.RW), list(range(12)))
+        self.assertEqual(entries.indices(SlotState.OPAQUE), [12, 13])
+
+    def test_two_confs_supplying_entries_is_an_error(self):
+        self.builder.conf = [tt.setup(self.rng), tt_legacy.setup(self.rng)]
+        with self.assertRaisesRegex(ValueError, "get_pma_entries"):
+            self.builder.build(rng=self.rng)
 
 
 class TestFeatMgrBuilderFeatureDiscovery(FeatMgrBuilderBase):

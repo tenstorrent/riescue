@@ -26,6 +26,21 @@ builder synthesizes a root (a GPA page plus an identity GPA-to-HPA leaf). Settin
 either form of pin disables that synthesis; a declared VS root still needs an
 explicit GPA-to-HPA mapping. See :ref:`riemap-root-frames`.
 
+:class:`~riescue.riemap.request.Span` (``Page.span``) names a sub-page byte range: ``size``
+bytes at an ``offset`` that is a multiple of ``align``, drawn by RieMap after the page
+base is final when ``offset`` is ``None``. Its start address ``s`` also satisfies
+``s == (s & and_mask) | or_mask``. The span must fit the bytes the page backs
+(``reserve_size``, else its pagesize) and every leaf of its mapping chain, so it carries to
+each source page at the same offset: VA, GPA and HPA spans translate to each other.
+``AllocationResult.span_of(page)`` returns ``(start, size)`` for the span page and every
+source page in its chain.
+
+:class:`~riescue.riemap.request.Need` (``Page.needs``, ``PTNode.needs``, ``Space.root_needs``)
+states what a page or page-table frame needs from an
+:class:`~riescue.riemap.request.AttrDomain` that has a label space; RieMap picks an existing
+:class:`~riescue.riemap.request.Host` or creates a region. See
+:ref:`Attribute domains <riemap-attribute-domains>` in the user guide.
+
 .. automodule:: riescue.riemap.request
    :members:
 
@@ -49,6 +64,42 @@ The result surface
 -------------------
 
 .. automodule:: riescue.riemap.result
+   :members:
+
+Attribute domains
+-----------------
+
+:meth:`~riescue.riemap.builder.PageTableBuilder.resolve_domains` returns a
+:class:`~riescue.riemap.domains.DomainPlan`; after the build
+:meth:`~riescue.riemap.result.AllocationResult.domain_regions` and
+:meth:`~riescue.riemap.result.AllocationResult.domain_region` give the same regions with their
+bases.
+
+.. automodule:: riescue.riemap.domains
+   :members: DomainPlan, PlannedRegion, PlacedRegion, MemberKind, DomainConflict, NeedFailure
+
+.. automodule:: riescue.riemap.labels
+   :members:
+
+Failures
+--------
+
+Expected failures raise :class:`~riescue.riemap.errors.RieMapError` subclasses with
+structured fields; see :ref:`When placement fails <riemap-when-placement-fails>` in
+the user guide.
+
+.. automodule:: riescue.riemap.errors
+   :members:
+
+Conflict analysis
+-----------------
+
+The placement search's decision trail and conflict analysis (see
+:ref:`riemap-placement-search`). Callers read a
+:class:`~riescue.riemap.conflict.ConflictExplanation` from
+``RieMapError.explanation``; the rest is internal to the search.
+
+.. automodule:: riescue.riemap.conflict
    :members:
 
 JSON frontend

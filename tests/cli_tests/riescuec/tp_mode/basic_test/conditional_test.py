@@ -36,7 +36,7 @@ class ConditionalBlockTest(BasicTestBase):
         "Basic test that checks memory + load work"
         self.iterations = 1
         steps = self.simple_conditional_load()
-        self.run_test("test_basic_load", steps, "rv32i")
+        self.run_test("test_basic_load", steps, ("i",))
         test_file = self.test_dir / "assertion_test.s"
 
         test_basic_load = []
@@ -56,7 +56,7 @@ class ConditionalBlockTest(BasicTestBase):
 
         self.iterations = 1
         steps = self.simple_conditional_load()
-        self.run_test("test_basic_load", steps, "rv32if")
+        self.run_test("test_basic_load", steps, ("i", "f"))
         test_file = self.test_dir / "assertion_test.s"
 
         test_basic_load = []
@@ -82,7 +82,7 @@ class ConditionalBlockTest(BasicTestBase):
         steps = [conditional_block]
 
         with self.assertRaises(ValueError):
-            self.run_test("test_no_features_enabled", steps, "rv32i")
+            self.run_test("test_no_features_enabled", steps, ("i",))
 
 
 if __name__ == "__main__":

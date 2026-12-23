@@ -16,7 +16,7 @@ extraction for ranking, and occupancy spans for base exclusion.
 import unittest
 
 from riescue.lib.rand import RandNum
-from riescue.riemap.masked_bases import MaskedBases, choose_in_windows, deposit, free_windows
+from riescue.riemap.masked_bases import MaskedBases, choose_in_blocks, choose_in_windows, count_in_blocks, deposit, free_windows
 
 
 def _brute_force(and_mask, or_mask, width):
@@ -302,6 +302,27 @@ class TestBinarySearchOracle(unittest.TestCase):
             for _ in range(20):
                 lo = rng.random_in_range(0, 1 << 20)
                 self.assertEqual(domain.count_le(lo - 1), self._first_index_at_least(domain, lo))
+
+
+class TestChooseInBlocks(unittest.TestCase):
+    """Bases whose span stays inside one aligned block, against brute force."""
+
+    def test_against_brute_force(self):
+        rng = RandNum(seed=3)
+        for and_mask in (0xFFF, 0xFF0, 0xF3C, 0xE0F):
+            for or_mask in (0, 0x10, 0x200):
+                domain = MaskedBases(and_mask, or_mask)
+                for windows in (((0x0, 0x1000),), ((0x13, 0x2F1), (0x400, 0x777))):
+                    for size, block in ((0x10, 0x40), (0x8, 0x10), (0x40, 0x40), (0x20, None)):
+                        legal = {base for start, end in windows for base in range(start, end - size + 1) if domain.contains(base) and (block is None or (base & (block - 1)) + size <= block)}
+                        with self.subTest(and_mask=hex(and_mask), or_mask=hex(or_mask), windows=windows, size=size, block=block):
+                            self.assertEqual(count_in_blocks(domain, windows, size, block), len(legal))
+                            picks = {choose_in_blocks(domain, windows, size, block, rng) for _ in range(20)}
+                            self.assertTrue(picks <= legal | {None})
+                            self.assertEqual(None in picks, not legal)
+
+    def test_span_larger_than_block(self):
+        self.assertIsNone(choose_in_blocks(MaskedBases(0xFFF, 0), ((0, 0x1000),), 0x80, 0x40, RandNum(seed=1)))
 
 
 if __name__ == "__main__":

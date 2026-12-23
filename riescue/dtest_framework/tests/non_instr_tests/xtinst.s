@@ -61,8 +61,7 @@ fault_hlv:
     j hs_fail_label
 ret_hlv:
 .endif
-    li x31, 0xf0001004              # back to the test's own privilege
-    ecall
+    OS_RETURN_TO_TEST_MODE  # back to the test's own privilege
 hs_fail_label:
     ;#test_failed()
 
@@ -182,14 +181,13 @@ ret_split:
 # keeps every field except rs1.
 #
 # HLV/HLVX/HSV are only executable with V=0, so the faulting access has to run
-# outside the guest. Syscall 0xf0001002 clears mstatus.MPV and lands in HS -- not
+# outside the guest. Syscall OS_SWITCH_TO_SUPER clears mstatus.MPV and lands in HS -- not
 # back at the ecall, but at .code_super_0, where the body of this case lives.
 #####################
 ;#discrete_test(test=test08)
 test08:
 .if ENV_VIRTUALIZED
-    li x31, 0xf0001002              # to HS (V=0); continues in .code_super_0
-    ecall
+    OS_SWITCH_TO_SUPER  # to HS (V=0); continues in .code_super_0
 .endif
     ;#test_passed()
 

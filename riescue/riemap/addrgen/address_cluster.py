@@ -4,12 +4,12 @@
 import logging
 import copy
 from collections import defaultdict
-from typing import Optional, DefaultDict, Literal
+from typing import DefaultDict, List, Literal, Optional
 
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.riemap.addrgen.types import AddressConstraint, ClusterFlags
-from riescue.riemap.addrgen.address_range import AddressRange, AddressRangeSet, address_range_set
+from riescue.riemap.addrgen.address_range import AddressRange, AddressRangeSet, address_range_set, segment_range_set
 from riescue.riemap.addrgen.exceptions import AddrGenError
 from riescue.riemap.masked_bases import MaskedBases
 
@@ -52,13 +52,13 @@ class AddressCluster:
         self.start_allocated = False
         self.end_allocated = False
         self.qualifier_size: DefaultDict[RV.AddressQualifiers, int] = defaultdict(int)
-        self.super_cluster: DefaultDict[RV.AddressQualifiers, AddressRangeSet] = defaultdict(address_range_set)
+        self.super_cluster: DefaultDict[RV.AddressQualifiers, AddressRangeSet] = defaultdict(segment_range_set)
 
         self.allocated_addresses = address_range_set()
         self.interesting_addresses = address_range_set()
 
         for q in RV.AddressQualifiers:
-            self.super_cluster[q] = address_range_set()
+            self.super_cluster[q] = segment_range_set()
             self.qualifier_size[q] = 0
 
     def __str__(self) -> str:
@@ -97,7 +97,7 @@ class AddressCluster:
         result.flags = copy.copy(self.flags)
         result.qualifier_size = defaultdict(int, self.qualifier_size)
         # Segment definitions are immutable after AddrGen construction.
-        result.super_cluster = defaultdict(address_range_set, self.super_cluster)
+        result.super_cluster = defaultdict(segment_range_set, self.super_cluster)
         result.allocated_addresses = address_range_set(self.allocated_addresses)
         result.interesting_addresses = address_range_set(self.interesting_addresses)
         return result
@@ -127,7 +127,7 @@ class AddressCluster:
         # Do (1b) - Intersect with explicit bounds when set (used by custom regions)
         if constraint.is_bounded():
             bounds_lo, bounds_hi = constraint.bounds()
-            bounds: AddressRangeSet = address_range_set()
+            bounds: AddressRangeSet = segment_range_set()
             bounds.add((bounds_lo, bounds_hi))
             cluster_range = self._get_intersection(cluster_range, bounds)
             if log.isEnabledFor(logging.DEBUG):
@@ -137,10 +137,10 @@ class AddressCluster:
             log.debug(f"common overlapping addresses: {str(cluster_range)}")
 
         # Keep the qualifier/bounds windows broad. Normal allocation probes those
-        # windows and checks the allocated interval tree directly; materializing every
+        # windows and checks the allocated address set directly; materializing every
         # free hole on every draw is quadratic for large sparse request sets.
         size = constraint.size
-        return address_range_set((start, end) for start, end in cluster_range if end - start + 1 >= size)
+        return segment_range_set((start, end) for start, end in cluster_range if end - start + 1 >= size)
 
     def _free_uclusters(self, cluster_range: AddressRangeSet, size: int) -> AddressRangeSet:
         """Materialize exact free windows for the completeness fallback."""
@@ -159,7 +159,7 @@ class AddressCluster:
                     start = max(start, j[1] + 1)
                 if start <= end:
                     free_ranges.append((start, end))
-        return address_range_set((start, end) for start, end in free_ranges if end - start + 1 >= size)
+        return segment_range_set((start, end) for start, end in free_ranges if end - start + 1 >= size)
 
     def allocate_address(self, constraint: AddressConstraint, uclusters: AddressRangeSet) -> Optional[int]:
         """
@@ -188,8 +188,8 @@ class AddressCluster:
 
         return start_addr
 
-    def reserve_address(self, start: int, end: int, interesting_address: bool = False) -> int:
-        """Reserve an inclusive span and return the number of newly covered bytes."""
+    def reserve_address(self, start: int, end: int, interesting_address: bool = False) -> List[AddressRange]:
+        """Reserve an inclusive span and return the newly covered inclusive spans."""
         uncovered = [(start, end)]
         for allocated_start, allocated_end in self.allocated_addresses.overlap((start, end)):
             next_uncovered = []
@@ -203,16 +203,26 @@ class AddressCluster:
                     next_uncovered.append((allocated_end + 1, hi))
             uncovered = next_uncovered
 
-        newly_reserved = sum(hi - lo + 1 for lo, hi in uncovered)
         for span in uncovered:
             self.allocated_addresses.add(span)
             if interesting_address:
                 self.interesting_addresses.add(span)
+        self._account(uncovered, -1)
+        return uncovered
 
-        self.available_memory -= newly_reserved
+    def release_address(self, start: int, end: int) -> List[AddressRange]:
+        """Release an inclusive span; return the formerly allocated inclusive spans it freed."""
+        released = self.allocated_addresses.release((start, end))
+        self.interesting_addresses.release((start, end))
+        self._account(released, 1)
+        return released
+
+    def _account(self, spans: List[AddressRange], sign: int) -> None:
+        """Add ``sign`` times the bytes of the disjoint ``spans`` to the free-memory tallies."""
+        self.available_memory += sign * sum(hi - lo + 1 for lo, hi in spans)
         for qualifier, ranges in self.super_cluster.items():
             covered = []
-            for lo, hi in uncovered:
+            for lo, hi in spans:
                 for range_lo, range_hi in ranges.overlap((lo, hi)):
                     covered.append((max(lo, range_lo), min(hi, range_hi)))
             if covered:
@@ -223,8 +233,7 @@ class AddressCluster:
                         merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
                     else:
                         merged.append((lo, hi))
-                self.qualifier_size[qualifier] -= sum(hi - lo + 1 for lo, hi in merged)
-        return newly_reserved
+                self.qualifier_size[qualifier] += sign * sum(hi - lo + 1 for lo, hi in merged)
 
     def overlap_level(self, entry: AddressRange, ucluster: AddressRangeSet) -> Literal[0, 1, 2]:
         """
@@ -254,14 +263,18 @@ class AddressCluster:
 
         size, mask = constraint.size, constraint.mask
 
-        # Need to allocate near "addresses"
-        address_list_shuffle = list(addresses)
-        self.rng.shuffle(address_list_shuffle)
+        # Need to allocate near "addresses": try them in random order, drawing each next
+        # entry only when the previous one fails (a lazy Fisher-Yates shuffle).
+        candidates = list(addresses)
+        remaining = len(candidates)
         if log.isEnabledFor(logging.DEBUG):
             log.debug(f"trying NEAR other addresses in cluster: {self.cluster_id}")
 
-        for entry in address_list_shuffle:
-            start_entry, end_entry = entry[0], entry[1]
+        while remaining:
+            pick = self.rng.randrange(0, remaining)
+            remaining -= 1
+            start_entry, end_entry = candidates[pick]
+            candidates[pick] = candidates[remaining]
             if self.rng.percent() < 50:
                 # case (1) -> allocate before the entry
                 start = ((start_entry - size) & mask) | constraint.or_mask
@@ -370,6 +383,11 @@ class AddressCluster:
         hmax = hi - size + 1
         if hmax < lo:
             return None
+        # Bits below the mask's lowest free bit are or_mask's, so the first base congruent to
+        # it decides cheaply whether a short window holds any reachable base at all.
+        granule = mask & -mask
+        if granule and lo + ((or_mask - lo) & (granule - 1)) > hmax:
+            return None
         domain = MaskedBases(and_mask=mask, or_mask=or_mask)
         count = domain.count_in(lo, hmax)
         if count == 0:
@@ -380,7 +398,7 @@ class AddressCluster:
         """
         Get the overlap/intersection of two SortedSet lists
         """
-        ilist = address_range_set()
+        ilist = segment_range_set()
         if log.isEnabledFor(logging.DEBUG):
 
             log.debug(f"get_intersection: cluster1: {cluster1}, cluster2: {cluster2}")

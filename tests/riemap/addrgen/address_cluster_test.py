@@ -117,5 +117,38 @@ class ReachableBaseInWindowTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)
 
 
+class AllocateNearTest(unittest.TestCase):
+    """_allocate_near tries the allocated ranges in random order."""
+
+    def _cluster(self, seed):
+        cluster = AddressCluster(RandNum(seed=seed), 20)
+        cluster.super_cluster[RV.AddressQualifiers.ADDRESS_DRAM].add((cluster.start_address, cluster.end_address))
+        return cluster
+
+    def test_lands_beside_an_allocated_range(self):
+        constraint = AddressConstraint(size=0x1000, qualifiers={RV.AddressQualifiers.ADDRESS_DRAM})
+        seen_neighbours = set()
+        for seed in range(40):
+            cluster = self._cluster(seed)
+            ranges = [(cluster.start_address + i * 0x10000, cluster.start_address + i * 0x10000 + 0xFFF) for i in range(1, 12)]
+            for span in ranges:
+                cluster.reserve_address(*span)
+            uclusters = cluster.find_ucluster(constraint)
+            start = cluster._allocate_near(constraint, uclusters, cluster.allocated_addresses)
+            neighbours = [lo for lo, hi in ranges if start in (lo - 0x1000, hi + 1)]
+            self.assertTrue(neighbours, f"0x{start:x} is not beside an allocated range")
+            seen_neighbours.update(neighbours)
+        # The choice is random across the ranges, not always the same one.
+        self.assertGreater(len(seen_neighbours), 3)
+
+    def test_none_when_no_neighbour_is_free(self):
+        cluster = self._cluster(3)
+        # Contiguous ranges leave no neighbour free inside the cluster.
+        cluster.reserve_address(cluster.start_address, cluster.end_address)
+        constraint = AddressConstraint(size=0x1000, qualifiers={RV.AddressQualifiers.ADDRESS_DRAM})
+        uclusters = address_range_set([(cluster.start_address, cluster.end_address)])
+        self.assertIsNone(cluster._allocate_near(constraint, uclusters, cluster.allocated_addresses))
+
+
 if __name__ == "__main__":
     unittest.main()

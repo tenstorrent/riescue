@@ -119,17 +119,33 @@ class Whisper(Tool):
                 pass
         return ":".join(terms)
 
-    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None):
+    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None, stdin_text: Optional[str] = None):
         raise NotImplementedError("Use run_iss() instead of run() for this tool.")
 
-    def run_iss(self, elf_file: Path, output_file, cwd=None, timeout=60, args: Optional[list[str]] = None) -> subprocess.CompletedProcess:
+    def run_iss(
+        self,
+        elf_file: Path,
+        output_file,
+        cwd=None,
+        timeout=60,
+        args: Optional[list[str]] = None,
+        interactive_commands: Optional[list[str]] = None,
+    ) -> subprocess.CompletedProcess:
         """
         Whisper is a special run case since output file is an argument for command instead of pipe
+
+        :param interactive_commands: run Whisper in interactive mode and feed these commands (``until``,
+            ``enter_debug``, ``step``, ``run``, ``quit``, ...) on standard input. Interactive Whisper always
+            exits 0, so the console output decides pass/fail.
         """
         if args is not None:
-            extra_args = args
+            extra_args = list(args)
         else:
             extra_args = []
+        stdin_text = None
+        if interactive_commands:
+            extra_args.append("--interactive")
+            stdin_text = "\n".join(interactive_commands) + "\n"
 
         if self.dumpmem_arg:
             extra_args.extend(["--dumpmem", self.process_dumpmem_arg(elf_file, self.dumpmem_arg)])
@@ -141,7 +157,29 @@ class Whisper(Tool):
         self.console_file = output_file.parent / (output_file.stem + "_stdout.log")
         whisper_config_json_path = str(self.check_filepath(self.whisper_config_json))  # resolve relative path
         extra_args.extend(["--configfile", whisper_config_json_path])
-        return super().run(output_file=self.console_file, cwd=cwd, timeout=timeout, args=extra_args)
+        process = super().run(output_file=self.console_file, cwd=cwd, timeout=timeout, args=extra_args, stdin_text=stdin_text)
+        if interactive_commands:
+            self._check_interactive_stop(process)
+        return process
+
+    def _check_interactive_stop(self, process: subprocess.CompletedProcess) -> None:
+        """Interactive Whisper exits 0 whatever happened: the run passed only if the console reports a successful stop."""
+        console = self.console_file.read_text() if self.console_file and self.console_file.exists() else ""
+        if "Successful stop" in console and "Failed stop" not in console:
+            return
+        if "Reached instruction limit" in console:
+            self._raise_toolchain_error(process, ToolFailureType.MAX_INSTRUCTION_LIMIT, console)
+        if "consecutive illegal instructions" in console:
+            self._raise_toolchain_error(process, ToolFailureType.ILLEGAL_INSTRUCTIONS, "consecutive illegal instructions", log_path=self.log_file)
+        log_lines = self.log_file.read_text().splitlines() if self.log_file.exists() else []
+        if log_lines:
+            try:
+                tohost_value = int(self._find_tohost_write(log_lines).split()[7], 16)
+            except (IndexError, ValueError):
+                tohost_value = None
+            if tohost_value is not None:
+                self._raise_toolchain_error(process, ToolFailureType.TOHOST_FAIL, console, fail_code=tohost_value, log_path=self.log_file)
+        self._raise_toolchain_error(process, ToolFailureType.NONZERO_EXIT, console or "interactive run did not report a successful stop")
 
     def _classify(self, process: subprocess.CompletedProcess, output_file: Optional[Path]):
         # stdout+stderr are merged into console_file; read it back for error classification

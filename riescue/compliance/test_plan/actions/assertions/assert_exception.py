@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
 
 from coretp import TestEnv, InstructionCatalog, StepIR
-from coretp.step import AssertException
+from coretp.step import AssertException, AssertFetchException, PteRef
+from coretp.step_ir import PteRefInput
 from coretp.rv_enums import Extension, Category, OperandType, Xlen, ExceptionCause, ExceptionHandlerMode
 from coretp.isa import Instruction, Label, Operand, get_register
 
@@ -35,6 +36,38 @@ def expected_bit(expected: Optional[int], name: str = "expected bit") -> int:
     if expected not in (0, 1):
         raise ValueError(f"{name} must be 0, 1, or None (unchecked), got {expected!r}")
     return int(expected)
+
+
+def pte_ref_input(step: StepIR, raw: Any) -> Optional[tuple[str, int]]:
+    """``(memory_id, level)`` when the step's ``htval`` is a :class:`PteRef`, else None."""
+    if not isinstance(step.step, (AssertException, AssertFetchException)) or not isinstance(step.step.htval, PteRef):
+        return None
+    if not isinstance(raw, PteRefInput):
+        raise ValueError(f"htval PteRef lowered to unexpected StepIR input {raw!r}")
+    return (raw.memory, raw.level)
+
+
+def plain_input(raw: Any) -> Union[int, str, tuple]:
+    """``raw`` as a plain StepIR input; only an ``htval`` lowers from a :class:`PteRef`."""
+    if isinstance(raw, PteRefInput):
+        raise ValueError(f"unexpected PteRef StepIR input {raw!r}")
+    return raw
+
+
+def pte_ref_htval(pte: tuple[str, int]) -> str:
+    """Expected htval for a fault on the implicit access to a VS-stage PTE: its GPA >> 2."""
+    memory, level = pte
+    return f"({memory}__pt_level{level}__gpa >> 2)"
+
+
+def htval_operand(htval: Union[int, str, tuple], htval_pte: Optional[tuple[str, int]]) -> Operand:
+    """htval is a GPA >> 2: a Memory (or ``(memory, offset)``) lowers to its ``__gpa``."""
+    if htval_pte is not None:
+        return Operand(type=OperandType.SYMBOL, name="htval", val=pte_ref_htval(htval_pte))
+    if isinstance(htval, int):
+        return Operand(type=OperandType.IMM, name="htval", val=htval)
+    label, offset = htval if isinstance(htval, tuple) else (htval, 0)
+    return Operand(type=OperandType.SYMBOL, name="htval", val=f"(({label}__gpa + {offset}) >> 2)" if isinstance(htval, tuple) else f"({label}__gpa >> 2)")
 
 
 class AssertExceptionMarkerInstruction(Instruction):
@@ -123,15 +156,16 @@ class AssertExceptionAction(AssertionBase):
     Assumes that failing action is the **last** action in the code list
     """
 
-    register_fields = ["tval", "htval"]
+    register_fields = ["tval", "htval", "htval_pte"]
 
     def __init__(
         self,
         cause: ExceptionCause,
         code: list[Action],
         cause_value: int = 0,
-        tval=0,
-        htval=0,
+        tval: Union[int, str, tuple] = 0,
+        htval: Union[int, str, tuple] = 0,
+        htval_pte: Optional[tuple[str, int]] = None,
         gva_check: bool = False,
         expected_mode: ExceptionHandlerMode = ExceptionHandlerMode.ANY,
         re_execute: Optional[bool] = None,
@@ -150,8 +184,9 @@ class AssertExceptionAction(AssertionBase):
         self.fault_label = None
         self.excp_return_label = None
         self.cause_value: int = cause_value
-        self.tval: int = tval
-        self.htval: int = htval
+        self.tval: Union[int, str, tuple] = tval
+        self.htval: Union[int, str, tuple] = htval
+        self.htval_pte: Optional[tuple[str, int]] = htval_pte
         self.gva_check: bool = gva_check
         self.expected_mode: ExceptionHandlerMode = expected_mode
         self.skip_pc_check: bool = bool(skip_pc_check)
@@ -186,21 +221,24 @@ class AssertExceptionAction(AssertionBase):
             cause_value = int(cause.value)
         # inputs[0] = cause, inputs[1] = tval (if not None), next = htval (if not None)
         input_idx = 1
-        tval: int = 0
-        htval: int = 0
+        tval: Union[int, str, tuple] = 0
+        htval: Union[int, str, tuple] = 0
+        htval_pte: Optional[tuple[str, int]] = None
         if step.step.tval is not None:
-            raw_tval = step.inputs[input_idx]
-            tval = raw_tval if isinstance(raw_tval, int) else 0
+            tval = plain_input(step.inputs[input_idx])
             input_idx += 1
         if step.step.htval is not None:
             raw_htval = step.inputs[input_idx]
-            htval = raw_htval if isinstance(raw_htval, int) else 0
+            htval_pte = pte_ref_input(step, raw_htval)
+            if htval_pte is None:
+                htval = plain_input(raw_htval)
         return cls(
             step_id=step_id,
             cause=step.step.cause,
             cause_value=cause_value,
             tval=tval,
             htval=htval,
+            htval_pte=htval_pte,
             gva_check=step.step.gva_check,
             expected_mode=step.step.expected_handler_mode,
             re_execute=step.step.re_execute,
@@ -387,11 +425,7 @@ class AssertExceptionAction(AssertionBase):
                     name="tval",
                     val=f"({self.tval[0]} + {self.tval[1]})" if isinstance(self.tval, tuple) else self.tval,
                 ),
-                Operand(
-                    type=OperandType.SYMBOL if isinstance(self.htval, (str, tuple)) else OperandType.IMM,
-                    name="htval",
-                    val=f"(({self.htval[0]}_phys + {self.htval[1]}) >> 2)" if isinstance(self.htval, tuple) else (f"({self.htval}_phys >> 2)" if isinstance(self.htval, str) else self.htval),
-                ),
+                htval_operand(self.htval, self.htval_pte),
                 Operand(
                     type=OperandType.IMM,
                     name="gva_check",

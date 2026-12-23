@@ -4,41 +4,36 @@
 # pyright: strict
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-import riescue.lib.common as common
 import riescue.lib.enums as RV
 from riescue.lib.counters import Counters
-from riescue.dtest_framework.lib.pma import PmaInfo, PmaRegion, no_routing_on_pma, PMACFG_ROUTING_BIT
+from riescue.dtest_framework.lib.pma import PmaInfo, PmaRegion
+from riescue.dtest_framework.lib.pma.entries import EntryKind, Fixed, Overlap, PmaEntries, PmaEntry, Rank, SlotState
+from riescue.dtest_framework.lib.pmp import PmpRegion
+from riescue.dtest_framework.lib.routines import Routines
 from riescue.dtest_framework.runtime.assembly_generator import AssemblyGenerator
+from riescue.dtest_framework.runtime.aia import Aia
+from riescue.dtest_framework.page_maps import ASID_BITS, VMID_BITS, PageMapInfo, atp_value
 
 log = logging.getLogger(__name__)
 
 
-# PMA scheme (num_pmas entries from cpu config / --num_pmas): the first PMA_DIRECT_CSR_ENTRIES are
-# direct CSRs (pmacfg 0x7E0+i, pmamask 0x7F0+i); higher entries are reached indirectly with
-# miselect = PMA_INDIRECT_SELECT_BASE | entry, mireg = pmacfg[entry], mireg2 = pmamask[entry].
-PMA_INDIRECT_SELECT_BASE = 0x8000000000000000
-PMA_DIRECT_CSR_ENTRIES = 16
-PMA_IO_CATCHALL = 0x7C00000000000007  # IO/non-cacheable 0-2GB (pmacfg14 boot reset value)
-PMA_DRAM_CATCHALL = 0xE0000000000001E7  # cacheable-coherent RWX 0-2^56, amo type 0b11 (pmacfg15 boot reset value)
-PMA_DRAM_CATCHALL_NO_ROUTING = PMA_DRAM_CATCHALL & ~PMACFG_ROUTING_BIT  # same entry with bit 8 held at its reserved 0
-PMA_NUM_CATCHALLS = 2  # the last two entries (lowest priority) re-established as IO/DRAM catchalls
+def free_pma_entries(entries: PmaEntries) -> list[int]:
+    """The entries a region may be given, best priority first. A settable fixed slice is not one: it belongs to its addresses."""
+    free = [index for indices, slot in entries.slots.items() if slot.state is SlotState.RW and not isinstance(slot.shapes[0], Fixed) for index in indices]
+    return sorted(free, reverse=entries.rank is Rank.HIGHEST_INDEX)
 
 
-def decoy_pma_budget(reserved: int, essential_regions: int, num_pmas: int, shift: int = 0) -> int:
-    """How many randomized decoy PMA entries fit after everything else must be emitted.
+def decoy_pma_budget(entries: PmaEntries, essential_regions: int) -> int:
+    """How many randomized decoy PMA entries fit after everything else must be programmed.
 
-    Shared between :meth:`Loader.setup_pma`'s emission-time truncation and the generator's
-    pre-RieMap projection (``Generator._project_decoy_budget``) so both agree on how many
-    decoys will actually survive to be programmed -- the generator must truncate the decoy
-    exclusion list *before* RieMap allocates, or a decoy that is later truncated away at
-    emission time would still have vetoed page-table placements for no reason.
-
-    ``shift`` reserves the entries a shift_pma_on_load move occupies directly under the catchalls.
+    Shared between :meth:`Loader.setup_pma`'s truncation and the generator's pre-RieMap projection
+    (``Generator._truncate_decoys``) so both agree on how many decoys will actually be
+    programmed: the generator must truncate the decoy exclusion list *before* RieMap allocates, or a
+    decoy that is later truncated away would still have vetoed page-table placements for no reason.
     """
-    essential = reserved + essential_regions + PMA_NUM_CATCHALLS + shift
-    return max(num_pmas - essential, 0)
+    return max(len(free_pma_entries(entries)) - essential_regions, 0)
 
 
 class Loader(AssemblyGenerator):
@@ -68,8 +63,11 @@ class Loader(AssemblyGenerator):
     - ``loader__panic``: Routine used to jump to ``eot__failed``. Assumes in M mode and jumps directly to ``eot__failed`` sequence.
     """
 
-    def __init__(self, **kwargs: Any):
+    MAX_LOADER_BARRIER_TRIES = 50000
+
+    def __init__(self, aia: Optional[Aia] = None, **kwargs: Any):
         super().__init__(**kwargs)
+        self.aia = aia
         self.paging_mode = self.featmgr.paging_mode
         self.counters = Counters(rng=self.rng)
 
@@ -122,6 +120,7 @@ loader__initialize_runtime:
 
 loader__done:
     {self.featmgr.call_hook(RV.HookPoint.POST_LOADER)}
+    {self.sync_harts()}
     j {self.scheduler_start_label}
 
 loader__panic:
@@ -129,6 +128,26 @@ loader__panic:
 
 """
         return code
+
+    def sync_harts(self) -> str:
+        "With MP, every hart waits here until all have finished the loader, so shared setup (e.g. hart 0's APLIC programming) is done before any test runs."
+        if not self.mp_active or self.featmgr.num_cpus == 1:
+            return ""
+        return Routines.place_barrier(
+            name="loader__sync",
+            lock_addr_reg="a0",
+            arrive_counter_addr_reg="a1",
+            depart_counter_addr_reg="a2",
+            flag_addr_reg="a3",
+            swap_val_reg="t0",
+            work_reg_1="t1",
+            work_reg_2="t2",
+            num_cpus=self.featmgr.num_cpus,
+            end_test_label="os_end_test_addr_pa",
+            max_tries=self.MAX_LOADER_BARRIER_TRIES,
+            use_zawrs=self.featmgr.is_feature_enabled("zawrs"),
+            bare=True,
+        )
 
     # Loader code
     def linux_loader(self) -> str:
@@ -160,6 +179,8 @@ main:
         smrnmi_init = ""
         if self.featmgr.is_feature_enabled("smrnmi"):
             smrnmi_init = self.setup_smrnmi()
+        # --big_endian assembles data big-endian, so the hart must load and store it that way too
+        big_endian_init = self.enable_big_endian() if self.featmgr.big_endian else ""
 
         code = f"""
 .section .code, "ax"
@@ -171,6 +192,7 @@ _start:
 
 loader__initialize_runtime:
     {smrnmi_init}
+    {big_endian_init}
     {self.init_csr_code()}
 
 loader__done:
@@ -204,10 +226,14 @@ loader__done:
         code += self.validate_hartid()
         code += self.hart_context_loader()
 
+        pma_pmp_init = ""
         if self.featmgr.needs_pma:
-            code += self.setup_pma()
+            pma_pmp_init += self.setup_pma()
         if self.featmgr.setup_pmp:
-            code += self.setup_pmp()
+            pma_pmp_init += self.setup_pmp()
+        if pma_pmp_init:
+            pma_pmp_init += self.pma_pmp_fences()
+        code += pma_pmp_init
         if self.featmgr.secure_mode:
             code += self.setup_secure_mode()
         if self.featmgr.selfcheck:
@@ -229,8 +255,8 @@ loader__done:
         if self.featmgr.is_feature_enabled("s"):
             code += self.setup_trap_delegation()
         code += self.setup_tvec()
-        if self.pool.init_aplic_interrupts:
-            code += self.setup_aplic_interrupts()
+        if self.aia is not None:
+            code += f"\n    jal {self.aia.init_label}\n"
         if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
             code += self.setup_hypervisor()
         code += self.featmgr.call_hook(RV.HookPoint.M_LOADER)
@@ -245,7 +271,7 @@ loader__done:
                     """
 
         # Enable paging, must be in M / S to enable paging
-        if self.paging_mode != RV.RiscvPagingModes.DISABLE:
+        if self.paging_mode != RV.RiscvPagingModes.DISABLE or self.pool.hs_map() is not None:
             code += self.enable_paging()
 
         code += "RVMODEL_IO_INIT(t0, t1, t2)\n"
@@ -269,7 +295,7 @@ loader__done:
         Steps:
 
         - generate event ID
-        - assign event ID to hpmcounter
+        - assign event ID to mhpmevent, zero mhpmcounter
         - enable counters
 
         These are all handled within counters package of dtest lib.
@@ -340,39 +366,38 @@ loader__set_mstatus:
 
         .. note::
 
-            Uses custom CSR, matp.
-            Future runtime improvements need to make this flexible where users can define secure mode.
-            Alternatively, users can avoid using secure mode.
+            Uses custom CSR, matp. Writes ``featmgr.swid_init`` to matp.SWID (``--swid_init``).
+            SWID only tags TLB entries; PA[55] (secure) accesses are gated by PMP, not SWID.
         """
-        code = """
+        swid = self.featmgr.swid_init.value
+        code = f"""
         loader__setup_secure_mode:
             .equ matp_csr, 0x7c7
-            # Set MATP.SWID=1, so we can access secure pages from supervisor
-            ori x1, x1, 0x1
-            csrs	0x7c7, x1  #set swid bit in matp
-            csrr	t0, 0x7c7  #read matp to verify
+            # Set initial MATP.SWID={swid}
+            li t0, {swid}
+            csrw 0x7c7, t0
             """
         return code
 
+    def _satp_map(self) -> PageMapInfo:
+        """The map satp walks: the HS mirror when virtualized with the G-stage on, else the runtime map."""
+        return self.pool.hs_map() or self.pool.runtime_map()
+
     def enable_paging(self) -> str:
         enable_paging_code = ""
-        os_map = self.pool.get_page_map("map_os")
-        os_sptbr = os_map.sptbr
+        satp_map = self._satp_map()
+        os_sptbr = satp_map.sptbr
 
-        # satp value = [31]:mode, [30:22]: asid, [21:0]: sptbr[31:10]
         asid_val = self.rng.random_in_range(0, 2**9)
-
-        # Set sptbr, asid and mode field values in the satp csr
-        satp_val = os_sptbr >> 12
-        satp_val |= common.set_bits(original_value=satp_val, bit_hi=59, bit_lo=44, value=asid_val)
-        satp_val |= RV.RiscvPagingModes.enum_to_mode_val(self.paging_mode)
+        satp_val = atp_value(os_sptbr, satp_map.paging_mode, asid_val, ASID_BITS)
 
         enable_paging_code += f"""
         loader__enable_paging:
-            # Enable paging by writing CSR SATP.MODE = {RV.RiscvPagingModes.enum_to_str(self.paging_mode)} (1)
-            ;os_sptbr = 0x{os_sptbr:x}
+            # Enable paging by writing CSR SATP.MODE = {RV.RiscvPagingModes.enum_to_str(satp_map.paging_mode)} (1)
+            ;{satp_map.name}_sptbr = 0x{os_sptbr:x}
             li x1, 0x{satp_val:x}
-            csrw satp, x1"""
+            csrw satp, x1
+            sfence.vma x0, x0"""
 
         # MPRV is set in the scheduler's execute_test, not here, because the scheduler
         # runs in M-mode with bare addressing and needs MPRV=0 for data access.
@@ -447,11 +472,26 @@ loader__validate_hartid_done:
 
     def setup_pmp(self) -> str:
         "Generate code to setup PMP registers"
-        # Implement a queue to keep track of pmp numbers from 0-63
         log.info(f"Setting up PMPs: {self.pool.pmp_regions}")
 
+        catchall = self.featmgr.pmp_catchall and not self.featmgr.secure_mode
+        catchall_entries = PmpRegion.catchall_entries(self.featmgr.num_pmp_entries, catchall)
+        available = self.featmgr.num_pmp_entries - len(catchall_entries)
+        memory_map = self.featmgr.pmp_programs_memory_map()
+        used = self.pool.pmp_regions.entry_count(memory_map)
+        if used > available:
+            raise ValueError(f"{used} PMP region entries do not fit in {available} (num_pmp_entries={self.featmgr.num_pmp_entries}, catchall={catchall})")
+
+        # Requested (pmp_*) entries start at entry 0. Secure-mode memory-map entries follow them, the layout secure
+        # test plans address by index; otherwise they pack directly under the catchalls, so entries a test programs
+        # in between outrank them.
+        requested = len(self.pool.pmp_regions.requested)
+        memory_map_first = None
+        if memory_map:
+            memory_map_first = requested if self.featmgr.secure_mode else catchall_entries[0] - (used - requested)
+            self._register_secure_pmp_equates(memory_map_first)
         code = ""
-        for pmp in self.pool.pmp_regions.encode():
+        for pmp in self.pool.pmp_regions.encode_layout(0, memory_map_first) if used else []:
             for addr in pmp.addr:
                 addr_start, addr_size = addr.range()
 
@@ -465,110 +505,110 @@ loader__validate_hartid_done:
             li t0, 0x{pmp.cfg.value:x}
             csrw {pmp.cfg.name}, t0
             """
-        if self.featmgr.pmp_catchall and not self.featmgr.secure_mode:
-            # Add catchall PMP entries using high-numbered entries (14/15) that tests
-            # are unlikely to modify. This ensures code regions remain accessible even
-            # when tests write arbitrary values to lower pmpaddr entries.
-            # pmpcfg2 bits [63:48] control entries 14-15 on RV64.
-            # This is opt-in via --pmp_catchall or cpu_config test_generation.pmp_catchall.
-            code += """
-            li t0, 0x1FFFFFFFFFFFF
-            csrw pmpaddr14, t0
-            csrw pmpaddr15, t0
-            csrr t1, pmpcfg2
-            li t0, 0x1f1f000000000000
-            or t1, t1, t0
-            csrw pmpcfg2, t1
+        # Catchalls sit at the last implemented entries, which tests are unlikely to modify, so code stays
+        # reachable after tests scribble or restore lower entries. The lowest priority keeps them from
+        # overriding any entry a test programs.
+        catchall_addr = 0xFFFFFFFF if self.featmgr.xlen == RV.Xlen.XLEN32 else 0x1FFFFFFFFFFFF
+        cfg_bits: dict[str, int] = {}
+        for entry in catchall_entries:
+            cfg_csr, shift = PmpRegion.cfg_slot(entry, self.featmgr.xlen)
+            cfg_bits[cfg_csr] = cfg_bits.get(cfg_csr, 0) | (0x1F << shift)
+            code += f"""
+            # Catchall pmpaddr{entry}: NAPOT RWX over all memory
+            li t0, 0x{catchall_addr:X}
+            csrw pmpaddr{entry}, t0
             """
+        for cfg_csr, bits in cfg_bits.items():
+            code += f"""
+            csrr t1, {cfg_csr}
+            li t0, 0x{bits:x}
+            or t1, t1, t0
+            csrw {cfg_csr}, t1
+            """
+        return code
+
+    def _register_secure_pmp_equates(self, memory_map_first: int):
+        """
+        Name the PMP entry of the secure (PA bit 55) memory-map region, whose index depends on how many ``pmp_*``
+        entries the test requested. Tests that reprogram it use these as CSR operands and immediates:
+
+        - ``pmpaddr_secure``: its ``pmpaddrN`` CSR number
+        - ``pmpcfg_secure``: the ``pmpcfgN`` CSR number holding its config byte
+        - ``pmpcfg_secure_byte``: mask of that byte in ``pmpcfg_secure``
+
+        Only the layout is named: a test derives the permissions it wants from ``pmpcfg_secure_byte``.
+        """
+        offset = self.pool.pmp_regions.secure_offset()
+        if offset is None:
+            return
+        entry = memory_map_first + offset
+        cfg_csr, shift = PmpRegion.cfg_slot(entry, self.featmgr.xlen)
+        self.register_equate("pmpaddr_secure", f"0x{0x3B0 + entry:x}")
+        self.register_equate("pmpcfg_secure", f"0x{0x3A0 + int(cfg_csr[len('pmpcfg'):]):x}")
+        self.register_equate("pmpcfg_secure_byte", f"0x{0xFF << shift:x}")
+
+    def pma_pmp_fences(self) -> str:
+        "Synchronize PMP/PMA CSR writes with address translation (priv spec norm:pmp_sfence_required, hyp-mm-fences)"
+        code = ""
+        if self.featmgr.is_feature_enabled("s"):
+            code += "\n            sfence.vma x0, x0\n"
+        if self.featmgr.is_feature_enabled("h"):
+            code += "            hfence.gvma x0, x0\n"
         return code
 
     def setup_pma(self) -> str:
         """
-        Generate code to setup PMA registers.
+        Generate code to program the PMA entries.
 
-        Entry layout, lowest index (highest priority) first: [0..X) untouched user-reserved entries
-        (X = featmgr.user_programmable_pmacfg), then test-defined pma_* carve-outs, then either
-        randomized decoys (randomization on) or invalidated entries (randomization off), then the
-        cpu-config memory-map regions packed directly under the catchalls at the last two entries
-        (num_pmas - 2 / num_pmas - 1). Carve-outs therefore win first-match-wins priority over the
-        memory-map regions containing them, with or without randomization.
-
-        The reserved entries hold no region: randomization zeroes them once at boot (so a reserved
-        count above 14 cannot leave whisper's boot pmacfg14/15 catchalls shadowing every real entry),
-        then leaves them for the test to program at runtime. Flag-off emission never touches them.
-
-        With featmgr.shift_pma_on_load = s, the loader first copies the bootrom-programmed entries
-        [0, s) (pmacfg and pmamask alike) to [num_pmas - 2 - s, num_pmas - 2), packing them directly
-        under the catchalls with order preserved; the copy runs before anything else writes PMA CSRs,
-        and the normal flow then reprograms or invalidates the vacated low entries. The moved block
-        consumes s entries of capacity like any other group.
-
-        Entries 0-15 are reachable both ways; pma_indirect_access_pct rolls each write (entry and
-        invalidate alike) between the direct CSRs and miselect/mireg, defaulting to 50 when
-        randomizing and 0 otherwise. Entries above 15 are always indirect.
+        The test's regions take the core's programmable entries best priority first: the test-defined
+        ``pma_*`` carve-outs smallest first, then randomized decoys. The cpu-config memory-map regions
+        (on a core whose memory map is programmed, not hardwired) take the worst-priority end, so
+        every entry a test programs outranks them. A carve-out therefore outranks the memory-map
+        region containing it. A region tied to a settable fixed slice keeps
+        that slice's entry. The core's ``boot_code`` turns the chosen entries into code, and owns
+        everything else about programming them.
         """
+        entries_desc = self.featmgr.pma_entries
+        assert entries_desc is not None
         randomize = self.featmgr.enable_pma_randomization
         random_pmas = self.pool.pma_random_regions
-        reserved = self.featmgr.user_programmable_pmacfg
-        num_pmas = self.featmgr.num_pmas
-        shift = self.featmgr.shift_pma_on_load
-        catchall_base = num_pmas - PMA_NUM_CATCHALLS
-        move_base = catchall_base - shift  # bootrom entries [0, shift) are relocated to [move_base, catchall_base)
         # merge_named=False keeps every carve-out intact; the memory-map group is re-consolidated below
         pmas = self.pool.pma_regions.consolidated_entries(merge_named=False)
-        if not pmas and not random_pmas and not shift:
-            return ""
 
-        carveouts = sorted((p for p in pmas if p.pma_name.startswith("pma_")), key=lambda p: (p.pma_size, p.pma_address))
-        unnamed = [p for p in pmas if not p.pma_name.startswith("pma_")]
-        # Randomization keeps unmerged map entries (gap-merged io windows align NAPOT bases below the test); flag-off re-merges
-        memmap_regions = unnamed if randomize else self._consolidate_memmap_regions(unnamed)
-        essential = reserved + len(carveouts) + len(memmap_regions) + PMA_NUM_CATCHALLS + shift
-        if essential > num_pmas:
-            raise ValueError(
-                f"PMA entries exceed capacity: user_programmable={reserved} + carveouts={len(carveouts)} "
-                f"+ memory_map={len(memmap_regions)} + {PMA_NUM_CATCHALLS} catchalls + shift={shift} = {essential} > {num_pmas} PMA entries"
-            )
-        self._check_carveout_overlap(carveouts, memmap_regions)
+        slices = [p for p in pmas if p.entry_index is not None]
+        pmas = [p for p in pmas if p.entry_index is None]
+        named = [p.pma_name.startswith("pma_") and p.kind is not EntryKind.MEMORY_MAP for p in pmas]
+        carveouts = sorted((p for p, is_named in zip(pmas, named) if is_named), key=lambda p: (p.pma_size, p.pma_address))
+        unnamed = [p for p, is_named in zip(pmas, named) if not is_named]
+        if entries_desc.program_memory_map:
+            # Randomization keeps unmerged map entries (gap-merged io windows align their bases below the test); flag-off re-merges
+            memmap_regions = unnamed if randomize else self._consolidate_memmap_regions(unnamed)
+        else:
+            # A hardwired map takes no entry; a region the cpuconfig asks to be programmed still does
+            memmap_regions = [p for p in unnamed if p.kind is EntryKind.REQUESTED]
+        free = free_pma_entries(entries_desc)
+        essential = len(carveouts) + len(memmap_regions)
+        if essential > len(free):
+            raise ValueError(f"PMA entries exceed capacity: carveouts={len(carveouts)} + memory_map={len(memmap_regions)} = {essential} > {len(free)} programmable PMA entries")
+        self._check_carveout_overlap(carveouts, memmap_regions, nesting=entries_desc.overlap is Overlap.RANK)
 
+        decoys: list[PmaInfo] = []
         if randomize:
             # Decoys are pure coverage: truncate to whatever fits rather than failing the test
-            decoy_budget = decoy_pma_budget(reserved, len(carveouts) + len(memmap_regions), num_pmas, shift=shift)
-            decoys = list(random_pmas[:decoy_budget])
-            if len(decoys) < len(random_pmas):
-                log.warning(f"PMA randomization: truncating decoys {len(random_pmas)} -> {len(decoys)} to fit " f"{num_pmas} PMA entries")
-                self.pool.truncate_pma_random_regions(len(decoys))  # keep pool/addrgen exclusion consistent with emission
-                random_pmas = self.pool.pma_random_regions
-                decoys = list(random_pmas)
-            # Carve-outs first (specific beats containing), decoys before memory-map so they are live
-            ordered = carveouts + decoys + memmap_regions
-            groups = [(reserved, ordered, True)]
-            invalidate = (reserved + len(ordered), move_base)
-        else:
-            # Carve-outs claim the lowest entries; the memory map packs directly under the moved block/catchalls
-            # Map regions force-encode too: the legacy msb+1 size doubled them over real DRAM
-            groups = [(reserved, carveouts, True), (move_base - len(memmap_regions), memmap_regions, True)]
-            # The band between the two groups is invalidated so boot entries 14/15 stop shadowing the memory map
-            invalidate = (reserved + len(carveouts), move_base - len(memmap_regions))
+            budget = decoy_pma_budget(entries_desc, essential)
+            if budget < len(random_pmas):
+                log.warning(f"PMA randomization: truncating decoys {len(random_pmas)} -> {budget} to fit {len(free)} programmable PMA entries")
+                self.pool.truncate_pma_random_regions(budget)  # keep pool/addrgen exclusion consistent with emission
+            decoys = list(self.pool.pma_random_regions)
 
-        indirect_pct = self.featmgr.pma_indirect_access_pct
-        if indirect_pct < 0:
-            indirect_pct = 50 if randomize else 0  # auto: split direct/indirect for entries 0-15 when randomizing
-        code = "\nloader__setup_pma:\n"
         log.info("Setting up PMAs")
-        # The move reads entries [0, shift) first: every later pass (reserved zeroing, groups, invalidation) clobbers them
-        code += self._pma_move_code(shift, move_base)
-        # Catchalls first: boot entries 14/15 still hold catchall values, so coverage never lapses while lower entries change
-        code += self._setup_pma_catchall(reserved + len(carveouts), catchall_base, clear_masks=False)
-        if randomize and reserved:
-            # Zero the reserved entries: boot pmacfg14/15 catchalls would outrank every real entry
-            code += self._pma_invalidate_code(0, reserved, indirect_pct=indirect_pct)
-        for base, group, force in groups:
-            for i, pma in enumerate(group):
-                # force=True: the legacy encoder emits pmacfg=0 for pma_valid carve-out/hint regions
-                code += self._pma_entry_code(base + i, pma, force=force, indirect_pct=indirect_pct)
-        code += self._pma_invalidate_code(*invalidate, indirect_pct=indirect_pct)
-        return code
+        chosen = [PmaEntry(index=p.entry_index or 0, base=p.pma_address, size=p.pma_size, attrs=p.attrs, kind=EntryKind.REQUESTED, name=p.pma_name) for p in slices]
+        best = [(pma, kind) for group, kind in ((carveouts, EntryKind.REQUESTED), (decoys, EntryKind.DECOY)) for pma in group]
+        worst = [(pma, EntryKind.MEMORY_MAP) for pma in memmap_regions]
+        indices = free[: len(best)] + free[len(free) - len(worst) :]
+        for index, (pma, kind) in zip(indices, best + worst):
+            chosen.append(PmaEntry(index=index, base=pma.pma_address, size=pma.pma_size, attrs=pma.attrs, kind=kind, mask=pma.pma_mask, name=pma.pma_name))
+        return entries_desc.boot_code(chosen, self.featmgr)
 
     def _consolidate_memmap_regions(self, regions: list[PmaInfo]) -> list[PmaInfo]:
         """Re-merge the unnamed cpu-config memory-map entries on their own (gap-merging io windows)."""
@@ -579,7 +619,7 @@ loader__validate_hartid_done:
             builder.add_entry(region)
         return builder.consolidated_entries(merge_named=True)
 
-    def _check_carveout_overlap(self, carveouts: list[PmaInfo], memmap_regions: list[PmaInfo]) -> None:
+    def _check_carveout_overlap(self, carveouts: list[PmaInfo], memmap_regions: list[PmaInfo], nesting: bool = True) -> None:
         """
         Reject a test carve-out that partially straddles a cpu-config memory-map region.
 
@@ -592,6 +632,8 @@ loader__validate_hartid_done:
                 if carveout.get_end_address() <= region.pma_address or region.get_end_address() <= carveout.pma_address:
                     continue  # disjoint
                 if region.contains(carveout):
+                    if not nesting:
+                        raise ValueError(f"PMA carve-out '{carveout.pma_name}' lies inside a programmed memory-map region ({region!r}), but this core's entries may not overlap")
                     continue  # the ordinary carve-out; priority resolves it
                 if carveout.contains(region):
                     log.warning(f"PMA carve-out {carveout.pma_name} ({carveout!r}) fully contains memory-map region ({region!r}); the map entry is dead")
@@ -599,163 +641,20 @@ loader__validate_hartid_done:
                 raise ValueError(
                     f"PMA carve-out '{carveout.pma_name}' [0x{carveout.pma_address:x}, 0x{carveout.get_end_address():x}) "
                     f"partially overlaps cpu-config memory-map region [0x{region.pma_address:x}, 0x{region.get_end_address():x}) "
-                    f"(type={region.pma_memory_type}); a carve-out must sit entirely inside or entirely outside a map region"
+                    f"({region!r}); a carve-out must sit entirely inside or entirely outside a map region"
                 )
-
-    def _pma_entry_code(self, index: int, pma: PmaInfo, force: bool = False, indirect_pct: int = 0) -> str:
-        """Emit one pmacfg/pmamask entry; indirect via miselect/mireg/mireg2 above 15, rolled per indirect_pct below."""
-        value = pma.generate_pma_value(force=force)
-        mask_value = pma.generate_pma_mask_value()
-        if index >= PMA_DIRECT_CSR_ENTRIES or (indirect_pct > 0 and self.rng.with_probability_of(indirect_pct)):
-            # Indirect access via miselect/mireg (pmacfg) and mireg2 (pmamask); mandatory above entry 15
-            code = f"""
-                # Setting up pmacfg{index} (indirect, miselect=0x{PMA_INDIRECT_SELECT_BASE + index:x}) for {str(pma)}
-                li t1, 0x{PMA_INDIRECT_SELECT_BASE + index:x}
-                csrw miselect, t1
-                li t0, 0x{value:x}
-                csrw mireg, t0
-"""
-            if mask_value:
-                # pmacfg write reset the mask; program pmamask strictly after pmacfg
-                code += f"""                # Set pmamask{index}
-                li t0, 0x{mask_value:x}
-                csrw mireg2, t0
-            """
-            else:
-                code += f"""                # Clear pmamask{index}
-                csrw mireg2, x0
-            """
-            return code
-        code = f"""
-                # Setting up pmacfg{index} for {str(pma)}
-                li t0, 0x{value:x}
-                csrw 0x{0x7E0 + index:x}, t0
-            """
-        if mask_value:
-            code += f"""
-                # Set pmamask{index}
-                li t0, 0x{mask_value:x}
-                csrw 0x{0x7F0 + index:x}, t0
-            """
-        else:
-            code += f"""
-                # Clear pmamask{index}
-                csrw 0x{0x7F0 + index:x}, x0
-            """
-        return code
-
-    def _pma_read_code(self, index: int, direct_csr: int, indirect_reg: str) -> str:
-        """Read pmacfg/pmamask ``index`` into t0: direct CSR below 16, miselect + indirect reg above."""
-        if index >= PMA_DIRECT_CSR_ENTRIES:
-            return f"""
-                li t1, 0x{PMA_INDIRECT_SELECT_BASE + index:x}
-                csrw miselect, t1
-                csrr t0, {indirect_reg}
-            """
-        return f"""
-                csrr t0, 0x{direct_csr + index:x}
-            """
-
-    def _pma_write_code(self, index: int, direct_csr: int, indirect_reg: str) -> str:
-        """Write t0 to pmacfg/pmamask ``index``: direct CSR below 16, miselect + indirect reg above."""
-        if index >= PMA_DIRECT_CSR_ENTRIES:
-            return f"""
-                li t1, 0x{PMA_INDIRECT_SELECT_BASE + index:x}
-                csrw miselect, t1
-                csrw {indirect_reg}, t0
-            """
-        return f"""
-                csrw 0x{direct_csr + index:x}, t0
-            """
-
-    def _pma_move_code(self, count: int, dest_base: int) -> str:
-        """Copy the bootrom's pmacfg/pmamask entries [0, count) to [dest_base, dest_base + count).
-
-        Emitted before every other PMA write, since the reserved zeroing, group programming, and the
-        invalidation band all clobber the low entries the bootrom left behind. At each destination the
-        pmamask write follows the pmacfg write, which resets the mask. Entries 0-15 read/write the
-        direct CSRs; higher entries go through miselect/mireg/mireg2 (never rolled, unlike the
-        pma_indirect_access_pct path).
-        """
-        code = ""
-        for i in range(count):
-            dest = dest_base + i
-            code += f"""
-                # Move bootrom pmacfg{i}/pmamask{i} to entry {dest}
-            """
-            code += self._pma_read_code(i, 0x7E0, "mireg")
-            code += self._pma_write_code(dest, 0x7E0, "mireg")
-            code += self._pma_read_code(i, 0x7F0, "mireg2")
-            code += self._pma_write_code(dest, 0x7F0, "mireg2")
-        return code
-
-    def _pma_invalidate_code(self, start: int, end: int, indirect_pct: int = 0) -> str:
-        """Write pmacfg=0 (and clear pmamask) for stale entries in [start, end); kills boot 14/15 shadows."""
-        code = ""
-        for index in range(start, end):
-            if index >= PMA_DIRECT_CSR_ENTRIES or (indirect_pct > 0 and self.rng.with_probability_of(indirect_pct)):
-                code += f"""
-                # Invalidate pmacfg{index} (indirect)
-                li t1, 0x{PMA_INDIRECT_SELECT_BASE + index:x}
-                csrw miselect, t1
-                csrw mireg, x0
-                csrw mireg2, x0
-            """
-            else:
-                code += f"""
-                # Invalidate pmacfg{index}
-                csrw 0x{0x7E0 + index:x}, x0
-                csrw 0x{0x7F0 + index:x}, x0
-            """
-        return code
-
-    def _setup_pma_catchall(self, used: int, catchall_base: int, clear_masks: bool = True) -> str:
-        """
-        Re-establish the boot catchalls (pmacfg14/15 whisper-config resets) at the two
-        lowest-priority entries (catchall_base and catchall_base+1, from num_pmas), so
-        test-programmed regions never lose default memory coverage.
-
-        clear_masks=False skips the pmamask writes (randomize mode): an explicit pmamask
-        write flips whisper's 2^56 DRAM region to masked-compare on bits [51:12], collapsing
-        it to page 0. The pmacfg write already zeroes the PMAMASK CSR without that side effect.
-        """
-        if used > catchall_base:
-            log.warning(f"PMA regions occupy entries {catchall_base}/{catchall_base + 1}; catchall writes will overwrite them")
-        code = ""
-        dram_catchall = PMA_DRAM_CATCHALL_NO_ROUTING if no_routing_on_pma() else PMA_DRAM_CATCHALL
-        for idx, value, desc in ((catchall_base, PMA_IO_CATCHALL, "IO 0-2GB"), (catchall_base + 1, dram_catchall, "DRAM 0-2^56")):
-            if idx >= PMA_DIRECT_CSR_ENTRIES:
-                code += f"""
-                # PMA catchall pmacfg{idx} ({desc})
-                li t1, 0x{PMA_INDIRECT_SELECT_BASE + idx:x}
-                csrw miselect, t1
-                li t0, 0x{value:x}
-                csrw mireg, t0
-            """
-                if clear_masks:
-                    code += """    csrw mireg2, x0
-            """
-            else:
-                code += f"""
-                # PMA catchall pmacfg{idx} ({desc})
-                li t0, 0x{value:x}
-                csrw 0x{0x7E0 + idx:x}, t0
-            """
-                if clear_masks:
-                    code += f"""    csrw 0x{0x7F0 + idx:x}, x0
-            """
-        return code
 
     def setup_hypervisor(self):
         """
         Setup hypervisor CSRs
         """
-        hedelg_val = self.featmgr.hedeleg
-        hidelg_val = self.featmgr.hideleg
+        xlen_mask = (1 << self.featmgr.xlen.value) - 1
+        hedelg_val = self.featmgr.hedeleg & xlen_mask
+        hidelg_val = self.featmgr.hideleg & xlen_mask
         henvcfg_val = self.featmgr.henvcfg
 
         # Handle pbmt randomization / directed svpbmt: henvcfg.PBMTE enables Svpbmt in VS/VU.
-        if self.featmgr.pbmt_ncio or self.featmgr.is_feature_enabled("svpbmt"):
+        if self.featmgr.is_feature_enabled("svpbmt"):
             henvcfg_val |= 1 << 62
 
         # Handle svadu randomization
@@ -796,13 +695,12 @@ loader__validate_hartid_done:
                 setup_vstimecmp:
                     li t0, -1
                     csrw vstimecmp, t0
+                    .if XLEN == 32
+                    csrw vstimecmph, t0
+                    .endif
             """
 
-        code += f"""
-                # Setup henvcfg
-                li t0, {henvcfg_val}
-                csrw henvcfg, t0
-        """
+        code += self.write_xlen_csr("henvcfg", henvcfg_val, "csrw")
 
         # if smstateen extension is enabled, then we need to setup hstateen0 to allow senvcfg writes
         if self.featmgr.is_feature_enabled("smstateen") or self.featmgr.is_feature_enabled("ssstateen"):
@@ -820,60 +718,31 @@ loader__validate_hartid_done:
 
         # Setup hgatp if g-stage translation is enabled
         if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-            os_map = self.pool.get_page_map("map_hyp")
-            os_sptbr = os_map.sptbr
+            g_map = self.pool.gstage_of(self.pool.runtime_map().name)
+            assert g_map is not None, "G-stage is on but the runtime map has no G map"
 
-            vmid_val = self.rng.random_in_range(0, 2**14)
-            os_paging_mode = self.featmgr.paging_g_mode
-            os_mode_val = 0
-            if os_paging_mode == RV.RiscvPagingModes.SV39:
-                os_mode_val = 0x8
-            elif os_paging_mode == RV.RiscvPagingModes.SV48:
-                os_mode_val = 0x9
-            elif os_paging_mode == RV.RiscvPagingModes.SV57:
-                os_mode_val = 0xA
-            else:
-                raise ValueError(f"OS does not support paging mode {os_paging_mode} yet")
-
-            # Set sptbr, vmid and mode field values in the hgatp csr
-            hgatp_val = os_sptbr >> 12
-            hgatp_val |= common.set_bits(original_value=hgatp_val, bit_hi=63, bit_lo=60, value=os_mode_val)
-            hgatp_val |= common.set_bits(original_value=hgatp_val, bit_hi=57, bit_lo=54, value=vmid_val)
+            vmid_val = self.rng.random_in_range(0, 2 ** (7 if g_map.paging_mode == RV.RiscvPagingModes.SV32 else VMID_BITS))
+            hgatp_val = atp_value(g_map.sptbr, g_map.paging_mode, vmid_val, VMID_BITS)
 
             code += f"""
-                    # Setup hgatp, it has following structure
-                    # [63:60] - MODE, [59:58] - 0, [57:44] - VMID, [43:0] - sptbr
+                    # Setup hgatp: [63:60] MODE, [57:44] VMID, [43:0] PPN
                     li t0, {hgatp_val}
                     csrw hgatp, t0
+                    hfence.gvma x0, x0
             """
 
-        # Also write vssatp if g-stage translation is enabled
+        # Also write vsatp if VS-stage translation is enabled
         if self.featmgr.paging_mode != RV.RiscvPagingModes.DISABLE:
-            os_map = self.pool.get_page_map("map_os")
-            os_sptbr = os_map.sptbr
+            os_sptbr = self.pool.runtime_map().sptbr
 
-            vmid_val = self.rng.random_in_range(0, 2**14)
-            os_paging_mode = self.featmgr.paging_mode
-            os_mode_val = 0
-            if os_paging_mode == RV.RiscvPagingModes.SV39:
-                os_mode_val = 0x8
-            elif os_paging_mode == RV.RiscvPagingModes.SV48:
-                os_mode_val = 0x9
-            elif os_paging_mode == RV.RiscvPagingModes.SV57:
-                os_mode_val = 0xA
-            else:
-                raise ValueError(f"OS does not support paging mode {os_paging_mode} yet")
-
-            # Set sptbr, vmid and mode field values in the vssatp csr
-            vssatp_val = os_sptbr >> 12
-            vssatp_val |= common.set_bits(original_value=vssatp_val, bit_hi=63, bit_lo=60, value=os_mode_val)
-            vssatp_val |= common.set_bits(original_value=vssatp_val, bit_hi=57, bit_lo=54, value=vmid_val)
+            asid_val = self.rng.random_in_range(0, 2**9)
+            vsatp_val = atp_value(os_sptbr, self.featmgr.paging_mode, asid_val, ASID_BITS)
 
             code += f"""
-                    # Setup vssatp, it has following structure
-                    # [63:60] - MODE, [59:58] - 0, [57:44] - VMID, [43:0] - sptbr
-                    li t0, {vssatp_val}
+                    # Setup vsatp: [63:60] MODE, [59:44] ASID, [43:0] PPN
+                    li t0, {vsatp_val}
                     csrw vsatp, t0
+                    hfence.vvma x0, x0
             """
 
         code += """
@@ -896,7 +765,7 @@ loader__validate_hartid_done:
         """
         Generate code to setup exception and interrupt delegation.
         """
-        medeleg_val = self.featmgr.medeleg
+        medeleg_val = self.featmgr.medeleg & ((1 << self.featmgr.xlen.value) - 1)
         code = f"""
 loader__setup_medeleg:
     li t0, 0x{medeleg_val:x}
@@ -917,12 +786,12 @@ loader__setup_mideleg:"""
 
         ORs FeatMgr overrides (``featmgr.menvcfg``) with loader defaults for
         PBMTE / Svadu / Sstc. CBO enable bits are not derived here — generators
-        (e.g. Voyager) pass them via ``--menvcfg`` / FeatMgr.
+        (e.g. random generators) pass them via ``--menvcfg`` / FeatMgr.
         """
 
         code = "\nloader__setup_menvcfg:"
         menvcfg_val = 0
-        if self.featmgr.pbmt_ncio or self.featmgr.is_feature_enabled("svpbmt"):
+        if self.featmgr.is_feature_enabled("svpbmt"):
             menvcfg_val |= 1 << 62  # menvcfg.PBMTE: enable Svpbmt -- for pbmt_ncio randomization, or
             # whenever svpbmt is enabled directly (e.g. directed pbmt tests). Without PBMTE a nonzero
             # leaf PBMT is a reserved encoding and every access to it page-faults.
@@ -936,6 +805,9 @@ loader__setup_mideleg:"""
             code += """
                     li t0, -1
                     csrw stimecmp, t0
+                    .if XLEN == 32
+                    csrw stimecmph, t0
+                    .endif
                     """
         if self.featmgr.is_feature_enabled("sstc"):
             menvcfg_val |= 1 << 63  # Enable Sstc so S/HS can access stimecmp/time
@@ -943,231 +815,16 @@ loader__setup_mideleg:"""
         if self.featmgr.menvcfg != 0:
             menvcfg_val |= self.featmgr.menvcfg
         if menvcfg_val != 0:
-            code += f"""
-                    li t0, 0x{menvcfg_val:x}
-                    csrs menvcfg, t0
-                    """
+            code += self.write_xlen_csr("menvcfg", menvcfg_val, "csrs")
         return code
 
-    def setup_aplic_interrupts(self) -> str:
-        """
-        Include C code to setup default interrupt handling
-        """
-
-        code = f"""\n__setup_aplic_interrupts:
-            # .word 0x74446073 # csrrsi x0, mnstatus, 0x8
-            # IMSIC init
-
-            li t0, MAPLIC_MMR_BASE_ADDR + 0x1bc0
-            li t1, 0x40000
-            sw t1, 0(t0)
-
-            li t0, MAPLIC_MMR_BASE_ADDR + 0x1bc4
-            li t1, 0x601000
-            sw t1, 0(t0)
-
-            li t0, MAPLIC_MMR_BASE_ADDR + 0x1bc8
-            li t1, 0x44000
-            sw t1, 0(t0)
-
-            li t0, MAPLIC_MMR_BASE_ADDR + 0x1bcc
-            li t1, 0x600000
-            sw t1, 0(t0)
-
-            # Enable eidelivery
-            li t0, 0x70
-            csrw miselect, t0
-            csrw siselect, t0
-            li t0, 1
-            csrw mireg, t0
-            csrw sireg, t0
-
-            # Set threshold to 0
-            li t0, 0x72
-            csrw miselect, t0
-            csrw siselect, t0
-            li t0, 0
-            csrw mireg, t0
-            csrw sireg, t0
-
-            # Enable all interrupts - eie 0xc0 to 0xff = -1
-            li      t0, 0xc0
-            li      t1, -1
-            li      t2, {0xc0 + ((self.pool.max_aplic_irq + 1) >> 4)}
-__enable_all_interrupts:
-            csrw    miselect, t0
-            csrw    mireg, t1
-            csrw    siselect, t0
-            csrw    sireg, t1
-            add     t0, t0, 2
-            bne     t0, t2, __enable_all_interrupts
-        """
-
-        if self.pool.init_guest_imsic:
-            eie_top = 0xC0 + ((self.pool.max_aplic_irq + 1) >> 4)
-            code += f"""
-            # IMSIC guest interrupt file setup. vsiselect/vsireg act on the
-            # VGEIN-selected file, so each file is programmed with VGEIN pointed
-            # at it. EnableInterrupts later selects VGEIN / hgeie per scenario.
-
-            # --- Configure guest file 1: VGEIN = 1 ---
-            li t0, (0x3f << 12)
-            csrc hstatus, t0
-            li t0, (1 << 12)
-            csrs hstatus, t0
-
-            # eidelivery = 1
-            li t0, 0x70
-            csrw vsiselect, t0
-            li t0, 1
-            csrw vsireg, t0
-
-            # eithreshold = 0
-            li t0, 0x72
-            csrw vsiselect, t0
-            csrw vsireg, zero
-
-            # Enable all interrupt IDs (eie 0xC0..0xC0+N, step 2 for RV64)
-            li      t0, 0xc0
-            li      t1, -1
-            li      t2, {eie_top}
-__enable_all_guest_interrupts_f1:
-            csrw    vsiselect, t0
-            csrw    vsireg, t1
-            addi    t0, t0, 2
-            bne     t0, t2, __enable_all_guest_interrupts_f1
-
-            # --- Configure guest file 2 (SGEI): VGEIN = 2 ---
-            li t0, (0x3f << 12)
-            csrc hstatus, t0
-            li t0, (2 << 12)
-            csrs hstatus, t0
-
-            # eidelivery = 1
-            li t0, 0x70
-            csrw vsiselect, t0
-            li t0, 1
-            csrw vsireg, t0
-
-            # eithreshold = 0
-            li t0, 0x72
-            csrw vsiselect, t0
-            csrw vsireg, zero
-
-            # Enable all interrupt IDs (eie 0xC0..0xC0+N, step 2 for RV64)
-            li      t0, 0xc0
-            li      t1, -1
-            li      t2, {eie_top}
-__enable_all_guest_interrupts_f2:
-            csrw    vsiselect, t0
-            csrw    vsireg, t1
-            addi    t0, t0, 2
-            bne     t0, t2, __enable_all_guest_interrupts_f2
-        """
-
-        code += f"""
-            # APLIC config
-            # DomainCfg: IE = 1, DM = 1(MSI)
-            li      t1, 0x80000104
-            la      t0, MAPLIC_MMR_BASE_ADDR + 0
-            sw      t1, 0(t0)
-            la      t0, SAPLIC_MMR_BASE_ADDR + 0
-            sw      t1, 0(t0)
-
-            # Enable all APLIC input sources
-            li      t1, 0x4     # SM EDGE1
-            la      t2, MAPLIC_MMR_BASE_ADDR + 4
-            la      t3, SAPLIC_MMR_BASE_ADDR + 4
-            la      t0, MAPLIC_MMR_BASE_ADDR + {(self.pool.max_aplic_irq + 1) * 4}
-__enable_aplic_interrupt_source:
-            sw      t1, 0(t2)
-            sw      t1, 0(t3)
-            add     t2, t2, 4
-            add     t3, t3, 4
-            bne     t2, t0, __enable_aplic_interrupt_source
-
-            # Route them as corresponding MSI to HART 0
-            li      t1, 1
-            la      t2, MAPLIC_MMR_BASE_ADDR + 0x3004
-            la      t3, SAPLIC_MMR_BASE_ADDR + 0x3004
-            li      t0, {self.pool.max_aplic_irq + 1}
-__enable_aplic_interrupt_target:
-            sw      t1, 0(t2)
-            sw      t1, 0(t3)
-            add     t2, t2, 4
-            add     t3, t3, 4
-            add     t1, t1, 1
-            bne     t1, t0, __enable_aplic_interrupt_target
-
-            # Enable all interrupts
-            li      t0, 8
-            csrs    mstatus, t0
-            li      t0, 0xa00
-            csrs    mie, t0
-        """
-
-        for intr_num in self.pool.ext_aplic_interrupts:
-            intr = self.pool.ext_aplic_interrupts[intr_num]
-            eiid = intr["eiid"]
-            isr_func = intr["isr"]
-            raw_mode = intr["mode"]
-            # mode=v means S-APLIC domain with Guest Index routing; use saplic helpers
-            mode = "s" if raw_mode == "v" else ("m" if raw_mode is None else raw_mode)
-
-            if isr_func is not None:
-                if eiid is None:
-                    log.warning("No eiid specified for interrupt {intr_num}. Mapping to {intr_num}")
-                    eiid = intr_num
-                code += "\n"
-                code += f"""
-                    li a0, {eiid}
-                    la a1, {isr_func}
-                    jal __set_aplic_isr
-                """
-
-            state = intr["state"]
-            if state is not None:
-                code += "\n"
-                code += f"""
-                    li a0, {intr_num}
-                    la a1, {state}
-                    jal __set_{mode}aplic_eie
-                """
-
-            source_mode = intr["source_mode"]
-            if source_mode is not None:
-                code += "\n"
-                code += f"""
-                    li a0, {intr_num}
-                    la a1, {source_mode}
-                    jal __set_{mode}aplic_sourcecfg_sm
-                """
-
-            hart = intr["hart"]
-            if hart is not None:
-                code += "\n"
-                code += f"""
-                    li a0, {intr_num}
-                    la a1, {hart}
-                    jal __set_{mode}aplic_target_hartindex
-                """
-
-            if eiid is not None:
-                code += "\n"
-                code += f"""
-                    li a0, {intr_num}
-                    la a1, {eiid}
-                    jal __set_{mode}aplic_target_eiid
-                    """
-
-            if raw_mode == "v":
-                code += "\n"
-                code += f"""
-                    li a0, {intr_num}
-                    li a1, 1
-                    jal __set_saplic_target_guestindex
-                    """
-
+    def write_xlen_csr(self, csr: str, value: int, op: str) -> str:
+        "Write a 64-bit CSR value; RV32 puts bits [63:32] in the ``{csr}h`` alias"
+        if self.featmgr.xlen == RV.Xlen.XLEN64:
+            return f"\n    li t0, 0x{value:x}\n    {op} {csr}, t0\n"
+        code = f"\n    li t0, 0x{value & 0xFFFFFFFF:x}\n    {op} {csr}, t0\n"
+        if value >> 32 or op == "csrw":
+            code += f"    li t0, 0x{value >> 32:x}\n    {op} {csr}h, t0\n"
         return code
 
     def setup_tvec(self) -> str:
@@ -1340,17 +997,19 @@ loader__setup_stateen:
         NMIE=1, restores mstatus from mnstatus.MNPP/MNPV, and branches to
         mnepc. After mnret, normal trap dispatch via mtvec/stvec works.
 
-        The three CSR/mnret ops are emitted as raw .word so this block also
-        assembles under clang-17 (riescuec compliance build), which rejects
-        the mnstatus/mnepc/mnret mnemonics unless -march includes _smrnmi.
+        The CSRs are named by address and mnret is a raw ``.insn`` so this block
+        assembles under GCC and clang-17 (riescuec compliance build), which reject
+        the mnstatus/mnepc/mnret mnemonics unless -march includes _smrnmi. Not
+        ``.word``: that is data, so ``--big_endian`` byte-swaps it while
+        instruction fetch stays little-endian.
         """
         return """
 loader__setup_smrnmi:
     la t0, loader__setup_smrnmi_after_mnret
-    .word 0x74129073         # csrw mnepc (0x741), t0
+    csrw 0x741, t0           # mnepc
     li t0, 0x1808            # mnstatus: MNPP=M (bits 12:11=0b11), NMIE=1 (bit 3)
-    .word 0x74429073         # csrw mnstatus (0x744), t0
-    .word 0x70200073         # mnret
+    csrw 0x744, t0           # mnstatus
+    .insn i 0x73, 0, x0, x0, 0x702  # mnret
 loader__setup_smrnmi_after_mnret:
 """
 

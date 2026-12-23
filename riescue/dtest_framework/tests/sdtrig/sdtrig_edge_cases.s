@@ -18,16 +18,13 @@
 
 
 .section .code_super_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_user_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_machine_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 

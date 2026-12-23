@@ -38,11 +38,11 @@ class LibraryTest(unittest.TestCase):
 
     def parse_riesceuc_args(self, args: list[str]) -> argparse.Namespace:
         """
-        Parse command line arguments for RiescueC.
+        Parse command line arguments for RiescueC, on the Spike cpuconfig since the toolchain includes Spike.
         """
         parser = argparse.ArgumentParser()
         RiescueC.add_arguments(parser)
-        return parser.parse_args(args)
+        return parser.parse_args(["--cpuconfig", "dtest_framework/lib/config_spike.json", *args])
 
     def default_toolchain(self) -> Toolchain:
         """
@@ -77,21 +77,6 @@ class LibraryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.run(seed=0, toolchain=self.default_toolchain())
 
-    def test_no_isa_raises_error(self):
-        """
-        Generating a test plan from generate() shoudl raise a ValueError if the ISA is not found.
-        """
-
-        runner = TpMode(run_dir=self.run_dir)
-        cfg = runner.configure(seed=0)
-        cfg.test_plan_name = "zicond"
-        with self.assertRaises(ValueError):
-            runner.generate(cfg, self.default_toolchain())
-
-        cfg.isa = "invalid_isa"
-        with self.assertRaises(ValueError):
-            runner.generate(cfg, self.default_toolchain())
-
     # methods that generate tests and run ISS
     def test_configure_and_generate(self):
         """
@@ -99,9 +84,7 @@ class LibraryTest(unittest.TestCase):
         """
         runner = TpMode(run_dir=self.run_dir)
 
-        cfg = runner.configure(seed=0)
-        cfg.test_plan_name = "zicond"
-        cfg.isa = "rv64i_zicond"
+        cfg = runner.configure(seed=0, cl_args=self.parse_riesceuc_args(["--test_plan", "zicond"]))
 
         testfile = runner.generate(cfg, self.default_toolchain())
         self.check_testfile(testfile)
@@ -111,7 +94,7 @@ class LibraryTest(unittest.TestCase):
         Check that TpMode run() works correctly.
         """
         runner = TpMode(run_dir=self.run_dir)
-        cl_args = self.parse_riesceuc_args(["--isa", "rv64i_zicond", "--test_plan", "zicond"])
+        cl_args = self.parse_riesceuc_args(["--test_plan", "zicond"])
         testfile = runner.run(seed=0, cl_args=cl_args, toolchain=self.default_toolchain())
         self.check_testfile(testfile)
 
@@ -120,7 +103,7 @@ class LibraryTest(unittest.TestCase):
         Check that TpMode run() generates a subset of scenarios from a test plan.
         """
         runner = TpMode(run_dir=self.run_dir)
-        cl_args = self.parse_riesceuc_args(["--isa", "rv64i_zicond", "--test_plan", "zicond", "--scenarios", "SID_EXCEP_01_EQZ_RS1_NZ"])
+        cl_args = self.parse_riesceuc_args(["--test_plan", "zicond", "--scenarios", "SID_EXCEP_01_EQZ_RS1_NZ"])
         testfile = runner.run(seed=0, cl_args=cl_args, toolchain=self.default_toolchain())
         self.check_testfile(testfile)
 
@@ -129,9 +112,7 @@ class LibraryTest(unittest.TestCase):
         Generating with an unknown scenario name should raise ValueError.
         """
         runner = TpMode(run_dir=self.run_dir)
-        cfg = runner.configure(seed=0)
-        cfg.test_plan_name = "zicond"
-        cfg.isa = "rv64i_zicond"
+        cfg = runner.configure(seed=0, cl_args=self.parse_riesceuc_args(["--test_plan", "zicond"]))
         cfg.scenarios = ("does_not_exist",)
         with self.assertRaises(ValueError) as cm:
             runner.generate(cfg, self.default_toolchain())

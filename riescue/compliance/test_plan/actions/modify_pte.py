@@ -59,14 +59,11 @@ class ModifyPteAction(Action):
             return None
         self.expanded = True
 
-        # write_address = pt_levelN + (entry_index * 8)
-        # pte_value = ((target_pt__phys >> 12) << 10) | 0x1
-        # store pte_value to write_address
-
-        # make level N-1 point to N
-
+        # pte_value = ((target_pt_addr >> 12) << 10) | 0x1, stored to pt_level{N}.
+        # A VS PTE holds a GPA; ``__gpa`` is published whenever the test is virtualized.
+        suffix = "__gpa" if ctx.env.virtualized else "__phys"
         pte_non_leaf = f"{self.memory}__pt_level{self.level}"
-        target_pa = f"(({self.memory}__pt_level{self.level+1}__phys  >> 12) << 10) | 0x1"
+        target_pa = f"(({self.memory}__pt_level{self.level+1}{suffix} >> 12) << 10) | 0x1"
         li_action = LiAction(step_id=ctx.new_value_id(), immediate=target_pa)
         store_action = StoreAction(step_id=ctx.new_value_id(), memory=pte_non_leaf, value=li_action.step_id, op="sd")
         return [li_action, store_action]

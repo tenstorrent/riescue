@@ -7,10 +7,13 @@
 
 script_dir=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 container_run=$script_dir/container-run
-build_cmd="make -j 20 BOOST_LIB_DIR=/usr/lib64/ BOOST_INC=/usr/include/boost/ STATIC_LINK=0 SOFT_FLOAT=1"
+make_cmd="make -j 20 BOOST_LIB_DIR=/usr/lib64/ BOOST_INC=/usr/include/boost/ STATIC_LINK=0 SOFT_FLOAT=1"
+# whisper needs C++20 library support (e.g. std::views::split) not in the default GCC 11
+gcc_enable=/opt/rh/gcc-toolset-12/enable
+build_cmd=(bash -c "[ ! -f $gcc_enable ] || source $gcc_enable; $make_cmd")
 
 whisper_remote="https://github.com/tenstorrent/whisper.git"
-whisper_sha="c3021797c1c53c3cd55794e7dd02905762ef01d0"
+whisper_sha="1aedcca9f6b8e89a5a4ba71fb2059592d2b28747"
 
 set -e
 set -o pipefail
@@ -25,10 +28,10 @@ if [ -d "whisper" ]; then
 
     if ! [ -x "$(command -v singularity)" ] || [ "$NO_SINGULARITY" ]; then
         echo "Building whisper directly"
-        $build_cmd
+        "${build_cmd[@]}"
     else
         echo "Building whisper in container"
-        $container_run $build_cmd
+        $container_run "${build_cmd[@]}"
     fi
 
     mv build-Linux/whisper whisper || echo "whisper not found in build-Linux"
@@ -59,7 +62,7 @@ else
     git fetch --depth 1 origin "$whisper_sha" &&
     git checkout FETCH_HEAD
 
-    $build_cmd
+    "${build_cmd[@]}"
     mv build-Linux/whisper whisper
 
     cp whisper /usr/bin/whisper

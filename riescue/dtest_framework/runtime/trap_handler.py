@@ -10,14 +10,24 @@ Notes:
 """
 
 from enum import IntFlag
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import riescue.lib.enums as RV
+from riescue.dtest_framework.config.featmanager import bare_vs_over_gstage
 from riescue.dtest_framework.runtime.assembly_generator import AssemblyGenerator
 from riescue.dtest_framework.runtime.macros import CHECK_EXCP_FIELD_IGNORE
 from riescue.dtest_framework.trap_context import MACHINE_CTX, SUPERVISOR_CTX
 from riescue.dtest_framework.parser import ParsedCsrAccess
 from riescue.dtest_framework.pool import Pool
+
+
+class AplicFile(NamedTuple):
+    "An IMSIC interrupt file a trap handler dispatches: claimed via topei, routed through ``__<prefix><name>_isr``."
+
+    file: str  # m, s, or v (guest)
+    name: str
+    topei: str
+    cause: RV.RiscvInterruptCause
 
 
 class InterruptServiceRoutine:
@@ -139,6 +149,7 @@ class InterruptHandler:
         self.deleg_virtualized = deleg_virtualized
         self.sstc_supported = sstc_supported
         self.vector_count = xlen.value - 1
+        self.xlen = xlen
 
         self.vector_table: dict[int, InterruptServiceRoutine] = {}  # Maps vector_num -> ISR
         self.label_prefix = label_prefix
@@ -534,6 +545,8 @@ class InterruptHandler:
                     # re-fire forever. Without Sstc in hw the csrc clears mip.STIP (M mode only).
                     body.append("    li t0, 0xffffffff")
                     body.append("    csrw stimecmp, t0")
+                    if self.xlen == RV.Xlen.XLEN32:
+                        body.append("    csrw stimecmph, x0")
                 if self.deleg_virtualized and self.is_virtualized:
                     # In VS mode, this may come from hvip instead of vstimecmp
                     body.extend(self._clear_hvip_via_machine_ecall(f"(1<<VSTI)"))
@@ -568,6 +581,8 @@ class InterruptHandler:
                 if self.sstc_supported:
                     body.append("    li t0, 0xffffffff")
                     body.append("    csrw vstimecmp, t0")
+                    if self.xlen == RV.Xlen.XLEN32:
+                        body.append("    csrw vstimecmph, x0")
             elif interrupt_enum is RV.RiscvInterruptCause.VSSI:
                 # hvip[2] is the VSSI source. sip[2] is read-only with VTI=1
                 # and raises Virtual Instruction from VS mode — clear hvip directly.
@@ -983,8 +998,10 @@ class TrapHandler(AssemblyGenerator):
                 # Touches t0, t1 and t2 only, and spills nothing -- see the method docstring.
                 csrr t0, {self.tinst}
                 beqz t0, {prefix}xtinst_done             # zero is a legal value for every cause
+                .if XLEN == 64
                 srli t1, t0, 32
                 bnez t1, {prefix}xtinst_fail    # nonzero above bit 31; every defined value is 32 bits
+                .endif
 
                 # Cause permission/direction bits, looked up once instead of rebuilt per test.
                 csrr t1, {self.xcause}
@@ -1267,6 +1284,7 @@ class TrapHandler(AssemblyGenerator):
             is_virtualized=(self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED),
             deleg_virtualized=deleg_virtualized,
             sstc_supported=self.featmgr.is_feature_supported("sstc"),
+            xlen=self.featmgr.xlen,
         )
 
         self.env = self.featmgr.env
@@ -1276,6 +1294,7 @@ class TrapHandler(AssemblyGenerator):
         # accesses need to use physical addresses (PA equates).
         # S-mode runs with translation, so uses virtual addresses (VA equates).
         self.bare = self.deleg_mode == RV.RiscvPrivileges.MACHINE
+        self.aplic_files = self._aplic_files() if self.pool.aia.enabled else []
 
         self.xcause = "scause"
         self.xepc = "sepc"
@@ -1345,6 +1364,31 @@ class TrapHandler(AssemblyGenerator):
         """
         return code
 
+    def _aplic_files(self) -> list[AplicFile]:
+        """
+        IMSIC interrupt files whose external interrupts this handler takes, per the static delegation.
+        The handler's own file uses the ``aplic_isr`` names; the M handler adds ``aplic_s_isr`` for the S file
+        when SEI isn't delegated.
+        """
+        mei, sei = RV.RiscvInterruptCause.MEI, RV.RiscvInterruptCause.SEI
+        sei_delegated = bool(self.featmgr.mideleg >> sei.value & 1)
+        if self.deleg_mode_str == "m":
+            files = [AplicFile("m", "aplic", "mtopei", mei)]
+            if RV.RiscvPrivileges.SUPER in self.featmgr.supported_priv_modes and not sei_delegated:
+                files.append(AplicFile("s", "aplic_s", "stopei", sei))
+            return files
+        if self.deleg_mode_str == "s" and self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
+            # VS handler: a VSEI delegated to VS arrives as SEI, and stopei at V=1 claims the VGEIN guest file
+            vsei_delegated = bool(self.featmgr.hideleg >> RV.RiscvInterruptCause.VSEI.value & 1)
+            return [AplicFile("v", "aplic", "stopei", sei)] if vsei_delegated else []
+        # HS handler, or the S handler of a non-virtualized test
+        return [AplicFile("s", "aplic", "stopei", sei)] if sei_delegated else []
+
+    @property
+    def aplic_isr_tables(self) -> dict[str, str]:
+        "Interrupt file -> pointer equate (``_pa`` suffixed for M-mode use) of the per-EIID ISR table this handler dispatches from"
+        return {f.file: f"{self.label_prefix}{f.name}_isr_table_ptr" for f in self.aplic_files}
+
     def generate(self) -> str:
         self.register_equate(self.panic_cause, "11")
 
@@ -1361,7 +1405,7 @@ class TrapHandler(AssemblyGenerator):
         for interrupts in self.pool.parsed_vectored_interrupts:
             self.interrupt_handler.register_vector(interrupts.index, interrupts.label, indirect=True)
 
-        # Ensure indirect slot for vectors used by ;#custom_handler (Voyager2 per-generator handlers)
+        # Ensure indirect slot for vectors used by ;#custom_handler (per-generator handlers)
         vectored_labels = {vi.index: vi.label for vi in self.pool.parsed_vectored_interrupts}
         for ch in self.pool.parsed_custom_handlers:
             if ch.vector_num not in self.interrupt_handler.vector_table or not self.interrupt_handler.vector_table[ch.vector_num].indirect:
@@ -1410,6 +1454,7 @@ class TrapHandler(AssemblyGenerator):
         code = f"""
         .section .{section_name}, "ax"
         {custom_macros}
+        {self.dispatch_restore_macro()}
         {self.interrupt_handler.generate(custom_vectors=custom_vectors)}
         {override_handlers}
         {excp_override_handlers}
@@ -1483,7 +1528,7 @@ class TrapHandler(AssemblyGenerator):
             bne t2, t1, {self.label_prefix}skip_assert_disable_triggers   # past last implemented
 
             csrr t4, tdata1
-            srli t5, t4, 60                              # t5 = tdata1[63:60] = trigger type
+            srli t5, t4, XLEN-4                             # t5 = tdata1[63:60] = trigger type
             li t3, 0                                     # default: unknown type, mask = 0 (no-op)
 
             li t6, 6                                     # mcontrol6
@@ -1522,23 +1567,26 @@ class TrapHandler(AssemblyGenerator):
 
         code += "\n" + self.kernel_panic(name=self.trap_panic_label)
 
-        if self.pool.init_aplic_interrupts:
+        if self.pool.aia.enabled:
             # Register .os_data pointer cells + equates so trap-handler code can reach
             # these .data-resident tables via ``li reg, <equate>; ld reg, 0(reg)``.
             # Direct ``la`` would emit R_RISCV_PCREL_HI20, which can't span the >2GiB
             # gap between .runtime/.runtime_s and .data in high-VA paged layouts.
             self.pool.add_interrupt_handler_pointer(f"{self.label_prefix}isr_table_ptr", f"__{self.label_prefix}isr_table")
-            self.pool.add_interrupt_handler_pointer(f"{self.label_prefix}aplic_isr_table_ptr", f"__{self.label_prefix}aplic_isr_table")
+            for f in self.aplic_files:
+                self.pool.add_interrupt_handler_pointer(f"{self.label_prefix}{f.name}_isr_table_ptr", f"__{self.label_prefix}{f.name}_isr_table")
 
             # Populate the direct-mode dispatch table with the same per-cause handlers
             # used by the HW-vectored interrupt_vector_table. Without this, SET_DIRECT_INTERRUPTS
             # tests trap into the unified handler, find isr_table[cause] = 0 for any non-APLIC
-            # cause (SSI/STI/MTI/SEI/etc.), and hit ``beqz t1, test_failed``. Slot 11 (MEI) is
-            # special-cased to aplic_isr so APLIC sources still get claimed via mtopei.
+            # cause (SSI/STI/MTI/SEI/etc.), and hit ``beqz t1, test_failed``. The external interrupt
+            # of each IMSIC file this handler takes is special-cased to that file's APLIC dispatcher,
+            # which claims it via xtopei.
+            aplic_dispatch = {f.cause.value: f"__{self.label_prefix}{f.name}_isr" for f in self.aplic_files}
             isr_table_entries = []
             for i in range(64):
-                if i == RV.RiscvInterruptCause.MEI.value:
-                    label = f"__{self.label_prefix}aplic_isr"
+                if i in aplic_dispatch:
+                    label = aplic_dispatch[i]
                 elif i in self.interrupt_handler.vector_table:
                     isr = self.interrupt_handler.vector_table[i]
                     label = isr.jump_table_label if isr.indirect else isr.label
@@ -1548,13 +1596,13 @@ class TrapHandler(AssemblyGenerator):
             isr_table_body = "\n".join(isr_table_entries)
 
             # Populate every slot of aplic_isr_table with the default per-eid handler
-            # so an MEI delivered for any eid (without an explicit __set_aplic_isr
+            # so an external interrupt delivered for any eid (without an explicit ISR
             # registration) still routes through the check_intr helper and honors
             # OS_SETUP_CHECK_INTR — tests that just trigger an MEI and expect it to
             # be serviced no longer fall off the dispatcher's beqz to test_failed.
-            # 256 slots × 8 bytes = 2048 bytes (matches the original .zero 2048).
             aplic_default_label = f"__{self.label_prefix}aplic_default_isr"
-            aplic_isr_table_body = "\n".join(f"                    .dword {aplic_default_label}" for _ in range(256))
+            aplic_isr_slots = self.pool.aia.isr_table_slots()
+            aplic_isr_table_body = "\n".join(f"                    .dword {aplic_default_label}" for _ in range(aplic_isr_slots))
 
             # Emit the ISR tables in-place in the current section (.runtime / .runtime_s)
             # rather than switching to .data. The LD script identity-maps .runtime
@@ -1570,10 +1618,13 @@ class TrapHandler(AssemblyGenerator):
                 .size __{self.label_prefix}isr_table, 512
                 __{self.label_prefix}isr_table:
 {isr_table_body}
+            """
+            for f in self.aplic_files:
+                code += f"""
                 .balign 8
-                .size __{self.label_prefix}aplic_isr_table, 8192
-                .globl __{self.label_prefix}aplic_isr_table
-                __{self.label_prefix}aplic_isr_table:
+                .size __{self.label_prefix}{f.name}_isr_table, {aplic_isr_slots * 8}
+                .globl __{self.label_prefix}{f.name}_isr_table
+                __{self.label_prefix}{f.name}_isr_table:
 {aplic_isr_table_body}
             """
 
@@ -1596,7 +1647,7 @@ class TrapHandler(AssemblyGenerator):
         # Choose VA or PA equate depending on whether paging is active.
         # The PROLOGUE/EPILOGUE run at test-body privilege; with paging enabled the VA equate
         # produces the correct translated address; without paging VA=PA so either works.
-        use_pa = self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE
+        use_pa = self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and not bare_vs_over_gstage(self.featmgr)
         equate_suffix = "_pa" if use_pa else ""
         nl = "\n"
         macro_defs = []
@@ -1647,7 +1698,7 @@ class TrapHandler(AssemblyGenerator):
         - enters hart context (swaps tp with scratch)
         - saves all GPRs to gpr_save_area
         - sets tvec to trap_panic label. Assumes trap panic label is la-able (within 32-bits)
-        - if using c_used save all registers. This assumes the stack is loaded into sp already
+        - if save_restore_gprs is enabled, save all registers. This assumes the stack is loaded into sp already
         """
         save_context = ""
         save_context += self.variable_manager.enter_hart_context(scratch=self.scratch_reg)
@@ -1698,6 +1749,37 @@ class TrapHandler(AssemblyGenerator):
                 f"csrrw tp, {self.scratch_reg}, tp",
             ]
         )
+
+    def dispatch_restore_macro(self) -> str:
+        """Macro for exception handler overrides to undo the trap entry's use of t0/t1.
+
+        An override registered with ``FeatMgr.register_default_exception_handler`` is entered before
+        ``save_context()`` and returns with its own ``xret``, so the interrupted code's t0/t1 are only
+        in ``trap_dispatch_save`` (see :meth:`dispatch_save_prologue`). ``TRAP_RESTORE_DISPATCH_TEMPS_M``
+        (``_S`` in the supervisor handler) reloads them; invoke it as the last step before the
+        ``xret``. Expands to nothing without ``save_restore_gprs``, where t0/t1 are not stashed.
+        """
+        suffix = "M" if self.deleg_mode == RV.RiscvPrivileges.MACHINE else "S"
+        name = f"TRAP_RESTORE_DISPATCH_TEMPS_{suffix}"
+        body = ""
+        if self.featmgr.save_restore_gprs:
+            disp = self.variable_manager.get_variable("trap_dispatch_save")
+            body = "\n".join(
+                [
+                    f"    csrrw tp, {self.scratch_reg}, tp",
+                    "    " + disp.load("t0", index=0),
+                    "    " + disp.load("t1", index=1),
+                    f"    csrrw tp, {self.scratch_reg}, tp",
+                ]
+            )
+        return f"""
+.ifndef __{name}_DEFINED
+.set __{name}_DEFINED, 1
+.macro {name}
+{body}
+.endm
+.endif
+"""
 
     def restore_trap_handler(self) -> str:
         """
@@ -1820,12 +1902,35 @@ class TrapHandler(AssemblyGenerator):
         # is responsible for its own register discipline and ends with ctx.xret.
         # t0 still holds xcause from the initial read; t1 is used as a scratch for
         # the cause compare.  Non-overridden causes fall through to save_context().
+        # An override is a default handler: when OS_SETUP_CHECK_EXCP armed this trap (expected
+        # cause == xcause, and expected PC == xepc unless the PC check is skipped), fall through
+        # so check_excp resumes at the expected return label instead. An expectation left armed
+        # for another PC (e.g. the vill injection's vset that did not trap) does not claim it.
+        check_excp_expected_cause = self.variable_manager.get_variable("check_excp_expected_cause")
+        check_excp_expected_pc = self.variable_manager.get_variable("check_excp_expected_pc")
+        check_excp_skip_pc_check = self.variable_manager.get_variable("check_excp_skip_pc_check")
         excp_dispatch_body = ""
         for cause, (label, _) in self.featmgr.exception_handler_overrides.items():
             cause_delegated = bool((self.featmgr.medeleg >> cause) & 1)
             cause_mode = RV.RiscvPrivileges.SUPER if cause_delegated else RV.RiscvPrivileges.MACHINE
             if cause_mode == self.deleg_mode:
-                excp_dispatch_body += f"            li t1, {cause}\n            beq t0, t1, {label}\n"
+                miss = f"{self.label_prefix}excp_override_miss_{cause}"
+                excp_dispatch_body += f"""            li t1, {cause}
+            bne t0, t1, {miss}
+            csrr t1, {self.scratch_reg}
+            {check_excp_expected_cause.load(dest_reg='t1', base_reg='t1')}
+            bne t0, t1, {label}
+            csrr t1, {self.scratch_reg}
+            {check_excp_skip_pc_check.load(dest_reg='t1', base_reg='t1')}
+            bnez t1, {miss}
+            csrr t1, {self.scratch_reg}
+            {check_excp_expected_pc.load(dest_reg='t1', base_reg='t1')}
+            csrr t0, {self.xepc}
+            xor t1, t1, t0
+            csrr t0, {self.xcause}  # restore xcause for the handler / original path
+            bnez t1, {label}
+            {miss}:
+"""
 
         # Only emit the comment block when at least one override is registered for
         # this privilege level, so the generated asm stays clean otherwise.
@@ -1840,14 +1945,30 @@ class TrapHandler(AssemblyGenerator):
         # Installed exception-handler dispatch runs first at exception_path; its fall-through is the original path.
         ih_dispatch = self.installed_excp_handler_dispatch()
 
-        if self.pool.init_aplic_interrupts:
+        if self.pool.aia.enabled:
             # APLIC path: xcause is read BEFORE save_context() so the exception-override
             # dispatch can run with no registers spilled (same contract as non-APLIC).
             # Interrupt handlers save context at their own entry and re-read xcause there.
             # HS handler uses "stopei" (not "hstopei" — that CSR doesn't exist in the AIA spec)
-            topei_prefix = "s" if self.deleg_mode_str == "hs" else self.deleg_mode_str
-            topei = f"{topei_prefix}topei"
             equate_suffix = "_pa" if self.bare else ""
+            aplic_dispatchers = "".join(
+                f"""
+                __{self.label_prefix}{f.name}_isr:
+                    li t1, {self.label_prefix}{f.name}_isr_table_ptr{equate_suffix}
+                    ld t1, 0(t1)
+                    csrrw t0, {f.topei}, zero
+                    srli t0, t0, 16
+                    slli t0, t0, 3
+                    add t1, t1, t0
+                    ld t0, 0(t1)
+                    # Same {self.tvec} restore as above — the per-eiid handler xrets directly.
+                    la t1, {self.trap_entry_label}
+                    csrw {self.tvec}, t1
+                    beqz t0, test_failed
+                    jr t0
+"""
+                for f in self.aplic_files
+            )
             ret = f"""
             {self.trap_handler_label}:
             {self.dispatch_save_prologue()}
@@ -1860,9 +1981,9 @@ class TrapHandler(AssemblyGenerator):
                 {self.interrupt_handler_label}:
                 {self.save_context()}
                 csrr t0, {self.xcause}
-                bclri t0, t0, 63
+                bclri t0, t0, XLEN-1
 
-                .equ _INTERRUPT_EXCEPTION_MASK, 0x7fffffffffffffff
+                .equ _INTERRUPT_EXCEPTION_MASK, (1 << (XLEN-1)) - 1
                 li t1, _INTERRUPT_EXCEPTION_MASK
                 and t0, t0, t1
                 li t1, {self.label_prefix}isr_table_ptr{equate_suffix}
@@ -1893,20 +2014,7 @@ class TrapHandler(AssemblyGenerator):
 
                 j {self.trap_exit_label}
 
-                __{self.label_prefix}aplic_isr:
-                    li t1, {self.label_prefix}aplic_isr_table_ptr{equate_suffix}
-                    ld t1, 0(t1)
-                    csrrw t0, {topei}, zero
-                    srli t0, t0, 16
-                    slli t0, t0, 3
-                    add t1, t1, t0
-                    ld t0, 0(t1)
-                    # Same {self.tvec} restore as above — the per-eiid handler xrets directly.
-                    la t1, {self.trap_entry_label}
-                    csrw {self.tvec}, t1
-                    beqz t0, test_failed
-                    jr t0
-
+{aplic_dispatchers}
                 # Default per-eid ISR for APLIC external interrupts. Used to populate
                 # every aplic_isr_table slot at static-init time so a "trigger MEI and
                 # expect it to be serviced" test (OS_SETUP_CHECK_INTR pattern) works
@@ -1914,10 +2022,10 @@ class TrapHandler(AssemblyGenerator):
                 # The source was already claim-and-cleared by ``csrrw t0, mtopei, zero``
                 # in the dispatcher above, so this handler just routes through the
                 # check_intr helper (which honors OS_SETUP_CHECK_INTR by redirecting
-                # xepc to the stored return PC) and xrets.
+                # xepc to the stored return PC) and returns through trap_exit.
                 __{self.label_prefix}aplic_default_isr:
                     jal t2, {self.interrupt_handler.check_intr_helper_label}
-                    {self.xret}
+                    ret
 
             {self.label_prefix}exception_path:
 {ih_dispatch}{excp_dispatch}            {self.save_context()}
@@ -2221,6 +2329,9 @@ class TrapHandler(AssemblyGenerator):
             if self.deleg_mode == RV.RiscvPrivileges.SUPER:
                 gva_csr = "hstatus"
                 gva_bit = 6
+            elif self.xlen == RV.Xlen.XLEN32:
+                gva_csr = "mstatush"
+                gva_bit = 6
             else:
                 gva_csr = "mstatus"
                 gva_bit = 38
@@ -2262,11 +2373,15 @@ class TrapHandler(AssemblyGenerator):
                 mprv_sum_mask = "(1 << 17) | (1 << 18)"  # MPRV | SUM
             else:
                 mprv_sum_mask = "(1 << 18)"  # SUM only
+            # Use lhu (2-byte load) instead of lwu (4-byte load) to avoid crossing
+            # a page boundary when mepc is at offset 0xffe. We only need the lower
+            # 2 bits to determine if the instruction is compressed (16-bit) or
+            # standard (32-bit), so reading 2 bytes is sufficient.
             load_faulting_instr = f"""
                 csrr t3, {self.xstatus}
                 li t4, {mprv_sum_mask}
                 csrs {self.xstatus}, t4
-                lwu t1, 0(t0)
+                lhu t1, 0(t0)
                 csrw {self.xstatus}, t3
             """
             code += f"""

@@ -3,7 +3,6 @@
 
 from typing import Tuple, Any
 
-import riescue.lib.enums as RV
 from riescue.dtest_framework.lib.routines import Routines
 from riescue.dtest_framework.runtime.assembly_generator import AssemblyGenerator
 from riescue.dtest_framework.runtime.schedulers.scheduler import Scheduler
@@ -179,24 +178,6 @@ class ParallelScheduler(Scheduler):
             code += f"hart_{hart}_held_lock:\n"
             code += ".dword 0x0\n"
 
-        return code
-
-    def execute_test(self) -> str:
-        """
-        Logic responsible for executing a test.
-        Executes test loaded into t1
-        """
-        code = ""
-
-        if self.test_priv == RV.RiscvPrivileges.MACHINE:
-            code += "jr t1\n"
-        else:
-            # For user mode use sret to jump to test
-            code += self.switch_test_privilege(
-                from_priv=RV.RiscvPrivileges.SUPER,
-                to_priv=self.test_priv,
-                jump_register="t1",
-            )
         return code
 
     def scheduler_finished(self) -> str:

@@ -375,7 +375,7 @@ The ``page_maps`` parameter in ``page_mapping`` directives allows you to specify
 **Default Page Maps:**
 
 - ``map_os``: Operating system page map (default for all pages)
-- ``map_hyp``: Hypervisor page map (used in virtualized environments)
+- ``map_hyp``: Default G-stage map (virtualized tests). It is walked through hgatp and cannot be named in ``page_maps``.
 
 **Custom Page Maps:**
 
@@ -407,11 +407,12 @@ You can define custom page maps for specialized testing scenarios:
 
 .. code-block:: asm
 
-    # Guest OS pages
-    ;#page_mapping(lin_name=guest_kernel, phys_name=guest_kernel_phys, v=1, r=1, w=1, x=1, pagesize=['4kb'], page_maps=['map_os'])
+    # A second guest map with its own G-stage
+    ;#page_map(name=g1, stage=g, mode=sv48x4)
+    ;#page_map(name=guest2, gstage=g1)
 
-    # Hypervisor pages
-    ;#page_mapping(lin_name=hyp_pages, phys_name=hyp_phys, v=1, r=1, w=1, x=1, pagesize=['4kb'], page_maps=['map_hyp'])
+    # Guest OS pages, also mapped in guest2 (same VA and HPA, walked through g1 there)
+    ;#page_mapping(lin_name=guest_kernel, phys_name=guest_kernel_phys, v=1, r=1, w=1, x=1, pagesize=['4kb'], page_maps=['map_os', 'guest2'])
 
 3. **Shared Memory Testing:**
 

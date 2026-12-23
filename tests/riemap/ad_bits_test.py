@@ -81,7 +81,7 @@ class TestPtAttrsIsDeterministic(unittest.TestCase):
         for base, val in _leaf_attrs(**over).items():
             page.attrs[base] = val
             page.attrs[f"{base}_level0"] = val
-        return PTAttrs(rng=RandNum(seed=seed), featmgr=config, level=0, page=page, leaf=True).get_value()
+        return PTAttrs(level=0, page=page).get_value()
 
     def test_same_page_same_value_across_seeds(self):
         values = {self._attrs_value(seed) for seed in range(8)}

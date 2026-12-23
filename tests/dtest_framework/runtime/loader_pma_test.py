@@ -17,20 +17,38 @@ import unittest
 from typing import Optional
 
 from riescue.dtest_framework.config import FeatMgr
-from riescue.dtest_framework.lib.pma import PmaInfo, legacy_pma, no_routing_on_pma, set_legacy_pma
+from riescue.dtest_framework.lib.pma import PmaInfo
+from riescue.dtest_framework.lib.pma.attrs import AmoClass, PmaAttrs, RsrvClass
+from riescue.dtest_framework.lib.pma.entries import EntryKind
+from riescue.dtest_framework.lib.pma.tt_pmacfg import PMA_INDIRECT_SELECT_BASE, PMA_IO_CATCHALL, PMA_DRAM_CATCHALL, PMA_DRAM_CATCHALL_NO_ROUTING, TtCore, featmgr_entries
 from riescue.dtest_framework.pool import Pool
 from riescue.dtest_framework.runtime import Runtime
-from riescue.dtest_framework.runtime.loader import Loader, PMA_INDIRECT_SELECT_BASE, PMA_IO_CATCHALL, PMA_DRAM_CATCHALL, PMA_DRAM_CATCHALL_NO_ROUTING
+from riescue.dtest_framework.runtime.loader import Loader
 from riescue.lib.rand import RandNum
 
+MEMORY = PmaAttrs()
+IO = PmaAttrs.io()
+NC_MEMORY = PmaAttrs(cacheable=False, amo=AmoClass.NONE, rsrv=RsrvClass.NONE)
 
-def expected_dram_catchall() -> int:
-    """The DRAM catch-all the loader emits under the active policy: bit 8 is only written on a legacy_pma target."""
-    return PMA_DRAM_CATCHALL_NO_ROUTING if no_routing_on_pma() else PMA_DRAM_CATCHALL
+
+def build_loader(featmgr: FeatMgr, pool: Pool, core: TtCore = TtCore.CURRENT) -> Loader:
+    rng = RandNum(seed=42)
+    featmgr.pma_entries = featmgr_entries(core, featmgr, rng)
+    runtime = Runtime(rng=rng, pool=pool, featmgr=featmgr)
+    loader = runtime._modules["loader"]
+    assert isinstance(loader, Loader)
+    return loader
 
 
 def make_loader(
-    num_regions: int, num_pmas: Optional[int] = None, user_programmable: int = 0, num_carveouts: int = 0, carveouts: tuple = (), indirect_pct: Optional[int] = None, shift: int = 0
+    num_regions: int,
+    num_pmas: Optional[int] = None,
+    user_programmable: int = 0,
+    num_carveouts: int = 0,
+    carveouts: tuple = (),
+    indirect_pct: Optional[int] = None,
+    shift: int = 0,
+    core: TtCore = TtCore.CURRENT,
 ) -> Loader:
     """Build a Loader with needs_pma set and ``num_regions`` non-adjacent memory PMA regions."""
     featmgr = FeatMgr(needs_pma=True, user_programmable_pmacfg=user_programmable, shift_pma_on_load=shift)
@@ -41,25 +59,12 @@ def make_loader(
     pool = Pool()
     for i in range(num_regions):
         # Space regions 2 pages apart so consolidation cannot merge them
-        pool.pma_regions.add_region(0x8000_0000 + i * 0x2000, 0x1000, "memory")
+        pool.pma_regions.add_region(0x8000_0000 + i * 0x2000, 0x1000, MEMORY)
     # Explicit (base, size) carve-outs when placement matters, otherwise a disjoint 0x9000_0000 run
     spans = carveouts if carveouts else tuple((0x9000_0000 + j * 0x2000, 0x1000) for j in range(num_carveouts))
     for j, (base, size) in enumerate(spans):
-        pool.pma_regions.add_entry(
-            PmaInfo(
-                pma_name=f"pma_carve_{j}",
-                pma_address=base,
-                pma_size=size,
-                pma_memory_type="memory",
-                pma_cacheability="noncacheable",
-                pma_amo_type="none",
-                pma_valid=True,
-            )
-        )
-    runtime = Runtime(rng=RandNum(seed=42), pool=pool, featmgr=featmgr)
-    loader = runtime._modules["loader"]
-    assert isinstance(loader, Loader)
-    return loader
+        pool.pma_regions.add_entry(PmaInfo(pma_name=f"pma_carve_{j}", pma_address=base, pma_size=size, attrs=NC_MEMORY, kind=EntryKind.REQUESTED))
+    return build_loader(featmgr, pool, core)
 
 
 def make_random_loader(
@@ -78,21 +83,9 @@ def make_random_loader(
         featmgr.num_pmas = num_pmas
     pool = Pool()
     for i in range(num_regions):
-        pool.pma_regions.add_region(0x8000_0000 + i * 0x2000, 0x1000, "memory")
+        pool.pma_regions.add_region(0x8000_0000 + i * 0x2000, 0x1000, MEMORY)
     for j in range(num_carveouts):
-        pool.pma_regions.add_entry(
-            PmaInfo(
-                pma_name=f"pma_carve_{j}",
-                pma_address=0x9000_0000 + j * 0x2000,
-                pma_size=0x1000,
-                pma_memory_type="io",
-                pma_read=True,
-                pma_write=False,
-                pma_execute=False,
-                pma_amo_type="none",
-                pma_valid=True,
-            )
-        )
+        pool.pma_regions.add_entry(PmaInfo(pma_name=f"pma_carve_{j}", pma_address=0x9000_0000 + j * 0x2000, pma_size=0x1000, attrs=PmaAttrs.io(write=False, execute=False), kind=EntryKind.REQUESTED))
     for k in range(num_random):
         pool.pma_random_regions.append(
             PmaInfo(
@@ -100,22 +93,24 @@ def make_random_loader(
                 pma_address=0x2000_0000 + k * 0x10000,
                 pma_size=0x1000,
                 pma_mask=(1 << 20) if k in masked_indices else 0,
-                pma_memory_type="memory",
-                pma_cacheability="noncacheable",
-                pma_amo_type="none",
-                pma_valid=True,
+                attrs=NC_MEMORY,
                 pma_randomized=True,
+                kind=EntryKind.DECOY,
             )
         )
-    runtime = Runtime(rng=RandNum(seed=42), pool=pool, featmgr=featmgr)
-    loader = runtime._modules["loader"]
-    assert isinstance(loader, Loader)
-    return loader
+    return build_loader(featmgr, pool)
 
 
 def entry_indices(code: str) -> list:
     """List programmed pmacfg entry indices from the emitted comments."""
     return [int(idx) for idx in re.findall(r"# Setting up pmacfg(\d+)", code)]
+
+
+def entry_kind(code: str, index: int) -> str:
+    """Which group the entry at ``index`` was programmed from."""
+    match = re.search(rf"# Setting up pmacfg{index} (?:\(indirect[^)]*\) )?for (\w+)", code)
+    assert match is not None
+    return match.group(1)
 
 
 def invalidated_indices(code: str) -> list:
@@ -150,7 +145,7 @@ class LoaderPmaTest(unittest.TestCase):
     def test_non_randomize_capacity_includes_reserved_and_catchalls(self):
         """reserved + regions + catchalls must fit num_pmas; overflow raises instead of clobbering entries."""
         with self.assertRaises(ValueError):
-            make_loader(3, num_pmas=16, user_programmable=15).setup_pma()
+            make_loader(3, num_pmas=16, user_programmable=12).setup_pma()
         code = make_loader(3, num_pmas=16, user_programmable=11).setup_pma()
         self.assertIn("# Setting up pmacfg13 ", code)  # regions at 11..13, catchalls at 14/15
         self.assertIn("# PMA catchall pmacfg14", code)
@@ -197,29 +192,25 @@ class LoaderPmaTest(unittest.TestCase):
         self.assertIn(io_select, code)
         self.assertIn(dram_select, code)
         self.assertIn(f"li t0, 0x{PMA_IO_CATCHALL:x}", code)
-        self.assertIn(f"li t0, 0x{expected_dram_catchall():x}", code)
+        self.assertIn(f"li t0, 0x{PMA_DRAM_CATCHALL_NO_ROUTING:x}", code)
         # Catchall values match the pmacfg14/15 boot resets in whisper_config.json
         self.assertEqual(PMA_IO_CATCHALL, 0x7C00000000000007)
         self.assertEqual(PMA_DRAM_CATCHALL, 0xE0000000000001E7)
-        self.assertEqual(PMA_DRAM_CATCHALL_NO_ROUTING, 0xE0000000000000E7)  # bit 8 held at 0 off a legacy_pma target
+        self.assertEqual(PMA_DRAM_CATCHALL_NO_ROUTING, 0xE0000000000000E7)  # bit 8 held at 0 where it carries no routing
         # IO catchall (lower entry, higher priority) must be written before DRAM
         self.assertLess(code.index(io_select), code.index(dram_select))
         # Catchalls precede every programmed entry: coverage must not lapse while the band is invalidated
         self.assertLess(code.index(dram_select), code.index("# Setting up pmacfg61"))
-        # No pmamask write on the catchall entries; that flips whisper to masked-compare (see _setup_pma_catchall)
+        # No pmamask write on the catchall entries; that flips whisper to masked-compare (see catchall_code)
         catchall_block = code[code.index(io_select) : code.index("# Setting up pmacfg61")]
         self.assertNotIn("mireg2", catchall_block)
 
-    def test_dram_catchall_routing_bit_follows_legacy_pma(self):
-        """The catch-all is the one place bit 8 reaches the ISS: set only on a legacy_pma target, clear otherwise."""
-        self.addCleanup(set_legacy_pma, legacy_pma())
-
-        set_legacy_pma(True)
-        code = make_loader(1).setup_pma()
+    def test_dram_catchall_routing_bit_follows_the_core(self):
+        """The catch-all carries bit 8 only on a legacy core, where it is routing."""
+        code = make_loader(1, core=TtCore.LEGACY).setup_pma()
         self.assertIn(f"li t0, 0x{PMA_DRAM_CATCHALL:x}", code)
         self.assertNotIn(f"li t0, 0x{PMA_DRAM_CATCHALL_NO_ROUTING:x}", code)
 
-        set_legacy_pma(False)
         code = make_loader(1).setup_pma()
         self.assertIn(f"li t0, 0x{PMA_DRAM_CATCHALL_NO_ROUTING:x}", code)
         self.assertNotIn(f"li t0, 0x{PMA_DRAM_CATCHALL:x}", code)
@@ -251,25 +242,23 @@ class LoaderPmaTest(unittest.TestCase):
         self.assertNotIn("Set pmamask", code)
         self.assertNotIn("pma_rand", code)
 
-    def test_layout_carveouts_low_memmap_under_catchalls(self):
+    def test_layout_carveouts_then_memmap(self):
         """Carve-outs take the lowest entries; the memory map packs directly under the catchalls."""
         code = make_loader(3, num_carveouts=2).setup_pma()
         self.assertEqual(self.entry_indices(code), [0, 1, 59, 60, 61])
-        for i in (0, 1):
-            self.assertIn(f"# Setting up pmacfg{i} for name=pma_carve_", code)
-        for i in (59, 60, 61):
-            self.assertNotIn("name=pma_carve_", code.split(f"# Setting up pmacfg{i} ")[1].split("\n")[0])
+        self.assertEqual([entry_kind(code, i) for i in (0, 1, 59, 60, 61)], ["requested"] * 2 + ["memory_map"] * 3)
 
     def test_carveout_outranks_containing_memmap_region(self):
         """A carve-out inside a map region is legal and gets the lower (winning) entry."""
         loader = make_loader(0, carveouts=((0x8000_4000, 0x1000),))
-        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, "memory")
+        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, MEMORY)
         code = loader.setup_pma()
         self.assertEqual(self.entry_indices(code), [0, 61])
-        self.assertIn("# Setting up pmacfg0 for name=pma_carve_0", code)
+        self.assertEqual(pmacfg_coverage(pmacfg_value(code, 0)), (0x8000_4000, 0x1000))
+        self.assertEqual(entry_kind(code, 0), "requested")
 
     def test_carveout_values_are_programmed_not_zero(self):
-        """Flag off must force the encoder: the legacy path emits pmacfg=0 for pma_valid carve-outs."""
+        """A carve-out is programmed with a real pmacfg value without randomization too."""
         code = make_loader(1, num_carveouts=1).setup_pma()
         carveout_block = code.split("# Setting up pmacfg0 ")[1]
         value = re.search(r"li t0, (0x[0-9a-f]+)", carveout_block)
@@ -277,18 +266,18 @@ class LoaderPmaTest(unittest.TestCase):
         self.assertNotEqual(int(value.group(1), 16), 0, "carve-out must be programmed with a real pmacfg value")
 
     def test_map_region_encodes_its_declared_size(self):
-        """The legacy msb+1 encoder doubled a pow2 map region, running the io window into real DRAM"""
+        """A doubled pow2 map region would run the io window into real DRAM"""
         loader = make_loader(0)
-        loader.pool.pma_regions.add_region(0x0, 0x8000_0000, "io")
-        loader.pool.pma_regions.add_region(0x8000_0000, 0xF_FFFF_8000_0000, "memory")
+        loader.pool.pma_regions.add_region(0x0, 0x8000_0000, IO)
+        loader.pool.pma_regions.add_region(0x8000_0000, 0xF_FFFF_8000_0000, MEMORY)
         code = loader.setup_pma()
         self.assertEqual(entry_indices(code), [60, 61])
         base, size = pmacfg_coverage(pmacfg_value(code, 60))
         self.assertEqual((base, size), (0x0, 0x8000_0000), "io map region must encode the size it declares")
         self.assertFalse(base <= 0x8000_0000 < base + size, "a doubled io window shadows the bottom of DRAM")
 
-    def test_band_between_groups_invalidated(self):
-        """Entries between the carve-outs and the memory map are cleared so boot 14/15 stop shadowing."""
+    def test_unused_entries_invalidated(self):
+        """Entries above the programmed ones are cleared so boot 14/15 stop shadowing."""
         code = make_loader(2, num_carveouts=1).setup_pma()
         # carve-out at 0, memory map at 60/61 -> invalidate exactly [1, 60)
         self.assertEqual(invalidated_indices(code), list(range(1, 60)))
@@ -299,6 +288,7 @@ class LoaderPmaTest(unittest.TestCase):
         """user_programmable_pmacfg entries are neither programmed nor invalidated."""
         code = make_loader(2, user_programmable=4, num_carveouts=1).setup_pma()
         self.assertEqual(self.entry_indices(code)[0], 4)
+        self.assertEqual(self.entry_indices(code), [4, 60, 61])
         self.assertEqual(invalidated_indices(code), list(range(5, 60)))
         for i in range(4):
             self.assertNotIn(f"csrw 0x{0x7E0 + i:x}, ", code)
@@ -306,7 +296,7 @@ class LoaderPmaTest(unittest.TestCase):
     def test_partial_straddle_raises(self):
         """A carve-out half inside a map region has no priority resolution; reject it."""
         loader = make_loader(0, carveouts=((0x7FFF_F000, 0x2000),))
-        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, "memory")
+        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, MEMORY)
         with self.assertRaises(ValueError) as ctx:
             loader.setup_pma()
         self.assertIn("partially overlaps", str(ctx.exception))
@@ -315,7 +305,7 @@ class LoaderPmaTest(unittest.TestCase):
     def test_disjoint_carveout_accepted(self):
         """A carve-out outside every map region is fine (the case that escapes the check by address)."""
         loader = make_loader(0, carveouts=((0xC7C9_46EE_8A000, 0x1000),))
-        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, "memory")
+        loader.pool.pma_regions.add_region(0x8000_0000, 0x10_0000, MEMORY)
         code = loader.setup_pma()
         self.assertEqual(self.entry_indices(code), [0, 61])
 
@@ -352,7 +342,7 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
         code = make_random_loader(num_regions=2, num_random=2, num_carveouts=1, user_programmable=4).setup_pma()
         self.assertEqual(min(self.entry_indices(code)), 4)
         self.assertIn("# Setting up pmacfg4 ", code)
-        self.assertIn("pma_carve_0", code[code.index("# Setting up pmacfg4 ") : code.index("# Setting up pmacfg5 ")])
+        self.assertEqual(entry_kind(code, 4), "requested")
 
     def test_reserved_zeroing_after_catchalls(self):
         """Reserved entries are zeroed only after the 62/63 catchalls exist, so coverage never lapses."""
@@ -363,19 +353,16 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
         self.assertIn("csrw 0x7ef, x0", code)
 
     def test_layout_carveouts_then_decoys_then_memmap(self):
-        """Emission order: carve-outs, randomized decoys, memory-map regions."""
+        """Carve-outs, then randomized decoys from the best entry; the memory-map regions at the worst end."""
         code = make_random_loader(num_regions=2, num_random=2, num_carveouts=1).setup_pma()
-        positions = {name: code.index(name) for name in ("pma_carve_0", "pma_rand_0", "pma_rand_1")}
-        memmap_pos = code.index("# Setting up pmacfg3 ")
-        self.assertLess(positions["pma_carve_0"], positions["pma_rand_0"])
-        self.assertLess(positions["pma_rand_1"], memmap_pos)
+        self.assertEqual(self.entry_indices(code), [0, 1, 2, 60, 61])
+        self.assertEqual([entry_kind(code, i) for i in (0, 1, 2, 60, 61)], ["requested", "decoy", "decoy", "memory_map", "memory_map"])
 
     def test_carveout_values_forced_nonzero(self):
-        """pma_valid=True carve-outs must emit real pmacfg values (force bypasses the legacy quirk)."""
+        """Carve-outs must emit real pmacfg values."""
         code = make_random_loader(num_regions=0, num_random=0, num_carveouts=1).setup_pma()
-        match = re.search(r"pma_carve_0[^\n]*\n\s+li t0, (0x[0-9a-f]+)", code)
-        assert match is not None, "carve-out pmacfg write not found"
-        self.assertNotEqual(int(match.group(1), 16), 0)
+        self.assertEqual(entry_kind(code, 0), "requested")
+        self.assertEqual(pmacfg_coverage(pmacfg_value(code, 0)), (0x9000_0000, 0x1000))
 
     def test_masked_decoy_emits_pmamask_after_pmacfg(self):
         """Masked decoys program pmamask with the mask value, strictly after the pmacfg write."""
@@ -401,9 +388,9 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
     def test_unused_entries_invalidated_up_to_62(self):
         """Reserved [0, 4) and unused [used, 62) are invalidated (killing boot 14/15 shadows); 62/63 are not."""
         code = make_random_loader(num_regions=2, num_random=2, user_programmable=4).setup_pma()
-        used = 4 + 2 + 2
         invalidated = sorted(int(i) for i in re.findall(r"# Invalidate pmacfg(\d+)", code))
-        self.assertEqual(invalidated, list(range(0, 4)) + list(range(used, 62)))
+        # decoys at 4/5, memory map at 60/61
+        self.assertEqual(invalidated, list(range(0, 4)) + list(range(6, 60)))
         # 62/63 hold the catchalls; they must be rewritten, never invalidated
         self.assertNotIn(62, invalidated)
         self.assertNotIn(63, invalidated)
@@ -414,7 +401,7 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
     def test_randomized_entries_below_16_direct_catchalls_indirect(self):
         """Entries below 16 use direct CSRs; catchalls go indirect at 62/63 like the legacy path."""
         code = make_random_loader(num_regions=2, num_random=2, user_programmable=8).setup_pma()
-        self.assertEqual(sorted(self.entry_indices(code)), [8, 9, 10, 11])
+        self.assertEqual(sorted(self.entry_indices(code)), [8, 9, 60, 61])
         self.assertIn("csrw 0x7e8, t0", code)
         self.assertIn(f"li t1, 0x{PMA_INDIRECT_SELECT_BASE + 62:x}", code)
         self.assertIn(f"li t1, 0x{PMA_INDIRECT_SELECT_BASE + 63:x}", code)
@@ -424,19 +411,18 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
 
     def test_entries_spill_into_indirect(self):
         """Regions past entry 15 are programmed indirectly via miselect/mireg in randomize mode."""
-        code = make_random_loader(num_regions=2, num_random=2, user_programmable=14).setup_pma()
-        self.assertEqual(sorted(self.entry_indices(code)), [14, 15, 16, 17])
+        code = make_random_loader(num_regions=2, num_random=2, user_programmable=15).setup_pma()
+        self.assertEqual(sorted(self.entry_indices(code)), [15, 16, 60, 61])
         self.assertIn("# Setting up pmacfg16 (indirect", code)
         self.assertIn("li t1, 0x8000000000000010", code)
-        self.assertIn("li t1, 0x8000000000000011", code)
+        self.assertIn("li t1, 0x800000000000003c", code)
 
     def test_capacity_error_with_breakdown(self):
         """Overflow raises with the full breakdown in the message; decoys never count (they truncate)."""
         with self.assertRaises(ValueError) as ctx:
             make_random_loader(num_regions=16, num_random=8, user_programmable=47).setup_pma()
-        self.assertIn("user_programmable=47", str(ctx.exception))
         self.assertIn("memory_map=16", str(ctx.exception))
-        self.assertIn("> 64 PMA entries", str(ctx.exception))
+        self.assertIn("> 15 programmable PMA entries", str(ctx.exception))
 
     def test_decoys_truncated_to_budget(self):
         """Decoys beyond the 64-entry budget are dropped (with a warning), not fatal."""
@@ -444,8 +430,7 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
         with self.assertLogs("riescue.dtest_framework.runtime.loader", level="WARNING"):
             code = loader.setup_pma()
         # essential = 56 reserved + 2 memmap + 2 catchalls = 60 -> budget 4 decoys
-        self.assertIn("pma_rand_3", code)
-        self.assertNotIn("pma_rand_4", code)
+        self.assertEqual(code.count(" for decoy "), 4)
         # Pool list is trimmed in step so addrgen exclusion matches what was actually programmed
         self.assertEqual(len(loader.pool.pma_random_regions), 4)
 
@@ -458,7 +443,7 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
         self.assertIn("csrw 0x7ee, t0", code)  # direct catchall write, no miselect
         self.assertNotIn(f"li t1, 0x{PMA_INDIRECT_SELECT_BASE + 14:x}", code)
         invalidated = sorted(int(i) for i in re.findall(r"# Invalidate pmacfg(\d+)", code))
-        self.assertEqual(invalidated, list(range(2, 14)))  # used=2 regions, up to catchall_base=14
+        self.assertEqual(invalidated, list(range(1, 13)))  # decoy at 0, memory map at 13, catchalls at 14/15
 
     def test_user_programmable_above_capacity_raises(self):
         """Reserved entries that leave no room for regions plus catchalls must raise."""
@@ -469,7 +454,7 @@ class LoaderPmaRandomizationTest(unittest.TestCase):
         """Catchalls at 62/63 are written before any lower entry changes so coverage never lapses."""
         code = make_random_loader(num_regions=1, num_random=1).setup_pma()
         self.assertLess(code.index("# PMA catchall pmacfg62"), code.index("# Setting up pmacfg0 "))
-        self.assertLess(code.index(f"li t0, 0x{expected_dram_catchall():x}"), code.index("# Invalidate pmacfg"))
+        self.assertLess(code.index(f"li t0, 0x{PMA_DRAM_CATCHALL_NO_ROUTING:x}"), code.index("# Invalidate pmacfg"))
 
     def test_randomize_catchalls_never_write_pmamask(self):
         """An explicit mireg2 write collapses whisper's 2^56 DRAM catchall to page 0; skip it."""
@@ -532,13 +517,13 @@ class LoaderPmaShiftTest(unittest.TestCase):
 
     def test_sources_overwritten_or_invalidated(self):
         """True move: after copying, the low source entries are reprogrammed or zeroed."""
-        code = make_loader(1, num_carveouts=1, shift=2).setup_pma()
-        self.assertIn("# Setting up pmacfg0 for name=pma_carve_0", code)  # carve-out overwrites entry 0
-        self.assertIn("# Invalidate pmacfg1", code)  # the band zeroes entry 1
-        self.assertLess(code.index("# Move bootrom pmacfg1"), code.index("# Invalidate pmacfg1"))
+        code = make_loader(0, num_carveouts=1, shift=2).setup_pma()
+        self.assertEqual(entry_indices(code), [0])  # carve-out overwrites entry 0
+        self.assertIn("# Invalidate pmacfg1\n", code)  # entry 1 is zeroed
+        self.assertLess(code.index("# Move bootrom pmacfg1"), code.index("# Invalidate pmacfg1\n"))
 
-    def test_memmap_packs_under_moved_block(self):
-        """Flag off: memory-map regions pack under the moved block, not under the catchalls."""
+    def test_invalidation_stops_at_moved_block(self):
+        """Flag off: the entries between the memory map and the moved block are cleared; the moved block is not."""
         code = make_loader(3, shift=2).setup_pma()
         self.assertEqual(entry_indices(code), [57, 58, 59])
         self.assertEqual(invalidated_indices(code), list(range(0, 57)))
@@ -547,7 +532,7 @@ class LoaderPmaShiftTest(unittest.TestCase):
         """Randomize: the invalidation band stops at the moved block; moved entries are never zeroed."""
         code = make_random_loader(num_regions=2, num_random=2, shift=3).setup_pma()
         invalidated = sorted(invalidated_indices(code))
-        self.assertEqual(invalidated, list(range(4, 59)))
+        self.assertEqual(invalidated, list(range(2, 57)))  # decoys at 0/1, memory map at 57/58
         for dest in (59, 60, 61):
             self.assertNotIn(dest, invalidated)
         self.assertIn("# PMA catchall pmacfg62", code)
@@ -561,8 +546,7 @@ class LoaderPmaShiftTest(unittest.TestCase):
         """The moved block consumes real entries: regions + 2 catchalls + shift must fit num_pmas."""
         with self.assertRaises(ValueError) as ctx:
             make_loader(13, num_pmas=16, shift=2).setup_pma()
-        self.assertIn("shift=2", str(ctx.exception))
-        self.assertIn("> 16 PMA entries", str(ctx.exception))
+        self.assertIn("> 12 programmable PMA entries", str(ctx.exception))
 
     def test_sources_above_15_read_indirectly(self):
         """Shift counts reaching past the direct CSR window read the bootrom entries via miselect/mireg."""
@@ -579,7 +563,7 @@ class LoaderPmaShiftTest(unittest.TestCase):
         self.assertIn("# PMA catchall pmacfg62", code)
 
     def test_shift_zero_byte_identical(self):
-        """shift=0 (the default) emits exactly the legacy code, with or without randomization."""
+        """shift=0 is the default, with or without randomization."""
         self.assertEqual(make_loader(3, num_carveouts=1).setup_pma(), make_loader(3, num_carveouts=1, shift=0).setup_pma())
         self.assertEqual(make_random_loader(num_regions=2, num_random=2).setup_pma(), make_random_loader(num_regions=2, num_random=2, shift=0).setup_pma())
 

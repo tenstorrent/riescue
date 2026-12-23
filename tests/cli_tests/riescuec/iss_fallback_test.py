@@ -212,7 +212,6 @@ class TestTpArgsAdapterOptionalIss:
 
     def _make_minimal_args(self):
         ns = argparse.Namespace()
-        ns.isa = "rv64imf"
         ns.test_plan_name = "test"
         ns.cpuconfig = None
         ns.whisper_path = None

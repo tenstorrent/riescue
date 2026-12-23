@@ -120,7 +120,7 @@ class StoreAction(Action):
         return None
 
     def _recurse_pick_instruction(self, ctx: LoweringContext, constraints: dict[str, Any], access_size_instr: Optional[str]) -> Instruction:
-        instruction_choices = ctx.instruction_catalog.filter(**constraints)
+        instruction_choices = ctx.pick_candidates(**constraints)
         selected_instruction = ctx.rng.choice(instruction_choices)
         if access_size_instr is not None:
             instruction_choices = [i for i in instruction_choices if i.name.endswith(access_size_instr)]

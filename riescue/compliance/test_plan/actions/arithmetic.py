@@ -74,7 +74,11 @@ class ArithmeticAction(Action):
         elif len(inputs) == 2:
             input0 = inputs[0]
             input1 = inputs[1]
-            if isinstance(input0, int) and isinstance(input1, int):
+            if input0 == 0 and input1 == 0:
+                # Both register operands are x0, e.g. hfence.gvma x0, x0
+                src1 = "zero"
+                src2 = "zero"
+            elif isinstance(input0, int) and isinstance(input1, int):
                 raise ValueError(f"Arithmetic action {step} has two immediate operands {inputs}")
             elif isinstance(input0, int):
                 if input0 == 0:
@@ -168,7 +172,7 @@ class ArithmeticAction(Action):
 
         # if no op is provided, pick a random instruction
         if not instruction:
-            instruction_choices = ctx.instruction_catalog.filter(**constraints)
+            instruction_choices = ctx.pick_candidates(**constraints)
             instruction = ctx.rng.choice(instruction_choices)
 
         # Set input registers with temps; set immediate

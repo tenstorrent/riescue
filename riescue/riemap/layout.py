@@ -4,18 +4,25 @@
 """Symbolic page-table topology planning.
 
 This module contains no allocator or walker state.  It derives the
-intermediate page-table nodes a resolved set of source addresses requires, so the
-builder can turn those nodes into allocation demands before emitting any PTE.
+intermediate page-table nodes a set of placed source addresses requires, so the
+frame planner (:mod:`riescue.riemap.frames`) can turn those nodes into placement
+decisions before any PTE is emitted.
+
+A :class:`TopologyPlan` grows one mapping at a time (:meth:`TopologyPlan.insert`) and
+records every change in its :class:`~riescue.riemap.journal.Journal`, so a search can
+insert the mappings of a tentative placement and undo them when the placement fails.
 """
 
+import functools
+import heapq
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
-import riescue.lib.common as common
 import riescue.lib.enums as RV
 from riescue.riemap import resolve
 from riescue.riemap.errors import ConstraintConflict, FailureKind, FailureParticipant, FailurePhase, FailureSite
+from riescue.riemap.journal import APPEND, RESTORE, Journal
 from riescue.riemap.request import Mapping, Page, Space, Stage
 
 
@@ -26,14 +33,6 @@ class NodeKey:
     space: Space
     level: int
     prefix: int
-
-
-@dataclass
-class FrameDemand:
-    """Every mapping whose walk reaches one intermediate node."""
-
-    key: NodeKey
-    mappings: List[Mapping]
 
 
 class IntentProvenance(Enum):
@@ -47,10 +46,10 @@ class IntentProvenance(Enum):
     def conditional(self) -> bool:
         """Whether an explicit declaration may supersede this intent."""
 
-        return self in {
-            IntentProvenance.SYNTHETIC_FRAME,
-            IntentProvenance.SYNTHETIC_LEAF_TARGET,
-        }
+        return self is not _EXPLICIT
+
+
+_EXPLICIT = IntentProvenance.EXPLICIT
 
 
 @dataclass(frozen=True)
@@ -90,8 +89,8 @@ class LeafContract:
     """Everything that must agree for two declarations to share one leaf PTE.
 
     ``target`` and ``pagesize`` decide whether two claims describe the same leaf, and
-    :func:`plan_topology` derives them itself. The remaining fields are only compared when
-    a caller supplies contracts explicitly, and they must describe *effective* PTE state:
+    :meth:`TopologyPlan.insert` derives them itself. The remaining fields are only compared
+    when a caller supplies contracts explicitly, and they must describe *effective* PTE state:
     two declarations may spell the same leaf differently (one stating a default the other
     omits), so filling ``attrs`` from raw declared attrs would reject a legal alias.
     """
@@ -173,10 +172,17 @@ class SlotKey:
 
 @dataclass
 class LeafClaim:
-    """Resolved leaf intent for one or more equivalent declarations."""
+    """Resolved leaf intent for one or more equivalent declarations.
+
+    The claim is explicit when any of its declarations is, whichever came first."""
 
     mappings: List[Mapping]
     intent: LeafIntent
+    merged_provenance: Optional[IntentProvenance] = None
+
+    def restore(self, merged_provenance: Optional[IntentProvenance], _unused: None) -> None:
+        """Undo a merge's change to the joint provenance."""
+        self.merged_provenance = merged_provenance
 
     @property
     def target(self) -> Optional[int]:
@@ -196,7 +202,7 @@ class LeafClaim:
 
     @property
     def provenance(self) -> IntentProvenance:
-        return self.intent.provenance
+        return self.merged_provenance or self.intent.provenance
 
 
 @dataclass
@@ -208,9 +214,29 @@ class PointerClaim:
     level: int
     identity: bool
     provenance: IntentProvenance = IntentProvenance.EXPLICIT
+    #: The node the child table is, shared by every walk through it.
+    key: Optional[NodeKey] = None
+
+    def restore(self, identity: bool, provenance: IntentProvenance) -> None:
+        """Undo a merge's change to the joint identity and provenance."""
+        self.identity = identity
+        self.provenance = provenance
+
+    def join(self, mapping: Mapping, identity: bool, provenance: IntentProvenance, log: Optional[list]) -> None:
+        """Add ``mapping``, a sharer of the same child table, recording the change in ``log``."""
+        if log is not None:
+            log.extend((RESTORE, self, self.identity, self.provenance, APPEND, self.mappings, 1, None))
+        self.mappings.append(mapping)
+        self.identity = self.identity and identity
+        if not provenance.conditional:
+            self.provenance = provenance
 
 
 SlotClaim = Union[LeafClaim, PointerClaim]
+
+
+def _leaf_intent(claim: Optional[SlotClaim]) -> Optional[LeafIntent]:
+    return claim.intent if isinstance(claim, LeafClaim) else None
 
 
 def _source_address(space: Space, address: int) -> int:
@@ -228,19 +254,53 @@ def _source_address(space: Space, address: int) -> int:
     return address
 
 
+@dataclass(frozen=True)
+class InsertEvents:
+    """What one :meth:`TopologyPlan.insert` did to the plan's node demands."""
+
+    #: Node of every pointer PTE the inserted mapping's walk passes, top first.
+    path: Tuple[NodeKey, ...] = ()
+    #: Mappings this insert suppressed, the inserted one included when it lost.
+    suppressed: Tuple[Mapping, ...] = ()
+    #: Mappings this insert un-suppressed: the conditional leaf they lost to lost too.
+    restored: Tuple[Mapping, ...] = ()
+
+
 @dataclass
 class TopologyPlan:
-    """Complete logical PTE occupancy before any table is emitted."""
+    """Complete logical PTE occupancy before any table is emitted.
+
+    Before :meth:`finalize`, suppressed mappings still sit in the slots they claimed;
+    only the finalized plan describes what is emitted.
+
+    A mapping is suppressed while it has lost any slot. A loss to an explicit claim is
+    final; a conditional pointer's loss to a conditional leaf covering it lasts only as
+    long as that leaf does, and when the leaf loses the pointer is merged back. The
+    finalized plan therefore does not depend on the order mappings are inserted in.
+    """
 
     roots: Dict[Space, RootKey] = field(default_factory=dict)
     slots: Dict[SlotKey, SlotClaim] = field(default_factory=dict)
-    tables: Dict[LogicalTable, List[Mapping]] = field(default_factory=dict)
     suppressed_mappings: set[Mapping] = field(default_factory=set)
     intents: Dict[Mapping, LeafIntent] = field(default_factory=dict)
     required_translations: Dict[
         Space,
         Dict[int, Optional[int]],
     ] = field(default_factory=dict)
+    #: The first declaration of each planned source Page and its leaf contract.
+    seen_sources: Dict[Page, Tuple[Mapping, LeafContract]] = field(default_factory=dict, repr=False, compare=False)
+    #: Per suppressed mapping, a mapping of each claim it lost a slot to, one per loss.
+    suppressed_by: Dict[Mapping, Tuple[Mapping, ...]] = field(default_factory=dict, repr=False, compare=False)
+    #: The slots each leaf intent was placed in, possibly since replaced.
+    leaf_slots: Dict[LeafIntent, List[SlotKey]] = field(default_factory=dict, repr=False, compare=False)
+    #: Per conditional leaf intent, the conditional pointers it displaced: their slot,
+    #: claim, and the leaf mapping their loss names.
+    covered: Dict[LeafIntent, List[Tuple[SlotKey, PointerClaim, Mapping]]] = field(default_factory=dict, repr=False, compare=False)
+    journal: Journal = field(default_factory=Journal, repr=False, compare=False)
+    #: Of the running insert: each mapping whose suppression changed, with whether it was
+    #: suppressed before, and the displaced pointers to merge back.
+    _flips: Dict[Mapping, bool] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _restores: List[Tuple[SlotKey, PointerClaim]] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def reachable_mappings(self) -> set[Mapping]:
         """Mappings whose leaf is reachable from a planned root."""
@@ -266,36 +326,6 @@ class TopologyPlan:
                 walk(LogicalTable(space, top, 0))
         return reachable
 
-    def frame_demands(self) -> List[FrameDemand]:
-        """Every child-table frame required by the accepted pointer slots."""
-
-        grouped: Dict[NodeKey, List[Mapping]] = {}
-        space_order = {space: index for index, space in enumerate(self.roots)}
-        for claim in self.slots.values():
-            if not isinstance(claim, PointerClaim):
-                continue
-            key = NodeKey(
-                space=claim.child.space,
-                level=claim.level,
-                prefix=claim.child.prefix,
-            )
-            grouped.setdefault(key, []).extend(claim.mappings)
-        ordered = sorted(
-            grouped,
-            key=lambda key: (
-                space_order.get(key.space, len(space_order)),
-                key.level,
-                key.prefix,
-            ),
-        )
-        return [
-            FrameDemand(
-                key=key,
-                mappings=list(dict.fromkeys(grouped[key])),
-            )
-            for key in ordered
-        ]
-
     def prune_orphan_pointers(self) -> None:
         """Drop pointer paths whose conditional leaves were suppressed."""
 
@@ -306,6 +336,13 @@ class TopologyPlan:
                 return
             for key in doomed:
                 del self.slots[key]
+
+    def finalize(self) -> "TopologyPlan":
+        """Prune suppressed mappings once every mapping is inserted; returns the plan.
+
+        Pruning is not journaled, so nothing may be undone past it."""
+        self.prune_suppressed_mappings()
+        return self
 
     def prune_suppressed_mappings(self) -> None:
         """Remove suppressed declarations from every descendant slot."""
@@ -337,63 +374,139 @@ class TopologyPlan:
         return True
 
     def uncovered_required_addresses(self) -> Dict[Space, set[int]]:
-        """Required structural addresses not translated by any surviving leaf."""
+        """Required structural addresses not translated by any surviving leaf.
+
+        Before :meth:`finalize`, a leaf all of whose declarations are suppressed does
+        not survive."""
 
         uncovered: Dict[Space, set[int]] = {}
+        suppressed = self.suppressed_mappings
         for space, translations in self.required_translations.items():
-            claims = [claim for claim in self.slots.values() if isinstance(claim, LeafClaim) and claim.intent.span.space is space]
-            missing = {
-                address
-                for address, expected_target in translations.items()
-                if not any(
-                    claim.intent.span.start <= address < claim.intent.span.end
-                    and claim.target is not None
-                    and (expected_target is None or claim.target + (address - claim.intent.span.start) == expected_target)
-                    for claim in claims
-                )
-            }
+            claims = sorted(
+                (
+                    claim
+                    for claim in self.slots.values()
+                    if isinstance(claim, LeafClaim) and claim.intent.span.space is space and not (suppressed and all(mapping in suppressed for mapping in claim.mappings))
+                ),
+                key=lambda claim: claim.intent.span.start,
+            )
+            # Sweep the addresses in order, keeping the claims whose span covers the
+            # current address on a heap keyed by span end.
+            active: List[Tuple[int, int, LeafClaim]] = []
+            next_claim = 0
+            missing = set()
+            for address in sorted(translations):
+                while next_claim < len(claims) and claims[next_claim].intent.span.start <= address:
+                    claim = claims[next_claim]
+                    heapq.heappush(active, (claim.intent.span.end, next_claim, claim))
+                    next_claim += 1
+                while active and active[0][0] <= address:
+                    heapq.heappop(active)
+                expected_target = translations[address]
+                if not any(claim.target is not None and (expected_target is None or claim.target + (address - claim.intent.span.start) == expected_target) for _end, _order, claim in active):
+                    missing.add(address)
             if missing:
                 uncovered[space] = missing
         return uncovered
 
-    def validate_required_coverage(self) -> None:
-        """Raise when explicit-declaration suppression made a frame unreachable."""
+    def require(self, space: Space, address: int, target: Optional[int]) -> None:
+        """Require a surviving leaf to translate ``address`` in ``space`` to ``target``
+        (to anything when None)."""
+        translations = self.required_translations.get(space)
+        if translations is None:
+            self.journal.set(self.required_translations, space, {address: target})
+        else:
+            self.journal.set(translations, address, target)
 
-        uncovered = self.uncovered_required_addresses()
-        if not uncovered:
-            return
-        details = ", ".join(f"{space!r}: {[hex(value) for value in sorted(values)]}" for space, values in uncovered.items())
-        implicated = [mapping for mapping in self.suppressed_mappings if mapping.src.space in uncovered]
-        raise TopologyConflict(
-            f"required structural addresses are not translated: {details}",
-            mappings=implicated,
-            retriable=any(self.intents.get(mapping) is not None and self.intents[mapping].provenance.conditional for mapping in implicated)
-            or any(mapping.src.addr.exact is None and mapping.src.addr.relation is None for mapping in implicated),
-            kind=FailureKind.REQUIRED_TRANSLATION,
-            summary="Page-table frames required by a translation walk became unreachable.",
-            reason="Resolving another declaration suppressed every leaf that could translate the listed structural addresses.",
-            context={"uncovered": details},
-            hints=("Separate the conflicting address spans or provide explicit translations for the listed page-table frames.",),
-        )
-
-    @staticmethod
-    def _provenance(claim: SlotClaim) -> IntentProvenance:
-        return claim.provenance
+    def contradicting_leaf(self, space: Space, address: int) -> Optional[LeafClaim]:
+        """The explicit leaf ``address``'s walk ends at, when it translates ``address``
+        other than ``required_translations`` requires. No later insert displaces it."""
+        expected = self.required_translations.get(space, {}).get(address)
+        address = _source_address(space, address)
+        table = LogicalTable(space, RV.RiscvPagingModes.max_levels(space.paging_mode) - 1, 0)
+        for _level, lo, index_mask, _prefix_mask in _walk_levels(space.paging_mode):
+            claim = self.slots.get(SlotKey(table, (address >> lo) & index_mask))
+            if isinstance(claim, PointerClaim):
+                table = claim.child
+                continue
+            if claim is None or claim.provenance.conditional or expected is None:
+                return None
+            if claim.target is not None and claim.target + (address - claim.intent.span.start) == expected:
+                return None
+            return claim
+        return None
 
     @staticmethod
     def _is_movable(claim: SlotClaim) -> bool:
         return any(mapping.src.addr.exact is None and mapping.src.addr.relation is None for mapping in claim.mappings)
 
-    def _suppress(self, claim: SlotClaim) -> None:
-        """Remove every slot contributed by one conditional intent."""
-
-        self.suppressed_mappings.update(claim.mappings)
+    def _set_slot(self, key: SlotKey, claim: SlotClaim) -> None:
+        if self.slots.get(key) is claim:
+            return
+        journal = self.journal
+        journal.set(self.slots, key, claim)
         if isinstance(claim, LeafClaim):
-            doomed = [key for key, existing in self.slots.items() if isinstance(existing, LeafClaim) and existing.intent is claim.intent]
+            placed = self.leaf_slots.get(claim.intent)
+            if placed is None:
+                journal.set(self.leaf_slots, claim.intent, [key])
+            else:
+                journal.append(placed, key)
+
+    def _lose(self, mappings: Iterable[Mapping], winner: Mapping) -> None:
+        """Record that ``mappings`` lost a slot to the claim of ``winner``."""
+        journal = self.journal
+        for mapping in mappings:
+            winners = self.suppressed_by.get(mapping, ())
+            journal.set(self.suppressed_by, mapping, (*winners, winner))
+            if not winners:
+                journal.add(self.suppressed_mappings, mapping)
+                self._flips.setdefault(mapping, False)
+
+    def _regain(self, mappings: Iterable[Mapping], winner: Mapping) -> None:
+        """Withdraw one loss of each of ``mappings`` to ``winner``'s claim."""
+        journal = self.journal
+        for mapping in mappings:
+            winners = list(self.suppressed_by[mapping])
+            winners.remove(winner)
+            if winners:
+                journal.set(self.suppressed_by, mapping, tuple(winners))
+                continue
+            journal.delete(self.suppressed_by, mapping)
+            journal.discard(self.suppressed_mappings, mapping)
+            self._flips.setdefault(mapping, True)
+
+    def _suppress(self, key: SlotKey, claim: SlotClaim, winner: SlotClaim) -> None:
+        """Remove every slot contributed by one conditional intent, which lost to
+        ``winner``; ``key`` is the slot ``claim`` was merged at, which holds it if it is a
+        placed pointer. The pointers a lost leaf displaced are merged back."""
+
+        self._lose(claim.mappings, winner.mappings[0])
+        slots = self.slots
+        journal = self.journal
+        if isinstance(claim, LeafClaim):
+            intent = claim.intent
+            doomed = [placed for placed in dict.fromkeys(self.leaf_slots.get(intent, ())) if _leaf_intent(slots.get(placed)) is intent]
+            victims = self.covered.get(intent)
+            if victims is not None:
+                journal.delete(self.covered, intent)
+                for slot, pointer, leaf in victims:
+                    self._regain(pointer.mappings, leaf)
+                    self._restores.append((slot, pointer))
         else:
-            doomed = [key for key, existing in self.slots.items() if existing is claim]
+            doomed = [key] if slots.get(key) is claim else []
         for doomed_key in doomed:
-            del self.slots[doomed_key]
+            journal.delete(slots, doomed_key)
+
+    def _cover(self, key: SlotKey, leaf: LeafClaim, pointer: PointerClaim) -> None:
+        """Let conditional ``leaf`` displace the conditional ``pointer`` it covers at ``key``."""
+        journal = self.journal
+        self._lose(pointer.mappings, leaf.mappings[0])
+        victims = self.covered.get(leaf.intent)
+        if victims is None:
+            journal.set(self.covered, leaf.intent, [(key, pointer, leaf.mappings[0])])
+        else:
+            journal.append(victims, (key, pointer, leaf.mappings[0]))
+        self._set_slot(key, leaf)
 
     def _prefer_explicit(
         self,
@@ -406,15 +519,15 @@ class TopologyPlan:
         Returns true when precedence completely handled the merge.
         """
 
-        prior_conditional = self._provenance(prior).conditional
-        claim_conditional = self._provenance(claim).conditional
+        prior_conditional = prior.provenance.conditional
+        claim_conditional = claim.provenance.conditional
         if prior_conditional == claim_conditional:
             return False
         if prior_conditional:
-            self._suppress(prior)
-            self.slots[key] = claim
+            self._suppress(key, prior, claim)
+            self._set_slot(key, claim)
         else:
-            self._suppress(claim)
+            self._suppress(key, claim, prior)
         return True
 
     def _conflict(
@@ -468,11 +581,16 @@ class TopologyPlan:
     def merge_slot(self, key: SlotKey, claim: SlotClaim) -> None:
         prior = self.slots.get(key)
         if prior is None:
-            self.slots[key] = claim
+            self._set_slot(key, claim)
             return
+        log = self.journal.log
         if isinstance(prior, LeafClaim) and isinstance(claim, LeafClaim):
             if prior.intent.span == claim.intent.span and prior.intent.contract == claim.intent.contract:
+                if log is not None:
+                    log.extend((RESTORE, prior, prior.merged_provenance, None, APPEND, prior.mappings, len(claim.mappings), None))
                 prior.mappings.extend(claim.mappings)
+                if prior.provenance.conditional and not claim.provenance.conditional:
+                    prior.merged_provenance = claim.provenance
                 return
             if self._prefer_explicit(key, prior, claim):
                 return
@@ -491,6 +609,8 @@ class TopologyPlan:
             PointerClaim,
         ):
             if prior.child == claim.child:
+                if log is not None:
+                    log.extend((RESTORE, prior, prior.identity, prior.provenance, APPEND, prior.mappings, len(claim.mappings), None))
                 prior.mappings.extend(claim.mappings)
                 prior.identity = prior.identity and claim.identity
                 if not claim.provenance.conditional:
@@ -520,8 +640,7 @@ class TopologyPlan:
                 leaf,
                 pointer,
             ):
-                self.suppressed_mappings.update(pointer.mappings)
-                self.slots[key] = leaf
+                self._cover(key, leaf, pointer)
                 return
             raise self._conflict(
                 f"leaf/pointer conflict in {key.table.space!r} " f"level-{key.table.level} slot 0x{key.index:x}: " f"{prior!r} vs {claim!r}",
@@ -538,46 +657,29 @@ class TopologyPlan:
             )
         raise AssertionError("unhandled topology claim combination")
 
+    def insert(
+        self,
+        mapping: Mapping,
+        address: int,
+        target: Optional[int],
+        provenance: IntentProvenance = IntentProvenance.EXPLICIT,
+        contract: Optional[LeafContract] = None,
+    ) -> InsertEvents:
+        """Merge every walk slot of ``mapping``, its source at ``address`` and its
+        destination at ``target`` (None while unplaced), into the plan.
 
-def plan_topology(
-    mappings: Iterable[Mapping],
-    addresses: Dict[Page, int],
-    target_addresses: Optional[Dict[Page, int]] = None,
-    *,
-    provenance: Optional[Dict[Mapping, IntentProvenance]] = None,
-    contracts: Optional[Dict[Mapping, LeafContract]] = None,
-    required_addresses: Optional[Dict[Space, Iterable[int]]] = None,
-    required_translations: Optional[Dict[Space, Dict[int, Optional[int]]]] = None,
-) -> TopologyPlan:
-    """Build exact logical table/slot occupancy for resolved mappings."""
+        A repeated source Page installs one leaf, so its repeats must agree on that leaf
+        and add nothing. Without ``contract`` only the destination and pagesize are
+        compared; attribute agreement belongs to the layers that can see effective PTE
+        state. Raises :class:`TopologyConflict` part way through, so a caller that keeps
+        the plan after a failed insert must undo to a journal mark taken before it.
+        """
 
-    targets = target_addresses or addresses
-    plan = TopologyPlan()
-    if required_addresses is not None:
-        plan.required_translations = {space: {value: value for value in values} for space, values in required_addresses.items()}
-    if required_translations is not None:
-        for space, translations in required_translations.items():
-            plan.required_translations.setdefault(
-                space,
-                {},
-            ).update(translations)
-    # A repeated source Page installs one leaf, so its repeats must agree on that leaf.
-    # Without caller-supplied contracts this only compares destination and pagesize;
-    # attribute agreement belongs to the layers that can see effective PTE state.
-    seen_sources: Dict[Page, Tuple[Mapping, LeafContract]] = {}
-    for mapping in mappings:
         src = mapping.src
-        if src not in addresses:
-            continue
-        contract = (
-            contracts[mapping]
-            if contracts is not None and mapping in contracts
-            else LeafContract(
-                target=targets.get(mapping.dst),
-                pagesize=src.pagesize,
-            )
-        )
-        prior = seen_sources.get(src)
+        if contract is None:
+            contract = LeafContract(target=target, pagesize=src.pagesize)
+        journal = self.journal
+        prior = self.seen_sources.get(src)
         if prior is not None:
             prior_mapping, prior_contract = prior
             if prior_contract.target != contract.target:
@@ -600,60 +702,86 @@ def plan_topology(
                     context={"first_contract": prior_contract, "second_contract": contract},
                     hints=("Make the duplicate declarations identical, or use separate source Page objects.",),
                 )
-            continue
-        seen_sources[src] = (mapping, contract)
-        mode = src.space.paging_mode
+            return InsertEvents()
+        journal.set(self.seen_sources, src, (mapping, contract))
+        space = src.space
+        mode = space.paging_mode
         levels = RV.RiscvPagingModes.max_levels(mode)
         if mode == RV.RiscvPagingModes.DISABLE or levels == 0:
-            continue
-        plan.roots.setdefault(src.space, RootKey(src.space))
-        address = _source_address(src.space, addresses[src])
+            return InsertEvents()
+        if space not in self.roots:
+            journal.set(self.roots, space, RootKey(space))
+        address = _source_address(space, address)
         top = levels - 1
-        top_hi = RV.RiscvPagingModes.index_bits(mode, top)[0]
         leaf = RV.RiscvPageSizes.pt_leaf_level(src.pagesize)
-        intent_provenance = provenance.get(mapping, IntentProvenance.EXPLICIT) if provenance is not None else IntentProvenance.EXPLICIT
-        span = LeafSpan.from_address(
-            src.space,
-            address,
-            src.pagesize,
-        )
-        intent = LeafIntent(
-            mapping=mapping,
-            span=span,
-            contract=contract,
-            provenance=intent_provenance,
-        )
-        plan.intents[mapping] = intent
-        for level in range(top, leaf - 1, -1):
-            hi, lo = RV.RiscvPagingModes.index_bits(mode, level)
-            prefix_lo = hi + 1
-            table_prefix = common.bits(address, top_hi, prefix_lo) if prefix_lo <= top_hi else 0
-            table = LogicalTable(src.space, level, table_prefix)
-            plan.tables.setdefault(table, []).append(mapping)
-            slot = SlotKey(table, common.bits(address, hi, lo))
-            if level == leaf:
-                slot_indices = range(slot.index & ~0xF, (slot.index & ~0xF) + 16) if src.pagesize == RV.RiscvPageSizes.S64KB else (slot.index,)
-                for slot_index in slot_indices:
-                    plan.merge_slot(
-                        SlotKey(table, slot_index),
-                        LeafClaim(
-                            mappings=[mapping],
-                            intent=intent,
-                        ),
-                    )
-                continue
-            child_lo = RV.RiscvPagingModes.index_bits(mode, level)[1]
-            child_prefix = common.bits(address, top_hi, child_lo)
-            child = LogicalTable(src.space, level - 1, child_prefix)
-            plan.merge_slot(
-                slot,
-                PointerClaim(
-                    mappings=[mapping],
-                    child=child,
-                    level=level,
-                    identity=targets.get(mapping.dst) == address,
-                    provenance=intent_provenance,
-                ),
+        intent = LeafIntent(mapping=mapping, span=LeafSpan.from_address(space, address, src.pagesize), contract=contract, provenance=provenance)
+        journal.set(self.intents, mapping, intent)
+        if leaf > top:
+            return InsertEvents()
+        identity = target == address
+        slots = self.slots
+        path: List[NodeKey] = []
+        flips = self._flips = {}
+        restores = self._restores = []
+        try:
+            table = LogicalTable(space, top, 0)
+            for level, lo, index_mask, prefix_mask in _walk_levels(mode):
+                slot = SlotKey(table, (address >> lo) & index_mask)
+                if level == leaf:
+                    slot_indices = range(slot.index & ~0xF, (slot.index & ~0xF) + 16) if src.pagesize == RV.RiscvPageSizes.S64KB else (slot.index,)
+                    for slot_index in slot_indices:
+                        self.merge_slot(SlotKey(table, slot_index), LeafClaim(mappings=[mapping], intent=intent))
+                    break
+                child_prefix = (address >> lo) & prefix_mask
+                prior_claim = slots.get(slot)
+                if isinstance(prior_claim, PointerClaim):
+                    child = prior_claim.child
+                    if child.prefix == child_prefix and child.level == level - 1 and child.space is space:
+                        # merge_slot's same-child merge, without building the claim.
+                        prior_claim.join(mapping, identity, provenance, journal.log)
+                        path.append(prior_claim.key or NodeKey(space, level, child_prefix))
+                        table = child
+                        continue
+                child = LogicalTable(space, level - 1, child_prefix)
+                key = NodeKey(space, level, child_prefix)
+                path.append(key)
+                self.merge_slot(slot, PointerClaim(mappings=[mapping], child=child, level=level, identity=identity, provenance=provenance, key=key))
+                table = child
+            while restores:
+                self.merge_slot(*restores.pop(0))
+            suppressed = self.suppressed_mappings
+            return InsertEvents(
+                tuple(path),
+                tuple(flipped for flipped, was in flips.items() if not was and flipped in suppressed),
+                tuple(flipped for flipped, was in flips.items() if was and flipped not in suppressed),
             )
-    plan.prune_suppressed_mappings()
-    return plan
+        finally:
+            self._flips = {}
+            self._restores = []
+
+
+def node_path(space: Space, address: int, pagesize: RV.RiscvPageSizes) -> Tuple[NodeKey, ...]:
+    """The pointer nodes, top first, that a ``pagesize`` source of ``space`` at ``address``
+    walks through: the path :meth:`TopologyPlan.insert` gives its mapping."""
+    mode = space.paging_mode
+    if mode == RV.RiscvPagingModes.DISABLE:
+        return ()
+    address = _source_address(space, address)
+    leaf = RV.RiscvPageSizes.pt_leaf_level(pagesize)
+    return tuple(NodeKey(space, level, (address >> lo) & prefix_mask) for level, lo, _index_mask, prefix_mask in _walk_levels(mode) if level > leaf)
+
+
+@functools.lru_cache(maxsize=None)
+def _walk_levels(mode: RV.RiscvPagingModes) -> Tuple[Tuple[int, int, int, int], ...]:
+    """Per level, top first: ``(level, slot shift, slot mask, child-prefix mask)``."""
+
+    levels = RV.RiscvPagingModes.max_levels(mode)
+    top_hi = RV.RiscvPagingModes.index_bits(mode, levels - 1)[0]
+    walk = []
+    for level in range(levels - 1, -1, -1):
+        hi, lo = RV.RiscvPagingModes.index_bits(mode, level)
+        # A child's table prefix is its parent's child prefix only for contiguous fields.
+        if level + 1 < levels and hi + 1 != RV.RiscvPagingModes.index_bits(mode, level + 1)[1]:
+            raise AssertionError(f"{mode} index fields are not contiguous")
+        walk.append((level, lo, (1 << (hi - lo + 1)) - 1, (1 << (top_hi - lo + 1)) - 1))
+    return tuple(walk)

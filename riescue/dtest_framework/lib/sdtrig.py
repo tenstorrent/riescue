@@ -11,6 +11,8 @@ types per RISC-V Debug Spec.
 from enum import Enum
 from typing import Sequence
 
+from riescue.lib.enums import Xlen
+
 # Trigger type encodings (tdata1[63:60])
 TDATA1_TYPE_MCONTROL6 = 6
 TDATA1_TYPE_ICOUNT = 3
@@ -110,6 +112,10 @@ class TriggerMatch(Enum):
             raise ValueError(f"Unknown trigger match: {s!r}. Valid: {list(_map)}")
 
 
+# Trigger types --set_trigger can arm (--set_trigger_types); execute is opt-in, see SET_TRIGGER_DEFAULT_TYPES
+SET_TRIGGER_TYPES = ("execute", "load", "store", "load_store", "icount")
+SET_TRIGGER_DEFAULT_TYPES = ("load", "store", "load_store", "icount")
+
 # Valid privilege mode tokens
 _VALID_MODES = {"m", "s", "u", "vs", "vu"}
 _ALL_MODES = ("m", "s", "u", "vs", "vu")
@@ -124,6 +130,15 @@ _DEFAULT_PRIV_MODE = ("m", "s", "u", "vs", "vu")
 #   slot  8    mask 0x...07ffffc7  icount (only slot with the 14-bit count field at [23:10])
 EXEC_TRIGGER_SLOTS = range(0, 4)
 LOAD_STORE_TRIGGER_SLOTS = range(4, 8)
+
+# Testbench-provided trigger points (runtime/tb_trigger_points.py): offset of the per-hart blocks inside the cpuconfig's
+# mmap.io.trickbox when it gives no trigger_points_offset. trickbox 0x9000000 + 0x70000 = rv_tester's trigger-point window
+# (+trigger_points_addr default, 32 KiB). The older store_dm_rand block at +0x80500 is a different layout.
+DEFAULT_TRIGGER_POINTS_OFFSET = 0x70000
+#: Bytes between two harts' blocks (rv_tester +trigger_points_stride default); hart block = base + mhartid * stride
+DEFAULT_TRIGGER_POINTS_STRIDE = 0x200
+#: One hart's block: header doubleword + 12 points (4 PCs, 4 loads, 4 stores) of 3 doublewords (VA, tag, PA)
+TRIGGER_POINTS_BLOCK_BYTES = 8 + 3 * 4 * 24
 ICOUNT_TRIGGER_SLOTS = range(8, 9)
 
 _SLOT_CAPABILITY: dict = {
@@ -203,31 +218,39 @@ def build_tdata1_mcontrol6(
     chain: int = 0,
     match: TriggerMatch = TriggerMatch.EQUAL,
     priv_mode: Sequence[str] = _DEFAULT_PRIV_MODE,
+    xlen: Xlen = Xlen.XLEN64,
+    dmode: int = 0,
 ) -> int:
     """
     Build tdata1 value for mcontrol6 trigger.
 
-    Whisper implements mcontrol6 (type=6) using the same bit layout as the
-    older mcontrol (type=2), so we follow that layout here:
+    mcontrol6 (type=6) layout of the RISC-V Debug Spec 1.0 (shown for XLEN=64; type and dmode sit
+    at the top bits of an XLEN-bit tdata1):
 
-      [63:60] type=6, [59] dmode, [24] vs, [23] vu, [21] select,
-      [18:16] size, [15:12] action, [11] chain, [10:7] match,
-      [6] m, [4] s, [3] u, [2] execute, [1] store, [0] load
+      [63:60] type=6, [59] dmode, [26] uncertain, [25] hit1, [24] vs, [23] vu, [22] hit0,
+      [21] select, [18:16] size, [15:12] action, [11] chain, [10:7] match,
+      [6] m, [5] uncertainen, [4] s, [3] u, [2] execute, [1] store, [0] load
+
+    This function writes hit0/hit1, select, uncertain and uncertainen as 0. The hart sets hit0 when
+    the trigger matches; a handler finds the trigger that fired by reading it back.
 
     :param trigger_type: TriggerType.EXECUTE, LOAD, STORE, or LOAD_STORE
     :param action: TriggerAction enum value
-    :param size: Access size 1, 2, 4, or 8 bytes
+    :param size: Access size 1, 2, 4, or 8 bytes, or 0 for any size. Implementations may hard-wire the field to 0.
     :param chain: 0 or 1
     :param match: TriggerMatch enum value
     :param priv_mode: privilege modes in which the trigger is active, e.g. ["m", "s", "u"].
                       Use ["any"] to enable all modes.
-    :returns: 64-bit tdata1 value
+    :param xlen: tdata1 width; type/dmode sit at the top bits
+    :param dmode: Debug-mode bit [59]. Only writable from debug mode; a write from M-mode is ignored.
+    :returns: XLEN-bit tdata1 value
     """
     bits = modes_to_priv_bits(priv_mode)
 
     # type[63:60] = 6
-    val = TDATA1_TYPE_MCONTROL6 << 60
-    # dmode[59] = 0
+    val = TDATA1_TYPE_MCONTROL6 << (xlen - 4)
+    # dmode[59]
+    val |= (dmode & 1) << (xlen - 5)
     # action[15:12]
     val |= (_encode_action(action) & 0xF) << 12
     # size[18:16]
@@ -253,7 +276,7 @@ def build_tdata1_mcontrol6(
         val |= (1 << 0) | (1 << 1)
     else:
         raise ValueError(f"Unsupported trigger_type for mcontrol6: {trigger_type!r}")
-    return val & 0xFFFFFFFFFFFFFFFF
+    return val & ((1 << xlen) - 1)
 
 
 def build_tdata1_icount(
@@ -263,6 +286,7 @@ def build_tdata1_icount(
     pending: int = 0,
     hit: int = 0,
     dmode: int = 0,
+    xlen: Xlen = Xlen.XLEN64,
 ) -> int:
     """
     Build tdata1 value for icount trigger (type=3).
@@ -276,13 +300,14 @@ def build_tdata1_icount(
     :param pending: Pending bit — holds trigger for one extra cycle before firing
     :param hit: Hit bit [24]. Hardware sets it on a fire; software may preset it.
     :param dmode: Debug-mode bit [59]. Only writable from debug mode; a write from M-mode is ignored.
-    :returns: 64-bit tdata1 value
+    :param xlen: tdata1 width; type/dmode sit at the top bits
+    :returns: XLEN-bit tdata1 value
     """
     bits = modes_to_priv_bits(priv_mode)
 
     # type[63:60] = 3
-    val = TDATA1_TYPE_ICOUNT << 60
-    val |= (dmode & 1) << 59
+    val = TDATA1_TYPE_ICOUNT << (xlen - 4)
+    val |= (dmode & 1) << (xlen - 5)
     # vs[26], vu[25], hit[24]
     val |= bits["vs"] << 26
     val |= bits["vu"] << 25
@@ -296,12 +321,13 @@ def build_tdata1_icount(
     val |= bits["u"] << 6
     # action[5:0]
     val |= _encode_action(action) & 0x3F
-    return val & 0xFFFFFFFFFFFFFFFF
+    return val & ((1 << xlen) - 1)
 
 
 def build_tdata1_itrigger(
     action: TriggerAction = TriggerAction.BREAKPOINT,
     priv_mode: Sequence[str] = _DEFAULT_PRIV_MODE,
+    xlen: Xlen = Xlen.XLEN64,
 ) -> int:
     """
     Build tdata1 value for itrigger (interrupt trigger, type=4).
@@ -310,12 +336,13 @@ def build_tdata1_itrigger(
 
     :param action: TriggerAction enum value
     :param priv_mode: privilege modes in which the trigger is active.
-    :returns: 64-bit tdata1 value
+    :param xlen: tdata1 width; type/dmode sit at the top bits
+    :returns: XLEN-bit tdata1 value
     """
     bits = modes_to_priv_bits(priv_mode)
 
     # type[63:60] = 4
-    val = TDATA1_TYPE_ITRIGGER << 60
+    val = TDATA1_TYPE_ITRIGGER << (xlen - 4)
     # dmode[59] = 0
     # vs[12], vu[11], nmi[10] (nmi not set here)
     val |= bits["vs"] << 12
@@ -326,12 +353,13 @@ def build_tdata1_itrigger(
     val |= bits["u"] << 6
     # action[5:0]
     val |= _encode_action(action) & 0x3F
-    return val & 0xFFFFFFFFFFFFFFFF
+    return val & ((1 << xlen) - 1)
 
 
 def build_tdata1_etrigger(
     action: TriggerAction = TriggerAction.BREAKPOINT,
     priv_mode: Sequence[str] = _DEFAULT_PRIV_MODE,
+    xlen: Xlen = Xlen.XLEN64,
 ) -> int:
     """
     Build tdata1 value for etrigger (exception trigger, type=5).
@@ -340,12 +368,13 @@ def build_tdata1_etrigger(
 
     :param action: TriggerAction enum value
     :param priv_mode: privilege modes in which the trigger is active.
-    :returns: 64-bit tdata1 value
+    :param xlen: tdata1 width; type/dmode sit at the top bits
+    :returns: XLEN-bit tdata1 value
     """
     bits = modes_to_priv_bits(priv_mode)
 
     # type[63:60] = 5
-    val = TDATA1_TYPE_ETRIGGER << 60
+    val = TDATA1_TYPE_ETRIGGER << (xlen - 4)
     # dmode[59] = 0
     # vs[12], vu[11], (bit 10 reserved)
     val |= bits["vs"] << 12
@@ -356,4 +385,4 @@ def build_tdata1_etrigger(
     val |= bits["u"] << 6
     # action[5:0]
     val |= _encode_action(action) & 0x3F
-    return val & 0xFFFFFFFFFFFFFFFF
+    return val & ((1 << xlen) - 1)

@@ -19,6 +19,7 @@ Memory Layout (per-hart):
 """
 
 import logging
+from typing import Optional
 from abc import ABC, abstractmethod
 
 import riescue.lib.enums as RV
@@ -117,12 +118,28 @@ class CsrResource(CheckResource):
 class FpRegisterResource(CheckResource):
     """Folds a single floating-point register into the Fletcher checksum."""
 
-    def __init__(self, reg_num: int, has_d_extension: bool):
+    def __init__(self, reg_num: int, has_d_extension: bool, scratch_var: Optional[Variable] = None):
+        """
+        :param scratch_var: Hart-local scratch for RV32 with D, where fmv.x.d does not exist
+        """
         self._reg_num = reg_num
         self._has_d_extension = has_d_extension
+        self._scratch_var = scratch_var
 
     def generate_checksum_update_code(self) -> str:
         """Generate assembly to move FP register bits to t0 and fold into checksum."""
+        if self._scratch_var is not None:
+            return f"""
+        # Checksum FP register: f{self._reg_num}
+        {self._scratch_var.load_immediate('t2')}
+        addi t2, t2, 7
+        andi t2, t2, -8
+        fsd f{self._reg_num}, 0(t2)
+        lw t0, 0(t2)
+        {self._fletcher_update()}
+        lw t0, 4(t2)
+        {self._fletcher_update()}
+        """
         move_instr = "fmv.x.d" if self._has_d_extension else "fmv.x.w"
         return f"""
         # Checksum FP register: f{self._reg_num}
@@ -134,17 +151,19 @@ class FpRegisterResource(CheckResource):
 class VectorRegisterResource(CheckResource):
     """Folds a single vector register into the Fletcher checksum via scratch memory."""
 
-    def __init__(self, reg_num: int, vlen_bytes: int, scratch_var: Variable):
+    def __init__(self, reg_num: int, vlen_bytes: int, scratch_var: Variable, xlen: RV.Xlen = RV.Xlen.XLEN64):
         """
         Initialize vector register resource.
 
         :param reg_num: Vector register number (0-31)
         :param vlen_bytes: Size of each vector register in bytes (from vlenb CSR)
         :param scratch_var: Hart-local scratch variable for memory-based access
+        :param xlen: Chunk width folded per load
         """
         self._reg_num = reg_num
         self._vlen_bytes = vlen_bytes
         self._scratch_var = scratch_var
+        self._xlen = xlen
 
     def generate_checksum_update_code(self) -> str:
         """
@@ -153,12 +172,13 @@ class VectorRegisterResource(CheckResource):
 
         Uses vs1r.v to store without modifying vtype, then loads 8-byte chunks.
         """
-        num_chunks = self._vlen_bytes // 8
+        chunk_bytes = self._xlen // 8
+        load = "ld" if self._xlen == RV.Xlen.XLEN64 else "lw"
 
         chunk_code = ""
-        for i in range(num_chunks):
+        for i in range(self._vlen_bytes // chunk_bytes):
             chunk_code += f"""
-            ld t0, {i * 8}(t2)
+            {load} t0, {i * chunk_bytes}(t2)
             {self._fletcher_update()}"""
 
         return f"""
@@ -204,8 +224,11 @@ class Selfcheck(AssemblyGenerator):
         # Register FP registers if F extension is enabled
         if self.featmgr.is_feature_enabled("f"):
             has_d_extension = self.featmgr.is_feature_enabled("d")
+            fp_scratch = None
+            if has_d_extension and self.featmgr.xlen == RV.Xlen.XLEN32:
+                fp_scratch = self.variable_manager.register_hart_variable("selfcheck_fp_scratch", value=0, element_count=3)  # 8 aligned bytes within 12
             for i in range(32):
-                self._resources.append(FpRegisterResource(i, has_d_extension))
+                self._resources.append(FpRegisterResource(i, has_d_extension, fp_scratch))
 
         # Register Vector registers if V extension is enabled
         if self.featmgr.is_feature_enabled("v"):
@@ -222,7 +245,7 @@ class Selfcheck(AssemblyGenerator):
 
             # Add vector registers v0-v31
             for i in range(32):
-                self._resources.append(VectorRegisterResource(i, vlen_bytes, selfcheck_vec_scratch))
+                self._resources.append(VectorRegisterResource(i, vlen_bytes, selfcheck_vec_scratch, self.featmgr.xlen))
 
         # Register equate for per-hart size (8 byte header + 16 bytes per checkpoint)
         per_hart_size = 8 + SELFCHECK_CHECKSUM_SIZE * self.featmgr.repeat_times * (len(self.pool.discrete_tests) + 2)

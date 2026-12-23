@@ -1,7 +1,8 @@
 {
     "babylon_pma": true,
     "xlen" : 64,
-    "isa" : "rv64imafdchvus_svinval_zba_zbb_zbc_zbs_zfa_zfh_zfbfmin_zvfbfmin_zvfbfwma_zvkg_zvkned_zvknhb_zvfh_zvbb_zvbc_zbkb_zbkx_zknd_zkne_zksed_zksh_zkr_zicbom_zicboz_zicbop_zicond_zihintpause_zifencei_zimop_zcmop_zcb_zacas_zawrs_zicntr_zihpm_zvqdotq_zjpm_svpbmt_svadu_sstc_sscofpmf_ssu64xl_ssnpm_smmpm_smnpm_svnapot_sdtrig_zvzip_zvabd_smcsrind",
+    "isa" : "rv64imafdchvus_sdtrig_smaia_smmpm_smnpm_smrnmi_smstateen_ssaia_sscofpmf_ssnpm_ssqosid_sstc_svade_svadu_svinval_svnapot_svpbmt_svvptc_za64rs_zacas_zawrs_zba_zbb_zbs_zcb_zcmop_zfa_zfbfmin_zfh_zfhmin_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zkr_zkt_zvabd_zvbb_zvbc_zvfbfmin_zvfbfwma_zvfh_zvfhmin_zvkb_zvkg_zvkn_zvkned_zvknhb_zvqdotq_zvzip",
+    "imsic" : {"trace": "true", "ids": [256, 256, 64], "guests": "5", "mbase": "0x40000000", "mstride": "0x40000", "sbase": "0x44000000", "sstride": "0x40000"},
     "reset_vec"             : "0x80000000",
     "enable_performance_counters" : "true",
     "perf_count_atomic_load_store" : "true",
@@ -79,7 +80,7 @@
         "hedeleg" : {
             "medeleg-comment" : "FIXME : Hardwired to zero except for FS, VS, and SD.",
             "reset" : "0x0",
-            "mask" : "0xfffffffffff0f1ff"
+            "mask" : "0xffffffffff0ef1ff"
         },
 
         "tselect" : {
@@ -166,100 +167,100 @@
         "pmacfg0": {
             "number"          : "0x7e0",
             "reset"           : "0x0",
-            "mask"            : "0xfc0ffffffffff1ff",
-            "poke_mask"       : "0xfc0ffffffffff1ff"
+            "mask"            : "0xfc0ffffffffff0ff",
+            "poke_mask"       : "0xfc0ffffffffff0ff"
         },
         "pmacfg1": {
             "number"          : "0x7e1",
             "reset"           : "0x0",
-            "mask"            : "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask"            : "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg2": {
             "number": "0x7e2",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg3": {
             "number": "0x7e3",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg4": {
             "number": "0x7e4",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg5": {
             "number": "0x7e5",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg6": {
             "number": "0x7e6",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg7": {
             "number": "0x7e7",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg8": {
             "number": "0x7e8",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg9": {
             "number": "0x7e9",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg10": {
             "number": "0x7ea",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg11": {
             "number": "0x7eb",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg12": {
             "number": "0x7ec",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg13": {
             "number": "0x7ed",
             "reset": "0x0",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg14": {
             "comment": "Cover default 0-2gb range for IO",
             "number": "0x7ee",
             "reset": "0x7c00000000000007",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmacfg15": {
             "comment": "Cover default 2gb-56bit range for dram",
             "number": "0x7ef",
-            "reset": "0xe0000000000001e7",
-            "mask": "0xfc0ffffffffff1ff",
-            "poke_mask": "0xfc0ffffffffff1ff"
+            "reset": "0xe0000000000000e7",
+            "mask": "0xfc0ffffffffff0ff",
+            "poke_mask": "0xfc0ffffffffff0ff"
         },
         "pmamask0": {
             "number": "0x7f0",
@@ -463,6 +464,7 @@
         "max_bytes_per_lmul"   : { "mf8" : 1, "mf4" : 2, "mf2" : 4 },
         "tt_fp_usum_tree_reduction" : [ "e16", "e32", "e64" ],
         "fp_usum_nan_canonicalize" : [ "e16", "e32", "e64" ],
-        "partial_segment_update" : false
+        "partial_segment_update" : false,
+        "log_masked_load" : true
     }
 }

@@ -43,7 +43,7 @@ class TestPlanGenerator:
 
         # Create factory once since it only depends on action_registry
         self.test_plan_factory = TestPlanFactory(action_registry=action_registry)
-        self.transformer = Transformer(rng=self.rng, mem_reg=self.mem_reg, featmgr=cfg.featmgr, isa=cfg.isa)
+        self.transformer = Transformer(rng=self.rng, mem_reg=self.mem_reg, featmgr=cfg.featmgr)
 
     def generate_test_plan(self, test_plan: TestPlan) -> str:
         """
@@ -189,22 +189,28 @@ class TestPlanGenerator:
         # at column 0, so passing them via ``extra_directives`` keeps them
         # there. generator.py:629-652 handles ``phys_addr=`` alone as
         # identity-mapping VA→PA and auto-creates the named Address entries,
-        # so no companion ``;#random_addr`` is needed.
+        # so no companion ``;#random_addr`` is needed. ``guest_phys_addr=`` pins the
+        # GPA to the same address so the G-stage is identity for these pages too
+        # (the rvmodel macros store to literal addresses). Same for ACLINT below.
         #
         # Multi-hart stride (PA + hartid * 0x40000) is intentionally not
         # emitted here. MP support is a follow-up.
         extra_directives: list[str] = []
         if self.featmgr.map_imsic_pages:
-            extra_directives.append(";#page_mapping(lin_name=mimsic_m_lin_h0, phys_name=mimsic_m_phys_h0, phys_addr=0x40000000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
-            extra_directives.append(";#page_mapping(lin_name=simsic_s_lin_h0, phys_name=simsic_s_phys_h0, phys_addr=0x44000000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
+            extra_directives.append(";#page_mapping(lin_name=mimsic_m_lin_h0, phys_name=mimsic_m_phys_h0, phys_addr=0x40000000, guest_phys_addr=0x40000000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
+            extra_directives.append(";#page_mapping(lin_name=simsic_s_lin_h0, phys_name=simsic_s_phys_h0, phys_addr=0x44000000, guest_phys_addr=0x44000000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
             # Guest interrupt file 1 for hart 0 (sbase + 1*4KB = 0x44001000).
             # Not 2MB-aligned so pagesize=['4kb'] is mandatory to avoid a
             # misaligned-superpage fault (same constraint as ACLINT pages).
-            extra_directives.append(";#page_mapping(lin_name=gimsic_guest1_lin_h0, phys_name=gimsic_guest1_phys_h0, phys_addr=0x44001000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
+            extra_directives.append(
+                ";#page_mapping(lin_name=gimsic_guest1_lin_h0, phys_name=gimsic_guest1_phys_h0, phys_addr=0x44001000, guest_phys_addr=0x44001000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)"
+            )
             # Guest interrupt file 2 for hart 0 (sbase + 2*4KB = 0x44002000),
             # poked by RVMODEL_SET_HGEI_INT (guest file index 2) to drive SGEI
             # independently of VSEI.
-            extra_directives.append(";#page_mapping(lin_name=gimsic_guest2_lin_h0, phys_name=gimsic_guest2_phys_h0, phys_addr=0x44002000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
+            extra_directives.append(
+                ";#page_mapping(lin_name=gimsic_guest2_lin_h0, phys_name=gimsic_guest2_phys_h0, phys_addr=0x44002000, guest_phys_addr=0x44002000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)"
+            )
 
         # When --map_aclint_pages is set, identity-map the ACLINT peripheral
         # pages so HS/S/U scenarios can store to RVMODEL_SET/CLR_MSW_INT and
@@ -223,9 +229,15 @@ class TestPlanGenerator:
         # and the walk faults with "misaligned superpage" — seen empirically as
         # a Store/AMO page fault at 0x42184000 with the leaf PTE PPN=0x42180.
         if self.featmgr.map_aclint_pages:
-            extra_directives.append(";#page_mapping(lin_name=aclint_msip_lin_h0, phys_name=aclint_msip_phys_h0, phys_addr=0x42180000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
-            extra_directives.append(";#page_mapping(lin_name=aclint_mtimecmp_lin_h0, phys_name=aclint_mtimecmp_phys_h0, phys_addr=0x42184000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
-            extra_directives.append(";#page_mapping(lin_name=aclint_mtime_lin, phys_name=aclint_mtime_phys, phys_addr=0x4218B000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)")
+            extra_directives.append(
+                ";#page_mapping(lin_name=aclint_msip_lin_h0, phys_name=aclint_msip_phys_h0, phys_addr=0x42180000, guest_phys_addr=0x42180000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)"
+            )
+            extra_directives.append(
+                ";#page_mapping(lin_name=aclint_mtimecmp_lin_h0, phys_name=aclint_mtimecmp_phys_h0, phys_addr=0x42184000, guest_phys_addr=0x42184000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)"
+            )
+            extra_directives.append(
+                ";#page_mapping(lin_name=aclint_mtime_lin, phys_name=aclint_mtime_phys, phys_addr=0x4218B000, guest_phys_addr=0x4218B000, pagesize=['4kb'], v=1, r=1, w=1, a=1, d=1)"
+            )
 
         header = Header.from_env(env=env, plan_name=test_plan_name, extra_directives=extra_directives)
         assembly_file = AssemblyFile(header=header, code=text, data=data)

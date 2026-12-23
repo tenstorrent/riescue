@@ -28,7 +28,6 @@ class DramRangeTest(unittest.TestCase):
                 "secure": False,
                 "cacheable": False,
                 "configurable": False,
-                "permissions": "rwx",
                 "tags": [],
                 "pma_randomization": True,
             },
@@ -105,14 +104,12 @@ class DramRangeTest(unittest.TestCase):
             cacheable=True,
             configurable=True,
             name="main",
-            permissions=RV.PmpAttributes.R_W,
         )
 
         secure = mem.make_secure()
 
         self.assertTrue(secure.secure)
         self.assertEqual(secure.name, "main")
-        self.assertEqual(secure.permissions, RV.PmpAttributes.R_W)
         self.assertEqual(secure.start, mem.start | (1 << 55))
 
     def test_split_preserves_metadata(self):
@@ -123,14 +120,12 @@ class DramRangeTest(unittest.TestCase):
             cacheable=True,
             configurable=True,
             name="main",
-            permissions=RV.PmpAttributes.R_W,
         )
 
         left, right = mem.split(0x1000)
 
         for part in (left, right):
             self.assertEqual(part.name, "main")
-            self.assertEqual(part.permissions, RV.PmpAttributes.R_W)
             self.assertTrue(part.secure)
 
     def test_split_rejects_empty_parts(self):

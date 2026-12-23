@@ -3,9 +3,8 @@
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Tuple, Iterator, Sequence, Any, Iterable
-
-from intervaltree import IntervalTree, Interval
+from bisect import bisect_left, bisect_right
+from typing import Tuple, Iterator, List, Sequence, Any, Iterable
 
 log = logging.getLogger(__name__)
 
@@ -20,11 +19,6 @@ class AddressRange(NamedTuple):
     start: int
     end: int
 """
-
-
-def _addr_range_str(address_range: AddressRange) -> str:
-    "Helper to print AddressRange objects"
-    return f"(0x{address_range[0]:X}, 0x{address_range[1]:X})"
 
 
 class AddressRangeSet(ABC):
@@ -51,13 +45,8 @@ class AddressRangeSet(ABC):
         pass
 
     @abstractmethod
-    def remove(self, item: AddressRange) -> None:
-        """Remove an item from the set.
-
-        :param item: AddressRange
-        :return: None
-        :raises KeyError: If item is not found in set
-        """
+    def release(self, interval: AddressRange) -> List[AddressRange]:
+        """Uncover every address of ``interval``; return the covered ranges it removed, ascending."""
         pass
 
     @abstractmethod
@@ -66,59 +55,108 @@ class AddressRangeSet(ABC):
         pass
 
 
-class _IntervalAddressRangeSet(AddressRangeSet):
+class _SortedAddressRangeSet(AddressRangeSet):
     """
-    Represents a set of address ranges. Abstraction to test IntervalTree() implementation.
+    Represents a set of address ranges as disjoint, ascending, inclusive ranges.
 
-    IntervalTree() holds a collection of Interval(begin, end, data=None) objects. These can be stand-ins for address ranges.
-    "This library was designed to allow tagging text and time intervals, where the intervals include the lower bound but not the upper bound."
-    https://github.com/ilanschnell/intervaltree
-
-    AddressRangeSet uses closed-bound intervals, but IntervalTree() uses open-bound intervals. Need to add 1 to the end address to include the end address.
-    Queries also used open-bound intervals so query arguments need to be incremented to make them closed-bound.
+    Overlapping ranges are coalesced on :meth:`add`. With ``merge_touching`` (allocation
+    bookkeeping) abutting ranges coalesce too, so the set stores the covered addresses
+    rather than the history of calls that covered them; without it (declared segments and
+    windows derived from them) abutting ranges stay apart, so a placement contained in one
+    range never straddles two separately declared segments. Queries bisect the sorted
+    starts; a copy is two list copies.
     """
 
-    def __init__(self, ranges: Iterable[AddressRange] = ()):
-        self._container = IntervalTree(Interval(start, end + 1) for start, end in ranges)
+    def __init__(self, ranges: Iterable[AddressRange] = (), merge_touching: bool = True):
+        self._starts: List[int] = []
+        self._ends: List[int] = []
+        if isinstance(ranges, _SortedAddressRangeSet):
+            self._gap = ranges._gap
+            self._starts = list(ranges._starts)
+            self._ends = list(ranges._ends)
+            return
+        # Ranges closer than this many addresses merge: 1 joins abutting ranges, 0 only overlapping.
+        self._gap = 1 if merge_touching else 0
+        for start, end in sorted(ranges):
+            if self._ends and start <= self._ends[-1] + self._gap:
+                if end > self._ends[-1]:
+                    self._ends[-1] = end
+            else:
+                self._starts.append(start)
+                self._ends.append(end)
 
     def __str__(self) -> str:
         """Return a string representation of the set."""
-        intervals = ", ".join(f"(0x{interval.begin:X}, 0x{interval.end-1:X})" for interval in sorted(self._container))
+        intervals = ", ".join(f"(0x{start:X}, 0x{end:X})" for start, end in self)
         return f"AddressRangeSet([{intervals}])"
 
     def __iter__(self) -> Iterator[AddressRange]:
-        """Return an iterator over the ranges. Sorted iterator for backward compatibility"""
-        for interval in sorted(self._container):
-            yield (interval.begin, interval.end - 1)
+        """Return an iterator over the ranges, ascending."""
+        return zip(self._starts, self._ends)
 
     def __len__(self) -> int:
         """Return the number of ranges in the set."""
-        return len(self._container)
+        return len(self._starts)
 
     def add(self, item: AddressRange):
         start, end = item
-        self._container.add(Interval(start, end + 1))
+        starts, ends = self._starts, self._ends
+        # First range that ends at or after start - gap, and the first range that starts
+        # after end + gap: everything between merges with ``item``.
+        gap = self._gap
+        lo = bisect_left(ends, start - gap)
+        hi = bisect_right(starts, end + gap, lo)
+        if lo < hi:
+            start = min(start, starts[lo])
+            end = max(end, ends[hi - 1])
+        starts[lo:hi] = [start]
+        ends[lo:hi] = [end]
 
-    def remove(self, item: AddressRange):
+    def release(self, item: AddressRange) -> List[AddressRange]:
         start, end = item
-        if Interval(start, end + 1) not in self._container:
-            raise KeyError(f"Interval {_addr_range_str(item)} not found in set")
-        self._container.remove(Interval(start, end + 1))
+        starts, ends = self._starts, self._ends
+        lo = bisect_left(ends, start)
+        hi = bisect_right(starts, end, lo)
+        if lo == hi:
+            return []
+        released = [(max(start, range_start), min(end, range_end)) for range_start, range_end in zip(starts[lo:hi], ends[lo:hi])]
+        # The partly released first and last ranges keep their outer pieces.
+        kept_starts: List[int] = []
+        kept_ends: List[int] = []
+        if starts[lo] < start:
+            kept_starts.append(starts[lo])
+            kept_ends.append(start - 1)
+        if ends[hi - 1] > end:
+            kept_starts.append(end + 1)
+            kept_ends.append(ends[hi - 1])
+        starts[lo:hi] = kept_starts
+        ends[lo:hi] = kept_ends
+        return released
 
     def overlap(self, other: AddressRange) -> Sequence[AddressRange]:
-        # queries are just sets. need to sort to mirror banyan.SortedSet behavior
         start, end = other
-        overlap_set = set()
-        for interval in self._container.overlap(start, end + 1):
-            overlap_set.add((interval.begin, interval.end - 1))
-        overlap_set = sorted(overlap_set)
-        return overlap_set
+        starts, ends = self._starts, self._ends
+        index = bisect_left(ends, start)
+        found = []
+        while index < len(starts) and starts[index] <= end:
+            found.append((starts[index], ends[index]))
+            index += 1
+        return found
 
 
 def address_range_set(ranges: Iterable[AddressRange] = ()) -> AddressRangeSet:
     """
-    Factory function to create a new AddressRangeSet.
+    Factory function to create a new AddressRangeSet whose abutting ranges coalesce.
 
     :return: AddressRangeSet
     """
-    return _IntervalAddressRangeSet(ranges)
+    return _SortedAddressRangeSet(ranges)
+
+
+def segment_range_set(ranges: Iterable[AddressRange] = ()) -> AddressRangeSet:
+    """
+    Factory function to create a new AddressRangeSet that keeps abutting ranges apart.
+
+    :return: AddressRangeSet
+    """
+    return _SortedAddressRangeSet(ranges, merge_touching=False)

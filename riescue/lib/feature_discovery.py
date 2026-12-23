@@ -31,6 +31,108 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Union
 
+# Multi-letter extensions the toolchain accepts in -march. Single-letter extensions come from
+# the "imafdcvh" features; other feature names (profile features, non-ISA keys) never reach an ISA string.
+MARCH_EXTENSIONS = frozenset(
+    {
+        "smaia",
+        "smstateen",
+        "ssaia",
+        "sscofpmf",
+        "ssstateen",
+        "sstc",
+        "svinval",
+        "svnapot",
+        "svpbmt",
+        "svvptc",
+        "za64rs",
+        "zabha",
+        "zacas",
+        "zawrs",
+        "zba",
+        "zbb",
+        "zbc",
+        "zbkb",
+        "zbkc",
+        "zbkx",
+        "zbs",
+        "zcb",
+        "zcmop",
+        "zfa",
+        "zfbfmin",
+        "zfh",
+        "zfhmin",
+        "zic64b",
+        "zicbom",
+        "zicbop",
+        "zicboz",
+        "ziccamoa",
+        "ziccif",
+        "zicclsm",
+        "ziccrse",
+        "zicntr",
+        "zicond",
+        "zicsr",
+        "zifencei",
+        "zihintntl",
+        "zihintpause",
+        "zihpm",
+        "zimop",
+        "zk",
+        "zkn",
+        "zknd",
+        "zkne",
+        "zknh",
+        "zkr",
+        "zks",
+        "zksed",
+        "zksh",
+        "zkt",
+        "zvbb",
+        "zvbc",
+        "zvfbfmin",
+        "zvfbfwma",
+        "zvfh",
+        "zvfhmin",
+        "zvkb",
+        "zvkg",
+        "zvkn",
+        "zvkned",
+        "zvkng",
+        "zvknha",
+        "zvknhb",
+        "zvksed",
+        "zvksg",
+        "zvksh",
+        "zvkt",
+    }
+)
+
+# Multi-letter extensions that go in an ISS ISA string: the -march set plus extensions the toolchain doesn't know yet.
+ISA_EXTENSIONS = MARCH_EXTENSIONS | frozenset(
+    {
+        "sdtrig",
+        "smcsrind",
+        "smdbltrp",
+        "smmpm",
+        "smnpm",
+        "smrnmi",
+        "sscsrind",
+        "ssnpm",
+        "ssqosid",
+        "svade",
+        "svadu",
+        "zama16b",
+        "zibi",
+        "ziccamoc",
+        "zjpm",
+        "zvabd",
+        "zvdot4a8i",
+        "zvqdotq",
+        "zvzip",
+    }
+)
+
 
 class Features:
     """
@@ -140,10 +242,10 @@ class Features:
     ZIMOP = "zimop"  # Main memory operations
     ZCMOP = "zcmop"  # Compressed main memory operations
     ZVDOT4A8I = "zvdot4a8i"  # Vector quad-widening integer dot product
-    ZJPM = "zjpm"  # Jump pair macro-op
+    ZJPM = "zjpm"  # Pointer masking (pre-ratification name for Ssnpm / Smnpm / Smmpm)
 
     # Compliance extensions
-    SUPM = "supm"  # Supervisor-mode pointer masking
+    SUPM = "supm"  # User-mode pointer masking
     SS1P13 = "ss1p13"  # Supervisor-mode address translation and protection version 1.13
     SVBARE = "svbare"  # Supervisor-mode bare metal
     SV39 = "sv39"  # Supervisor-mode virtual memory (39-bit)
@@ -183,6 +285,32 @@ class Features:
 
     # Compressed extensions
     ZCB = "zcb"  # Compressed basic
+
+    # Privileged architecture extensions
+    SDEXT = "sdext"  # Debug Mode
+    SMRNMI = "smrnmi"  # Resumable non-maskable interrupts
+    SMSTATEEN = "smstateen"  # State enable
+    SMAIA = "smaia"  # Advanced Interrupt Architecture, machine level
+    SSAIA = "ssaia"  # Advanced Interrupt Architecture, supervisor level
+    SSCOFPMF = "sscofpmf"  # Count overflow and mode-based filtering
+    SSDBLTRP = "ssdbltrp"  # Supervisor double trap
+    SMDBLTRP = "smdbltrp"  # Machine double trap
+    SMCSRIND = "smcsrind"  # Machine indirect CSR access
+    SSCSRIND = "sscsrind"  # Supervisor indirect CSR access
+    SMCDELEG = "smcdeleg"  # Counter delegation
+    SSCCFG = "ssccfg"  # Supervisor counter configuration
+    SMCNTRPMF = "smcntrpmf"  # Cycle and instret privilege-mode filtering
+    SMCTR = "smctr"  # Control transfer records, machine level
+    SSCTR = "ssctr"  # Control transfer records, supervisor level
+
+    # Control-flow integrity
+    ZICFILP = "zicfilp"  # Landing pads
+    ZICFISS = "zicfiss"  # Shadow stack
+
+    # Other unprivileged extensions
+    ZALASR = "zalasr"  # Load-acquire / store-release
+    ZVKSED = "zvksed"  # Vector ShangMi SM4
+    ZVKSH = "zvksh"  # Vector ShangMi SM3
 
 
 # Create a set of all known features for validation
@@ -470,66 +598,62 @@ class FeatureDiscovery:
         """
         return [name for name in self.features.keys() if self.is_feature_supported(name)]
 
-    def get_compiler_march_string(self) -> str:
+    def _is_rv32(self, rv32: Optional[bool]) -> bool:
+        """``rv32`` overrides the base ISA (e.g. a test header's arch); otherwise it comes from the rv32/rv64 features."""
+        if rv32 is not None:
+            return rv32
+        return self.is_feature_enabled("rv32") and not self.is_feature_enabled("rv64")
+
+    def _require_base_isa(self) -> None:
+        """The ISA strings are derived from enabled features, so a cpuconfig must enable at least the base ``i``."""
+        if not self.is_feature_enabled("i"):
+            raise ValueError("cpuconfig enables no base ISA ('i'); -march and the ISS ISA are derived from its 'features' block, so it needs one")
+
+    def get_compiler_march_string(self, rv32: Optional[bool] = None) -> str:
         """
         Generate a compiler march string from enabled features.
 
         Returns:
             String suitable for use with gcc's -march parameter
 
+        Only single-letter extensions and :data:`MARCH_EXTENSIONS` are included.
+        ``zicsr`` and ``zifencei`` are always included since the runtime uses CSR instructions and ``fence.i``.
+
         Example:
             .. code-block:: python
 
                 march = fd.get_compiler_march_string()
                 print(f"Compiler march: {march}")
-                # Output: rv64imafdcv_zba_zbb_zbs
+                # Output: rv64imafdcvh_zba_zbb_zbs_zicsr_zifencei
         """
-        # Start with base architecture
-        march_components = []
+        self._require_base_isa()
+        base = "rv32" if self._is_rv32(rv32) else "rv64"
+        base += "".join(ext for ext in "imafdcvh" if self.is_feature_enabled(ext))
 
-        # Base architecture (rv32 or rv64)
-        if self.is_feature_enabled("rv64"):
-            march_components.append("rv64")
-        elif self.is_feature_enabled("rv32"):
-            march_components.append("rv32")
-        else:
-            march_components.append("rv64")  # Default to rv64
+        multi_letter = {name for name in MARCH_EXTENSIONS if self.is_feature_enabled(name)} | {"zicsr", "zifencei"}
+        z_extensions = sorted(name for name in multi_letter if name.startswith("z"))
+        other_extensions = sorted(name for name in multi_letter if not name.startswith("z"))
+        return "_".join([base] + z_extensions + other_extensions)
 
-        # Base extensions in standard order
-        base_extensions = ["i", "m", "a", "f", "d", "c", "h", "v", "u", "s"]
-        for ext in base_extensions:
-            if self.is_feature_enabled(ext):
-                march_components.append(ext)
+    def get_spike_isa_string(self, rv32: Optional[bool] = None) -> str:
+        """
+        Spike ``--isa`` string from enabled features in :data:`ISA_EXTENSIONS`. The cpuconfig must only enable extensions Spike models.
+        """
+        self._require_base_isa()
+        base = "RV32" if self._is_rv32(rv32) else "RV64"
+        base += "".join(ext.upper() for ext in "imafdcvh" if self.is_feature_enabled(ext))
+        multi_letter = {name for name in ISA_EXTENSIONS if self.is_feature_enabled(name)} | {"zicsr", "zifencei"}
+        return "_".join([base] + sorted(multi_letter))
 
-        # Z-extensions (alphabetically sorted)
-        z_extensions = []
-        for feature_name in sorted(self.features.keys()):
-            if feature_name.startswith("z") and self.is_feature_enabled(feature_name):
-                z_extensions.append(feature_name)
-
-        # S-extensions (supervisor extensions)
-        s_extensions = []
-        for feature_name in sorted(self.features.keys()):
-            if feature_name.startswith("sv") and self.is_feature_enabled(feature_name):
-                s_extensions.append(feature_name)
-
-        # Combine base architecture with base extensions (no underscores between them)
-        if len(march_components) > 1:
-            base_string = march_components[0] + "".join(march_components[1:])
-        else:
-            base_string = march_components[0]
-
-        # Start with base string
-        result = [base_string]
-
-        # Add Z-extensions with underscores
-        result.extend(z_extensions)
-
-        # Add S-extensions with underscores
-        result.extend(s_extensions)
-
-        # Join with underscores
-        return "_".join(result)
+    def get_compiler_mabi_string(self, rv32: Optional[bool] = None) -> Optional[str]:
+        """
+        ABI to pair with :meth:`get_compiler_march_string`, or ``None`` to keep the compiler default (``lp64d``).
+        """
+        if self._is_rv32(rv32):
+            return "ilp32"
+        if not self.is_feature_enabled("d"):
+            return "lp64"
+        return None
 
     def enable_features_by_randomization(self, rng=None) -> None:
         """

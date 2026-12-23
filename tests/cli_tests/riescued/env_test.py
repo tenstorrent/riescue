@@ -123,6 +123,18 @@ class TestEnvTests(BaseRiescuedTest):
         cli_args += ["--cpuconfig=dtest_framework/lib/config_secure_0.json", "--whisper_config_json=dtest_framework/lib/whisper_secure_config.json"]
         self.run_riescued(testname="dtest_framework/tests/test_long.s", cli_args=cli_args, iterations=self.iterations)
 
+    def test_secure_mode_swid_init_0(self):
+        "Secure mode booting with matp.SWID=0: SWID only tags TLBs, so secure (PA[55]) pages still pass via PMP"
+        cli_args = ["--run_iss", "--test_secure_mode=on", "--swid_init=0"]
+        cli_args += ["--cpuconfig=dtest_framework/lib/config_secure_0.json", "--whisper_config_json=dtest_framework/lib/whisper_secure_config.json"]
+        self.run_riescued(testname="dtest_framework/tests/test_long.s", cli_args=cli_args, iterations=self.iterations)
+
+    def test_secure_mode_swid_init_random(self):
+        "Secure mode with randomized initial matp.SWID"
+        cli_args = ["--run_iss", "--test_secure_mode=on", "--swid_init=random"]
+        cli_args += ["--cpuconfig=dtest_framework/lib/config_secure_0.json", "--whisper_config_json=dtest_framework/lib/whisper_secure_config.json"]
+        self.run_riescued(testname="dtest_framework/tests/test_long.s", cli_args=cli_args, iterations=self.iterations)
+
     def test_secure_mode_random(self):
         "Test that randomizes secure mode from the command line"
         # We have to be very selective of the test we run in secure mode. Idea is to force a non-secure test to run in secure mode.
@@ -174,16 +186,8 @@ class Bf16Test(BaseRiescuedTest):
         self.testname = "dtest_framework/tests/bf16.s"
         super().setUp()
 
-    def test_bf16_compiler_config(self):
-        args = " ".join(
-            [
-                "--run_iss --compiler_path /tools_risc/opensrc/riscv-toolchain-06-13-23/llvm/linux/bin/clang",
-                "--disassembler_path /tools_risc/opensrc/riscv-toolchain-06-13-23/llvm/linux/bin/llvm-objdump",
-                "--compiler_march rv64imafdcv_zfh_zba_zbb_zbc_zbs_zfbfmin0p6",
-                "--compiler_opts=-menable-experimental-extensions",
-            ]
-        )
-        self.run_riescued(testname=self.testname, cli_args=args.split())
+    def test_bf16(self):
+        self.run_riescued(testname=self.testname, cli_args=["--run_iss"])
 
 
 class Test_EquatesTests(BaseRiescuedTest):

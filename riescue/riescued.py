@@ -8,11 +8,12 @@ import logging
 import argparse
 from pathlib import Path
 from typing import Optional, Union
-import os
 import re
+
 
 import riescue.lib.logger as RiescueLogger
 from riescue.lib.rand import RandNum, initial_random_seed
+from riescue.lib.enums import Xlen
 from riescue.dtest_framework.artifacts import GeneratedFiles
 from riescue.dtest_framework.parser import Parser
 from riescue.dtest_framework.config import FeatMgr, FeatMgrBuilder, Conf
@@ -20,7 +21,7 @@ from riescue.dtest_framework.pool import Pool
 from riescue.dtest_framework.generator import Generator
 from riescue.dtest_framework.lib.discrete_test import DiscreteTest
 from riescue.lib.cli_base import CliBase
-from riescue.lib.toolchain import Toolchain, Compiler, Spike, Whisper, elf_symbols
+from riescue.lib.toolchain import Toolchain, Spike, Whisper, elf_symbols
 from riescue.lib.csr_manager.csr_manager_interface import CsrManagerInterface
 
 
@@ -119,7 +120,7 @@ class RiescueD(CliBase):
             help="Path to cpu feature configuration. Defaults to dtest_framework/lib/config.json",
         )
         # --csr_config is defined in dtest_framework/config/cmdline.py (pulled in here via
-        # FeatMgrBuilder.add_arguments) so it is shared by RiescueD, voyager2, and RiescueC.
+        # FeatMgrBuilder.add_arguments) so it is shared by RiescueD, RiescueC and other front ends.
 
         run_args = parser.add_argument_group(
             "Run Control",
@@ -320,6 +321,18 @@ class RiescueD(CliBase):
                 f"Other variants in dtest_framework/lib/rvmodel_macros/ (e.g. rvmodel_macros_uart.h) are NOT being used."
             )
 
+        if featmgr.link_objs:
+            featmgr.link_objs = [self._resolve_path(p) for p in featmgr.link_objs]
+            seen: set[Path] = set()
+            for obj_path in featmgr.link_objs:
+                resolved = obj_path.resolve()
+                if resolved in seen:
+                    raise ValueError(f"--link_obj {obj_path} was given more than once")
+                seen.add(resolved)
+            for path in [*featmgr.link_objs, self.run_dir]:
+                if '"' in str(path):
+                    raise ValueError(f"path {path} contains a double quote, which cannot be written into the linker script")
+
         # Call various generators
         test_gen = Generator(rng=self.rng, pool=self.pool, featmgr=featmgr, run_dir=self.run_dir)
         test_gen.generate(file_in=self.testfile, generated_files=self.generated_files)
@@ -340,13 +353,20 @@ class RiescueD(CliBase):
             log.warning("generator parameter is deprecated and will be removed in a future version.")
 
         compiler = self.toolchain.compiler
+        # -march/-mabi come from the cpuconfig's enabled features unless the user passed one
+        xlen_args: list[str] = []
+        if not compiler.march_overridden:
+            xlen_args = [f"-march={featmgr.get_compiler_march_string()}"]
+            mabi = featmgr.get_compiler_mabi_string()
+            if mabi is not None and not compiler.mabi_overridden:
+                xlen_args.append(f"-mabi={mabi}")
         linker_script = self.generated_files.linker_script
 
         # fmt: off
         compiler_args = [
             "-I", str(self.run_dir),
             "-c",
-        ]
+        ] + xlen_args
         if featmgr.compiler_include_dir is not None:
             compiler_args.extend(["-I", str(featmgr.compiler_include_dir)])
         if relink_selfcheck:
@@ -378,17 +398,12 @@ class RiescueD(CliBase):
                 str(self.generated_files.assembly),
             ])
 
-            if featmgr.cfiles is not None:
-                for cfile in featmgr.cfiles:
-                    compiler_args.append(f"{str(self._resolve_path(cfile))}")
-
         if featmgr.big_endian:
             compiler_args.append("-mbig-endian")
-            compiler_args.append(f"-march={Compiler.default_compiler_march_no_vector}")
 
         compiler.run(cwd=self.run_dir, args=compiler_args)
 
-        linker_args = [
+        linker_args = xlen_args + [
             "-T", str(linker_script),
             "-o", str(self.generated_files.elf),
             str(self.generated_files.obj),
@@ -407,12 +422,19 @@ class RiescueD(CliBase):
 
         if featmgr.big_endian:
             linker_args.append("-F")
-            linker_args.append("elf64-bigriscv")
+            linker_args.append("elf32-bigriscv" if featmgr.xlen == Xlen.XLEN32 else "elf64-bigriscv")
             linker_args.append("-mbig-endian")
 
-        if featmgr.cfiles is not None:
-            for cfile in featmgr.cfiles:
-                linker_args.append(re.sub(r"\.[cs]$", ".o", f"{str(self.run_dir)}/{os.path.basename(cfile)}"))
+        if featmgr.uses_link_sections():
+            assert self.generated_files.obj is not None
+            test_obj_resolved = self.generated_files.obj.resolve()
+            for obj_path in featmgr.link_objs:
+                if obj_path.resolve() == test_obj_resolved:
+                    raise ValueError(f"linked object {obj_path} collides with generated test object {self.generated_files.obj}")
+            linker_args.append("-Wl,--start-group")
+            linker_args.extend(str(p) for p in featmgr.link_objs)
+            linker_args.extend(f"-l{lib}" for lib in featmgr.link_libs)
+            linker_args.append("-Wl,--end-group")
 
         compiler.run(cwd=self.run_dir, args=linker_args)
 
@@ -429,6 +451,18 @@ class RiescueD(CliBase):
             )
 
         return self.generated_files
+
+    def _warn_pmp_grain_mismatch(self, whisper_config_json: Path) -> None:
+        """Warn when a requested PMP region is finer than the whisper config's PMP grain."""
+        try:
+            text = whisper_config_json.read_text()
+        except OSError:
+            return
+        match = re.search(r'"physical_memory_protection_grain"\s*:\s*"?(0x[0-9a-fA-F]+|\d+)"?', text)
+        grain = int(match.group(1), 0) if match else 4
+        finest = min((info.pmp_size for info in self.pool.pmp_regions.requested), default=None)
+        if finest is not None and finest < grain:
+            log.warning(f"{whisper_config_json.name} has physical_memory_protection_grain={grain}, but the test requests a {finest}-byte PMP region; set test_generation.pmp_granule to match the ISS")
 
     def simulate(
         self,
@@ -469,6 +503,7 @@ class RiescueD(CliBase):
         iss_args = []
         if isinstance(iss, Spike):
 
+            iss.set_isa_from_features(featmgr.get_spike_isa_string(), vector=featmgr.is_feature_enabled("v"))
             iss_args.append("--priv=msu")
             iss_args.append(f"--pc=0x{featmgr.reset_pc:x}")
             iss_log = self.run_dir / f"{self.testname}_spike.log"
@@ -492,10 +527,24 @@ class RiescueD(CliBase):
                 whisper_config_json = whisper_config_json_override
             elif featmgr.secure_mode:
                 whisper_config_json = self.package_path / "dtest_framework/lib/whisper_secure_config.json"
+            elif featmgr.xlen == Xlen.XLEN32:
+                whisper_config_json = self.package_path / "dtest_framework/lib/whisper_rv32_config.json"
+            elif featmgr.big_endian:
+                whisper_config_json = self.package_path / "dtest_framework/lib/whisper_big_endian_config.json"
             else:
                 whisper_config_json = self.package_path / "dtest_framework/lib/whisper_config.json"
             iss.whisper_config_json = whisper_config_json
+            self._warn_pmp_grain_mismatch(Path(whisper_config_json))
 
+            if not featmgr.linux_mode:
+                # Non-linux RiescueD tests own their own trap handlers and ecalls; pass --raw
+                # unconditionally so Whisper never auto-enables newlib/Linux syscall emulation
+                # when linked objects or libraries happen to define libc symbols. --raw starts
+                # at Whisper's configured reset PC, not the ELF entry, so pass the test's
+                # reset_pc unless --whisper_startpc already did.
+                iss_args += ["--raw"]
+                if "--startpc" not in iss.args:
+                    iss_args += [f"--startpc=0x{featmgr.reset_pc:x}"]
             if featmgr.mp_mode_on():
                 iss_args += ["--quitany"]
                 # Emit --harts for the contiguous case (including an explicit 0..N-1 list). For
@@ -509,7 +558,8 @@ class RiescueD(CliBase):
 
             if dump_selfcheck:
                 self.generated_files.selfcheck_dump = self.run_dir / f"{self.testname}_selfcheck_dump.hex"
-                selfcheck_dumpmem = f"{self.generated_files.selfcheck_dump}:@selfcheck_data:@selfcheck_data+@selfcheck_per_hart_size*@NUM_CPUS"
+                # Whisper dumps physical memory: the section's PA, not its VMA (a GPA under a bare VS-stage).
+                selfcheck_dumpmem = f"{self.generated_files.selfcheck_dump}:@selfcheck_data_pa:@selfcheck_data_pa+@selfcheck_per_hart_size*@NUM_CPUS"
                 resolved_dumpmem = iss.process_dumpmem_arg(self.generated_files.elf, selfcheck_dumpmem)
                 iss_args += ["--dumpmem", resolved_dumpmem]
         else:

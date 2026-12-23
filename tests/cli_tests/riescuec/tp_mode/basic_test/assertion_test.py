@@ -63,7 +63,7 @@ class AssertionTest(BasicTestBase):
         steps.append(op14)
         steps.append(op15)
         steps.append(op16)
-        self.run_test("test_assertion_dependency", steps, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        self.run_test("test_assertion_dependency", steps, ("i",), env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
     def test_assert_equal(self):
         """
@@ -80,7 +80,7 @@ class AssertionTest(BasicTestBase):
 
         # Generate Test text
         test_name = "test_assert_equal"
-        text = self.generator_from_steps(steps, "rv32i", test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        text = self.generator_from_steps(steps, ("i",), test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
         # Check test text
         routines = self.text_to_instr_list(text)
@@ -95,7 +95,7 @@ class AssertionTest(BasicTestBase):
         branch_label = beqs[0].operands[-1]
         self.assertIn(branch_label, [r.name for r in routines.values()], f"Exected the branch label '{branch_label}' to be a test label but not found.")
 
-        self.run_test(test_name, steps, "rv32i", env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        self.run_test(test_name, steps, ("i",), env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
     def test_assert_not_equal(self):
         """
@@ -110,7 +110,7 @@ class AssertionTest(BasicTestBase):
         steps.append(op3)
 
         test_name = "test_assert_not_equal"
-        text = self.generator_from_steps(steps, "rv32i", test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        text = self.generator_from_steps(steps, ("i",), test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
         routines = self.text_to_instr_list(text)
         routine = routines.get(test_name)
@@ -124,7 +124,7 @@ class AssertionTest(BasicTestBase):
         branch_label = bnes[0].operands[-1]
         self.assertIn(branch_label, [r.name for r in routines.values()], f"Exected the branch label '{branch_label}' to be a test label but not found.")
 
-        self.run_test(test_name, steps, "rv32i", env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        self.run_test(test_name, steps, ("i",), env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
     def test_multiple_assertions(self):
         """
@@ -143,13 +143,13 @@ class AssertionTest(BasicTestBase):
         steps.append(op5)
 
         test_name = "test_multiple_assertions"
-        text = self.generator_from_steps(steps, "rv32i", test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        text = self.generator_from_steps(steps, ("i",), test_scenario_name=test_name, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
         routines = self.text_to_instr_list(text)
         routine = routines.get(test_name)
         self.assertIsNotNone(routine)
         assert routine is not None, "typehint"
 
-        self.run_test(test_name, steps, "rv64i")
+        self.run_test(test_name, steps, ("i",))
 
     def test_basic_exception(self):
         """
@@ -173,7 +173,7 @@ class AssertionTest(BasicTestBase):
             op1,
             op2,
         ]
-        self.run_test("test_basic_exception", steps, env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[32]))
+        self.run_test("test_basic_exception", steps, ("i",), env=TestEnvCfg(priv_modes=[PrivilegeMode.U], paging_modes=[PagingMode.SV39], reg_widths=[64]))
 
 
 if __name__ == "__main__":

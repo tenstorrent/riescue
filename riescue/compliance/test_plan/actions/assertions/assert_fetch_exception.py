@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Union
 
 from coretp import Instruction, StepIR
 from coretp.step import AssertFetchException
@@ -10,7 +10,7 @@ from coretp.isa import Operand, get_register
 
 from riescue.compliance.test_plan.actions import Action, LabelAction, LiAction
 from riescue.compliance.test_plan.context import LoweringContext
-from .assert_exception import expected_bit
+from .assert_exception import expected_bit, htval_operand, plain_input, pte_ref_input
 from .assertion_base import AssertionBase, AssertionJumpToFail
 
 
@@ -70,15 +70,16 @@ class AssertFetchExceptionAction(AssertionBase):
     The fetch fault at the target triggers the exception handler which returns to excp_return_label.
     """
 
-    register_fields = ["target", "tval", "htval"]
+    register_fields = ["target", "tval", "htval", "htval_pte"]
 
     def __init__(
         self,
         cause: ExceptionCause,
         target,
         cause_value: int = 0,
-        tval=0,
-        htval=0,
+        tval: Union[int, str, tuple] = 0,
+        htval: Union[int, str, tuple] = 0,
+        htval_pte: Optional[tuple[str, int]] = None,
         gva_check: bool = False,
         expected_mode: ExceptionHandlerMode = ExceptionHandlerMode.ANY,
         expected_spp: Optional[int] = None,
@@ -90,8 +91,9 @@ class AssertFetchExceptionAction(AssertionBase):
         self.cause = cause
         self.target = target  # step_id of any step producing a jump target address
         self.cause_value = cause_value
-        self.tval: int = tval
-        self.htval: int = htval
+        self.tval: Union[int, str, tuple] = tval
+        self.htval: Union[int, str, tuple] = htval
+        self.htval_pte: Optional[tuple[str, int]] = htval_pte
         self.gva_check: bool = gva_check
         self.expected_spp: Optional[int] = expected_spp
         self.expected_spv: Optional[int] = expected_spv
@@ -123,15 +125,17 @@ class AssertFetchExceptionAction(AssertionBase):
         raw_target = step.inputs[1]
         target_id = raw_target if isinstance(raw_target, str) else str(raw_target)
         input_idx = 2
-        tval: int = 0
-        htval: int = 0
+        tval: Union[int, str, tuple] = 0
+        htval: Union[int, str, tuple] = 0
+        htval_pte: Optional[tuple[str, int]] = None
         if step.step.tval is not None:
-            raw_tval = step.inputs[input_idx]
-            tval = raw_tval if isinstance(raw_tval, int) else 0
+            tval = plain_input(step.inputs[input_idx])
             input_idx += 1
         if step.step.htval is not None:
             raw_htval = step.inputs[input_idx]
-            htval = raw_htval if isinstance(raw_htval, int) else 0
+            htval_pte = pte_ref_input(step, raw_htval)
+            if htval_pte is None:
+                htval = plain_input(raw_htval)
         return cls(
             step_id=step_id,
             cause=cause,
@@ -139,6 +143,7 @@ class AssertFetchExceptionAction(AssertionBase):
             cause_value=cause_value,
             tval=tval,
             htval=htval,
+            htval_pte=htval_pte,
             gva_check=step.step.gva_check,
             expected_mode=step.step.expected_handler_mode,
             expected_spp=step.step.expected_spp,
@@ -218,11 +223,7 @@ class AssertFetchExceptionAction(AssertionBase):
                     name="tval",
                     val=f"({self.tval[0]} + {self.tval[1]})" if isinstance(self.tval, tuple) else self.tval,
                 ),
-                Operand(
-                    type=OperandType.SYMBOL if isinstance(self.htval, (str, tuple)) else OperandType.IMM,
-                    name="htval",
-                    val=f"(({self.htval[0]}_phys + {self.htval[1]}) >> 2)" if isinstance(self.htval, tuple) else (f"({self.htval}_phys >> 2)" if isinstance(self.htval, str) else self.htval),
-                ),
+                htval_operand(self.htval, self.htval_pte),
                 Operand(
                     type=OperandType.IMM,
                     name="gva_check",

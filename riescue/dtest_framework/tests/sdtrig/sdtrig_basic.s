@@ -30,16 +30,13 @@
 ;#page_mapping(lin_name=watch_lin, phys_name=watch_phys, v=1, r=1, w=1, x=1, a=1, d=1, pagesize=['4kb'])
 
 .section .code_super_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_user_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_machine_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 

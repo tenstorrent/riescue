@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .base import BaseAdapter
+from ..base_builder import default_bringup_cpuconfig
 from riescue.dtest_framework.config import Candidate
 from riescue.lib.toolchain import Toolchain, Spike, Whisper, Compiler, Disassembler
 import riescue.lib.enums as RV
@@ -39,12 +40,18 @@ class BringupArgsAdapter(BaseAdapter):
             else:
                 args.test_priv_mode = args.privilege_mode.upper()
 
+        # ISS choice first: it picks the default cpuconfig
+        if args.first_pass_iss is not None:
+            resource.first_pass_iss = args.first_pass_iss
+        if args.second_pass_iss is not None:
+            resource.second_pass_iss = args.second_pass_iss
+        if args.compare_iss is not None:
+            resource.compare_iss = args.compare_iss
+
         # configure feat manager builder
-        if args.cpuconfig is not None:
-            cpu_config = self.find_config(args.cpuconfig)
-            featmgr_builder.with_cpu_json(cpu_config)
-        else:
-            log.error("Using default memory map (not default cpuconfig). This is likely in error")
+        # cpuconfig before with_args: CpuConfigAdapter overwrites fields the CLI sets
+        cpuconfig = args.cpuconfig if args.cpuconfig is not None else default_bringup_cpuconfig(bool(args.big_endian) or resource.spike_first_pass)
+        featmgr_builder.with_cpu_json(self.find_config(cpuconfig))
         featmgr_builder.with_args(args)
 
         # filename
@@ -61,12 +68,6 @@ class BringupArgsAdapter(BaseAdapter):
             resource.user_config = self.find_config(args.user_config)
         if args.fp_config is not None:
             resource.fp_config = self.find_config(args.fp_config)
-        if args.first_pass_iss is not None:
-            resource.first_pass_iss = args.first_pass_iss
-        if args.second_pass_iss is not None:
-            resource.second_pass_iss = args.second_pass_iss
-        if args.compare_iss is not None:
-            resource.compare_iss = args.compare_iss
         if args.dump_instrs is not None:
             resource.dump_instrs = bool(args.dump_instrs)
         if args.combine_compliance_tests is not None:

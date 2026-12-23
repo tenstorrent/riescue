@@ -41,8 +41,7 @@
 2:
 
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 
@@ -55,8 +54,7 @@ test01:
 
     # Randomize the hstatus.VTVM and mstatus.TVM bist
     li a0, random_word
-    li x31, 0xf0001001 # Switch to machine mode
-    ecall
+    OS_SWITCH_TO_MACHINE
 
 .if PRIV_MODE_USER
 
@@ -184,8 +182,7 @@ test01:
 .endif
 
     li a0, 0 # clear mstatus.TVM and hstatus.VTVM
-    li x31, 0xf0001001 # Switch to machine mode
-    ecall
+    OS_SWITCH_TO_MACHINE
 
 .if PRIV_MODE_SUPER && !PAGING_MODE_DISABLE
 

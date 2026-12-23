@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from riescue.lib.feature_discovery import MARCH_EXTENSIONS
 from riescue.lib.rand import RandNum
 
-# FIXME: This relies heavily on Voyager2. It should be moved to riescue/voyager2 or made generic
+# FIXME: This relies heavily on one generator front end. It should move there or be made generic
 
 
 def csr_asm_name(csr_key: str, csr_obj: "CsrConfig") -> str:
@@ -20,13 +21,20 @@ def csr_asm_name(csr_key: str, csr_obj: "CsrConfig") -> str:
     RV32-only registers (the high halves, odd-numbered pmpcfg) get the same treatment for a
     related reason: on an RV64 target GAS encodes the name by number but clang rejects it
     outright ("system register 'hedelegh' is RV32 only"), and clang resolves the name against
-    its own table before it looks at symbols, so an equate cannot paper over it either."""
+    its own table before it looks at symbols, so an equate cannot paper over it either.
+
+    CSRs gated on a multi-letter extension the toolchain can't take in -march (not in
+    :data:`MARCH_EXTENSIONS`, e.g. smrnmi's mnstatus/mncause) are numeric too: the assembler
+    knows the name but rejects it without that extension ("system register use requires an
+    option to be enabled"), and the derived -march can never include it."""
     if csr_obj.config.get("rv32_only"):
         try:
             return f"0x{int(str(csr_obj.config.get('address', '')), 16):03X}"
         except (ValueError, TypeError):
             pass
-    if csr_obj.config.get("type") in ("Custom", "CFG", "uArch"):
+    required_feature = csr_obj.config.get("required_feature")
+    needs_number = isinstance(required_feature, str) and len(required_feature) > 1 and required_feature not in MARCH_EXTENSIONS
+    if needs_number or csr_obj.config.get("type") in ("Custom", "CFG", "uArch"):
         addr = csr_obj.config.get("address", "")
         try:
             return f"0x{int(str(addr), 16):03X}"

@@ -6,6 +6,7 @@ from typing import Any, Optional, TYPE_CHECKING, Union
 from enum import Enum, auto
 
 from coretp import TestStep, TestEnv, InstructionCatalog, Instruction, StepIR
+from coretp.step_ir import PteRefInput
 from coretp.step import CsrRead, CsrWrite, CsrDirectAccess
 from coretp.rv_enums import Category, OperandType, Extension, Xlen
 from coretp.isa.operands import Operand
@@ -71,6 +72,12 @@ class CsrReadAction(Action):
         # BUT only if we're not already in M-mode (where direct access works)
         if self.force_machine_mode and ctx_priv_mode != 0:  # 0 = M-mode index
             api_access = True
+        # A direct read explicitly requests a raw CSR instruction in the
+        # current privilege mode, commonly so AssertException can observe the
+        # resulting illegal-instruction trap.  It must override automatic
+        # promotion to the CSR syscall path.
+        if self.direct_read:
+            api_access = False
 
         if not api_access:
             return None  # non-api path: fall through to pick_instruction
@@ -116,6 +123,8 @@ class CsrReadAction(Action):
         # BUT only if we're not already in M-mode (where direct access works)
         if self.force_machine_mode and ctx_priv_mode != 0:  # 0 = M-mode index
             api_access = True
+        if self.direct_read:
+            api_access = False
 
         if not api_access:
             selected_instruction = ctx.instruction_catalog.get_instruction("csrr")
@@ -181,7 +190,7 @@ class CsrWriteAction(Action):
             return f"'{self.csr_name}', {self.operation}, {self.src}"
 
     @staticmethod
-    def write_value_and_operation(step: CsrWrite, inputs: "list[Union[str, int, tuple[Any, ...]]]") -> tuple[Optional[int], CsrOperation, Optional[str]]:
+    def write_value_and_operation(step: CsrWrite, inputs: "list[Union[str, int, tuple[Any, ...], PteRefInput]]") -> tuple[Optional[int], CsrOperation, Optional[str]]:
         """
         Helper function to get the write value and operation from a CsrWrite step
 
@@ -258,6 +267,10 @@ class CsrWriteAction(Action):
         # BUT only if we're not already in M-mode (where direct access works)
         if self.force_machine_mode and ctx_priv_mode != 0:  # 0 = M-mode index
             api_access = True
+        # As with CsrRead.direct_read, direct_write means that the CSR
+        # instruction itself must execute in the current privilege mode.
+        if self.direct_write:
+            api_access = False
 
         if self.expanded:
             return None
@@ -329,6 +342,8 @@ class CsrWriteAction(Action):
         # BUT only if we're not already in M-mode (where direct access works)
         if self.force_machine_mode and ctx_priv_mode != 0:  # 0 = M-mode index
             api_access = True
+        if self.direct_write:
+            api_access = False
 
         use_imm = False
         if self.write_value is not None and self.src is None:
@@ -719,6 +734,8 @@ class CsrDirectAccessAction(Action):
             "stvec",
             "vstvec",
         ]
+        # Vector CSRs, drawn only when the ISA has V
+        VECTOR_CSRS = ["vstart", "vxsat", "vxrm", "vcsr", "vl", "vtype", "vlenb"]
 
         # Map privilege to Accessibility filter
         accessibility_map = {
@@ -805,6 +822,9 @@ class CsrDirectAccessAction(Action):
                     )
                 names_to_csrs += list(csr_configs.keys())
         names_to_csrs = [name for name in names_to_csrs if name not in FILTERED_CSRS]
+        # The CSR database lists the vector CSRs for every ISA; drop them unless the ISA has V.
+        if not ctx.instruction_catalog.supports_extensions(Extension.V):
+            names_to_csrs = [name for name in names_to_csrs if name not in VECTOR_CSRS]
         csr_name = ctx.rng.choice(names_to_csrs)
         return csr_name
 

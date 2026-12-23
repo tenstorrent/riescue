@@ -7,6 +7,7 @@ import argparse
 from typing import TYPE_CHECKING
 
 from .base import BaseAdapter
+from ..base_builder import DEFAULT_CPUCONFIG
 from riescue.dtest_framework.config import Candidate
 from riescue.lib.toolchain import Toolchain
 import riescue.lib.enums as RV
@@ -29,18 +30,14 @@ class TpArgsAdapter(BaseAdapter):
         builder = builder
         cfg = builder.cfg
 
-        cfg.isa = args.isa
         cfg.test_plan_name = args.test_plan_name
         if args.scenarios is not None:
             cfg.scenarios = self._normalize_scenarios(args.scenarios)
 
         # configure feat manager builder
         # handle pass-through args
-        if args.cpuconfig is not None:
-            cpu_config = self.find_config(args.cpuconfig)
-            builder.featmgr_builder.with_cpu_json(cpu_config)
-        else:
-            log.error("Using default memory map (not default cpuconfig). This is likely in error")
+        # cpuconfig before with_args: CpuConfigAdapter overwrites fields the CLI sets
+        builder.featmgr_builder.with_cpu_json(self.find_config(args.cpuconfig if args.cpuconfig is not None else DEFAULT_CPUCONFIG))
         builder.featmgr_builder.with_args(args)
 
         # build tool chain — use build_both=True so missing ISS tools are

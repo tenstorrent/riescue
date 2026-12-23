@@ -50,6 +50,37 @@ class TestReservationAccounting(unittest.TestCase):
         self.assertEqual(cluster.available_memory, initial_available - 0x180)
         self.assertEqual(cluster.qualifier_size[RV.AddressQualifiers.ADDRESS_DRAM], initial_dram - 0x180)
 
+    def test_release_restores_the_free_byte_counts(self):
+        base = 0x80000000
+        space = AddressSpace(RandNum(seed=1), RV.AddressType.PHYSICAL)
+        space.define_segment(RV.AddressQualifiers.ADDRESS_DRAM, base, base + 0xFFF)
+        cluster = space.clusters[base.bit_length() - 1]
+        initial_available = cluster.available_memory
+        initial_dram = cluster.qualifier_size[RV.AddressQualifiers.ADDRESS_DRAM]
+
+        self.assertEqual(space.reserve_memory(base + 0x100, base + 0x2FF), [(base + 0x100, base + 0x2FF)])
+        self.assertEqual(space.reserve_memory(base, base + 0x1FF), [(base, base + 0xFF)])
+        space.release_memory(base + 0x80, base + 0x17F)
+        self.assertEqual(cluster.available_memory, initial_available - 0x200)
+        self.assertEqual(cluster.qualifier_size[RV.AddressQualifiers.ADDRESS_DRAM], initial_dram - 0x200)
+        self.assertEqual(list(cluster.allocated_addresses), [(base, base + 0x7F), (base + 0x180, base + 0x2FF)])
+        # Releasing free bytes changes nothing.
+        space.release_memory(base + 0x80, base + 0x17F)
+        space.release_memory(base, base + 0x2FF)
+        self.assertEqual(cluster.available_memory, initial_available)
+        self.assertEqual(cluster.qualifier_size[RV.AddressQualifiers.ADDRESS_DRAM], initial_dram)
+        self.assertEqual(len(cluster.allocated_addresses), 0)
+
+    def test_release_does_not_touch_a_cloned_branch(self):
+        base = 0x80000000
+        space = AddressSpace(RandNum(seed=1), RV.AddressType.PHYSICAL)
+        space.define_segment(RV.AddressQualifiers.ADDRESS_DRAM, base, base + 0xFFF)
+        space.reserve_memory(base, base + 0xFFF)
+        clone = space.clone(RandNum(seed=2))
+        clone.release_memory(base, base + 0xFFF)
+        self.assertTrue(space.check_overlap(base, base + 0xFFF))
+        self.assertFalse(clone.check_overlap(base, base + 0xFFF))
+
     def test_segment_defined_after_reservation_counts_only_free_bytes(self):
         base = 0x80000000
         space = AddressSpace(RandNum(seed=1), RV.AddressType.PHYSICAL)

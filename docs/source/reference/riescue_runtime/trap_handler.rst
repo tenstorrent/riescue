@@ -159,8 +159,8 @@ they jump to the stored VA directly. The M-mode trap handler fetches bare —
 M-mode instruction fetches are never translated — so before jumping it
 relocates the VA to a physical address assuming the handler lives in ``.code``:
 ``pa = va - align4k(code) + code_pa`` (the ``code``/``code_pa`` section equates,
-same idiom as exception-hook dispatch). When paging is disabled the relocation
-is an identity (``code_pa == align4k(code)``). Handler bodies must therefore
+same idiom as exception-hook dispatch). When nothing translates (paging and the
+G-stage disabled) the relocation is an identity (``code_pa == align4k(code)``). Handler bodies must therefore
 live in ``.code``.
 
 The expected-mode gate guards against ``medeleg`` randomization, mid-test
@@ -197,7 +197,7 @@ If the test needs to return control to the Test Environment, the Hart Context is
 Configuration
 -------------
 
-- ``cfiles``: Enable context saving/restoring for C file integration
+- ``save_restore_gprs``: Save and restore every GPR around the trap handler (``--save_restore_gprs``; ``--selfcheck`` enables it too)
 - ``medeleg``/``mideleg``: Control which exceptions are delegated to S-mode handlers
 - ``skip_instruction_for_unexpected``: Skip an instruction for unexpected exceptions
 - ``check_xtinst``: Check ``mtinst``/``htinst`` against the spec on every trap into

@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 import logging
-from typing import Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import riescue.lib.common as common
-from riescue.dtest_framework.lib.pma import PmaInfo, no_routing_on_pma, NO_ROUTING_ERROR, ncio_amo_clamped, warn_ncio_amo_clamp
-from riescue.dtest_framework.parser import ParsedPmaHint
+from riescue.dtest_framework.lib.pma import PmaInfo
+from riescue.dtest_framework.lib.pma.attrs import PMA_SPACE, PmaAttrs, PmaKind
+from riescue.dtest_framework.lib.pma.entries import EntryKind
+from riescue.dtest_framework.lib.pma.fixed_map import kind_default, parse_attrs, parse_value
+from riescue.riemap.labels import LabelSpace
 from riescue.dtest_framework.config.pma_config import PmaConfig, PmaRegionConfig
 from riescue.riemap.memory import Memory
 from riescue.lib.rand import RandNum
@@ -17,261 +20,56 @@ log = logging.getLogger(__name__)
 
 class PmaGenerator:
     """
-    Generates PMA regions from hints and configuration.
-    Respects the PMA region limit from ``PmaConfig.max_regions``.
+    Places the PMA regions configured in cpuconfig ``mmap.pma.regions``.
 
     :param pma_config: PMA configuration from cpuconfig.json (optional)
     :param memory: Memory configuration with DRAM/IO ranges
     :param rng: Random number generator for address allocation
+    :param space: The platform's attributes, which the regions' ``attributes`` are written in
+    :param resolve: Turns a region's ``attributes`` into the attributes it is programmed with; without it they are taken as written
     """
 
     DEFAULT_REGION_SIZE = 0x1000000  # 16MB default
 
-    def __init__(self, pma_config: Optional[PmaConfig], memory: Memory, rng: RandNum):
+    def __init__(
+        self,
+        pma_config: Optional[PmaConfig],
+        memory: Memory,
+        rng: RandNum,
+        space: LabelSpace = PMA_SPACE,
+        resolve: Optional[Callable[[Mapping[str, Any], str], PmaAttrs]] = None,
+    ):
+        self.space = space
+        self.resolve = resolve
         self.pma_config = pma_config or PmaConfig()
         self.memory = memory
         self.rng = rng
-        self.used_regions = 0
-        self.max_regions = self.pma_config.max_regions
         self.generated_regions: list[PmaInfo] = []
-        self.last_region: Optional[PmaInfo] = None
 
-    def generate_all(self, hints: list[ParsedPmaHint]) -> list[PmaInfo]:
+    def generate_all(self) -> list[PmaInfo]:
         """
-        Generate all PMA regions from hints and config.
+        Generate the configured regions in the order listed.
 
-        Order of generation:
-        1. Explicitly configured regions (not auto_generate)
-        2. Regions from hints (assembly + JSON)
-        3. Auto-generated regions from config
-
-        :param hints: List of parsed PMA hints from test file
         :return: List of generated PmaInfo objects
         """
-        all_regions = []
-
-        # First, add explicitly configured regions (not auto_generate)
         for region_cfg in self.pma_config.regions:
-            if not region_cfg.auto_generate:
-                pma_info = self._create_pma_from_config(region_cfg)
-                all_regions.append(pma_info)
-                self.generated_regions.append(pma_info)  # Track for adjacent_to lookups
-                self.used_regions += 1
-                self.last_region = pma_info
-                log.debug(f"Added configured PMA region: {pma_info.pma_name} at 0x{pma_info.pma_address:x}")
+            pma_info = self._create_pma_from_config(region_cfg)
+            self.generated_regions.append(pma_info)
+            log.debug(f"Added configured PMA region: {pma_info.pma_name} at 0x{pma_info.pma_address:x}")
+        return list(self.generated_regions)
 
-        # Convert JSON hints to ParsedPmaHint and add to hints list
-        from riescue.dtest_framework.config.pma_config import PmaHintConfig
-
-        json_hints = [self._convert_json_hint_to_parsed(hint_cfg) for hint_cfg in self.pma_config.hints]
-        all_hints = hints + json_hints
-
-        # Then, generate from hints
-        for hint in all_hints:
-            regions = self.generate_from_hint(hint)
-            all_regions.extend(regions)
-
-        # Finally, add auto-generated regions from config
-        for region_cfg in self.pma_config.regions:
-            if region_cfg.auto_generate:
-                pma_info = self._create_pma_from_config(region_cfg)
-                all_regions.append(pma_info)
-                self.used_regions += 1
-                self.last_region = pma_info
-                log.debug(f"Added auto-generated PMA region: {pma_info.pma_name} at 0x{pma_info.pma_address:x}")
-
-        self.generated_regions = all_regions
-        return all_regions
-
-    def generate_from_hint(self, hint: ParsedPmaHint) -> list[PmaInfo]:
-        """
-        Generate PMA regions from a single hint.
-
-        :param hint: Parsed PMA hint
-        :return: List of generated PmaInfo objects
-        """
-        # Expand combinations
-        combinations = self._expand_combinations(hint)
-
-        # Apply min/max limits
-        if hint.min_regions is not None:
-            if len(combinations) < hint.min_regions:
-                log.warning(f"PMA hint '{hint.name}' requests min_regions={hint.min_regions}, " f"but only {len(combinations)} combinations available. Using all combinations.")
-            else:
-                # Ensure we have at least min_regions
-                pass  # We'll use all available combinations
-
-        if hint.max_regions is not None:
-            combinations = combinations[: hint.max_regions]
-
-        # Check available slots
-        available = self.max_regions - self.used_regions
-        if len(combinations) > available:
-            log.warning(f"PMA hint '{hint.name}' requests {len(combinations)} regions, " f"but only {available} slots available. Truncating to {available} regions.")
-            combinations = combinations[:available]
-
-        if not combinations:
-            log.warning(f"PMA hint '{hint.name}' has no valid combinations, skipping")
-            return []
-
-        # Generate regions for each combination
-        regions = []
-        for idx, combo in enumerate(combinations):
-            region = self._generate_region(combo, hint, idx)
-            regions.append(region)
-            self.used_regions += 1
-            self.last_region = region
-            log.debug(f"Generated PMA region from hint '{hint.name}': {region.pma_name} " f"at 0x{region.pma_address:x}, size 0x{region.pma_size:x}")
-
-        return regions
-
-    def _expand_combinations(self, hint: ParsedPmaHint) -> list[dict]:
-        """
-        Expand hint into all possible combinations.
-
-        If specific combinations are provided, use those.
-        Otherwise, generate cartesian product of all attribute lists.
-
-        :param hint: Parsed PMA hint
-        :return: List of combination dictionaries
-        """
-        # If specific combinations provided, use those
-        if hint.combinations:
-            return self._dedupe_combinations([self._clamp_explicit_combo(hint, combo) for combo in hint.combinations])
-
-        # Otherwise, generate cartesian product
-        combinations = []
-
-        # Get all attribute lists with defaults
-        memory_types = hint.memory_types or ["memory"]
-        cacheability = hint.cacheability or ["cacheable"]
-        combining = hint.combining or ["noncombining"]
-        rwx_combos = hint.rwx_combos or ["rwx"]
-        amo_types = hint.amo_types or ["arithmetic"]
-        # routing=[None] drops the key from every combo, so no explicit routing reaches PmaInfo under the flag
-        if no_routing_on_pma():
-            if hint.routing:
-                raise ValueError(f"{NO_ROUTING_ERROR} (got ;#pma_hint routing={hint.routing} on {hint.name!r})")
-            routing = [None]
-        else:
-            routing = hint.routing or ["coherent"]
-
-        # Generate all combinations; cacheable memory only accepts amo_type=arithmetic, so those cross-terms are dropped
-        for mem_type in memory_types:
-            for rwx in rwx_combos:
-                for amo in amo_types:
-                    for route in routing:
-                        route_kv = {} if route is None else {"routing": route}
-                        if mem_type == "memory":
-                            for cache in cacheability:
-                                if cache == "cacheable" and amo != "arithmetic":
-                                    log.warning(f"pma_hint: skipping cacheable memory combo with amo_type={amo!r}; cacheable memory requires pmacfg[6:5]=0b11")
-                                    continue
-                                combo = {"memory_type": mem_type, "cacheability": cache, "rwx": rwx, "amo_type": self._clamp_combo_amo(hint, mem_type, cache, amo), **route_kv}
-                                combinations.append(combo)
-                        elif mem_type == "io":
-                            for comb in combining:
-                                combo = {"memory_type": mem_type, "combining": comb, "rwx": rwx, "amo_type": self._clamp_combo_amo(hint, mem_type, None, amo), **route_kv}
-                                combinations.append(combo)
-                        else:  # ch0, ch1
-                            combo = {"memory_type": mem_type, "rwx": rwx, "amo_type": self._clamp_combo_amo(hint, mem_type, None, amo), **route_kv}
-                            combinations.append(combo)
-
-        # Clamping collapses amo_types=[none, arithmetic] on io into one shape; do not repeat it
-        return self._dedupe_combinations(combinations)
-
-    def _clamp_explicit_combo(self, hint: ParsedPmaHint, combo: dict) -> dict:
-        """Apply the NC/IO clamp to a combinations=[...] entry, which skips the expansion above."""
-        memory_type = combo.get("memory_type", "memory")
-        cacheability = combo.get("cacheability") if memory_type == "memory" else None
-        if not ncio_amo_clamped(memory_type, cacheability):
-            return combo
-        warn_ncio_amo_clamp(f"pma_hint {hint.name!r}", memory_type, cacheability, combo.get("amo_type", "arithmetic"))
-        return {**combo, "amo_type": "none"}
-
-    def _clamp_combo_amo(self, hint: ParsedPmaHint, memory_type: str, cacheability: Optional[str], amo: str) -> str:
-        """Force AMONone on NC/IO when the knob is off, warning only if the hint named amo_types."""
-        if not ncio_amo_clamped(memory_type, cacheability):
-            return amo
-        if hint.amo_types:
-            warn_ncio_amo_clamp(f"pma_hint {hint.name!r}", memory_type, cacheability, amo)
-        return "none"
-
-    @staticmethod
-    def _dedupe_combinations(combinations: list[dict]) -> list[dict]:
-        """Drop combos that became byte-identical after clamping, preserving first-seen order."""
-        seen = set()
-        unique = []
-        for combo in combinations:
-            key = tuple(sorted(combo.items()))
-            if key in seen:
-                continue
-            seen.add(key)
-            unique.append(combo)
-        return unique
-
-    def _generate_region(self, combo: dict, hint: ParsedPmaHint, idx: int) -> PmaInfo:
-        """
-        Generate a single PMA region from combination.
-
-        :param combo: Combination dictionary with PMA attributes
-        :param hint: Original hint (for adjacent placement)
-        :param idx: Index of this combination in the hint
-        :return: PmaInfo object
-        """
-        # Find address space
-        base, size = self._find_address_space(combo, hint)
-
-        # Parse RWX
-        rwx = combo.get("rwx", "rwx")
-        read = "r" in rwx
-        write = "w" in rwx
-        execute = "x" in rwx
-
-        # Generate name
-        name = combo.get("name", f"pma_{hint.name}_{idx}")
-
-        # Create PmaInfo
-        pma_info = PmaInfo(
-            pma_name=name,
-            pma_address=base,
-            pma_size=size,
-            pma_memory_type=combo["memory_type"],
-            pma_read=read,
-            pma_write=write,
-            pma_execute=execute,
-            pma_amo_type=combo.get("amo_type", "arithmetic"),
-            pma_rsrv=combo.get("rsrv"),
-            pma_cacheability=combo.get("cacheability", "cacheable"),
-            pma_combining=combo.get("combining", "noncombining"),
-            pma_routing_to=combo.get("routing"),
-            pma_valid=True,
-        )
-
-        return pma_info
-
-    def _find_address_space(self, combo: dict, hint: ParsedPmaHint) -> tuple[int, int]:
+    def _find_address_space(self, kind: PmaKind, size: int) -> int:
         """
         Find available address space for PMA region.
 
-        :param combo: Combination dictionary
-        :param hint: Original hint (for adjacent placement)
-        :return: Tuple of (base_address, size)
+        :param kind: Whether the region is main memory or I/O
+        :param size: Region size
+        :return: Base address
         """
-        # Use hint size if specified, otherwise default
-        size = hint.size if hint.size is not None else self.DEFAULT_REGION_SIZE
-
         alignment = self._napot_alignment(size)
 
-        # If adjacent requested, place next to last region
-        if hint.adjacent and self.last_region:
-            base = self.last_region.pma_address + self.last_region.pma_size
-            base = self._align_up(base, alignment)
-            log.debug(f"Placing adjacent PMA region at 0x{base:x}")
-            return base, size
-
         # Otherwise, find space in appropriate memory type
-        if combo["memory_type"] == "memory":
+        if kind is PmaKind.MAIN:
             # Use DRAM range
             if self.memory.dram_ranges:
                 dram_range = self.memory.dram_ranges[0]
@@ -289,7 +87,7 @@ class PmaGenerator:
                 base = 0x10000000  # Default IO address
                 log.warning("No IO range available, using default address 0x10000000")
 
-        return self._align_up(base, alignment), size
+        return self._align_up(base, alignment)
 
     @staticmethod
     def _align_up(value: int, alignment: int) -> int:
@@ -364,53 +162,22 @@ class PmaGenerator:
             else:
                 log.warning(f"Region '{region_cfg.name}' specified adjacent_to '{region_cfg.adjacent_to}' but region not found")
 
+        raw = dict(region_cfg.attributes)
+        kind = parse_value(self.space.attr("kind"), raw.get("kind", "main"))
+        assert isinstance(kind, PmaKind)
+        where = f"mmap.pma region {region_cfg.name!r}"
+        attrs = self.resolve(raw, where) if self.resolve is not None else parse_attrs(raw, kind_default(kind), self.space, where)
+
         # If base not set, find space
         if base is None:
-            # Create a dummy hint for address space finding
-            dummy_hint = ParsedPmaHint()
-            # Convert attributes to combo format expected by _find_address_space
-            attrs = region_cfg.attributes
-            combo = {
-                "memory_type": attrs.memory_type,
-                "cacheability": attrs.cacheability,
-                "combining": attrs.combining,
-            }
-            base, size = self._find_address_space(combo, dummy_hint)
+            base = self._find_address_space(kind, size)
 
-        # Create PmaInfo
-        attrs_dict = region_cfg.attributes.to_pma_info_dict()
-        pma_info = PmaInfo(pma_name=region_cfg.name, pma_address=base, pma_size=size, pma_valid=True, **attrs_dict)
-
-        return pma_info
-
-    def _convert_json_hint_to_parsed(self, hint_cfg) -> ParsedPmaHint:
-        """
-        Convert PmaHintConfig from JSON to ParsedPmaHint.
-
-        :param hint_cfg: PmaHintConfig from JSON
-        :return: ParsedPmaHint object
-        """
-        from riescue.dtest_framework.config.pma_config import PmaHintConfig
-
-        # Create ParsedPmaHint with all fields from JSON hint
-        # Note: PmaHintConfig currently only stores combinations, not the attribute lists
-        # format (memory_types, cacheability, etc.). If JSON hints use that format,
-        # they would need to be expanded to combinations during PmaHintConfig.from_dict()
-        parsed_hint = ParsedPmaHint(
-            name=hint_cfg.name,
-            combinations=hint_cfg.combinations,
-            adjacent=hint_cfg.adjacent,
-            min_regions=hint_cfg.min_regions,
-            max_regions=hint_cfg.max_regions,
-            size=hint_cfg.size,  # Size support added
-        )
-
-        return parsed_hint
+        return PmaInfo(pma_name=region_cfg.name, pma_address=base, pma_size=size, attrs=attrs, kind=EntryKind.REQUESTED)
 
 
 class PmaRandomizer:
     """
-    Generates randomized decoy PMA regions with whisper-legal pmacfg/pmamask values.
+    Generates randomized decoy PMA regions with attributes the core's entries can take.
 
     Regions are NAPOT-placed in holes of the physical address space (callers pass every occupied
     interval via ``blocked``) so they are live under first-match-wins entry priority. A subset of
@@ -419,6 +186,8 @@ class PmaRandomizer:
     :param rng: Random number generator (all draws are seeded/deterministic)
     :param mask_pct: Percent probability [0-100] that a region gets a nonzero pmamask
     :param phys_addr_bits: Physical address width; placement stays below 2**phys_addr_bits
+    :param legal: The attribute sets a programmable entry may take
+    :param maskable: Whether an entry can ignore address bits above its size
     """
 
     MIN_SIZE_LOG2 = 12  # 4KB, whisper minimum legal region size
@@ -428,16 +197,20 @@ class PmaRandomizer:
     MASK_ATTEMPTS = 8
     # Mask shape strategies: structured patterns exercise more of the pmamask compare space
     MASK_STRATEGY_WEIGHTS = {"subset": 35, "contiguous": 20, "single_bit": 15, "dense": 10, "sparse_low": 10, "sparse_high": 10}
-    MEMORY_TYPE_WEIGHTS = {"memory": 88, "io": 10, "ch0": 1, "ch1": 1}
-    # Effective decoy mix: ~78% cacheable / ~10% noncacheable / 10% io / 2% ch0+ch1
-    CACHEABILITY_WEIGHTS = {"cacheable": 8, "noncacheable": 1}
-    # IO-type legal rwx combos: whisper rejects write-without-read
-    IO_RWX_CHOICES = [(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1), (1, 1, 0), (1, 1, 1)]
+    #: How often a decoy is main memory rather than I/O, in percent
+    MAIN_MEMORY_PCT = 88
+    #: Cacheable against non-cacheable main memory
+    CACHEABLE_WEIGHTS = {True: 8, False: 1}
+    #: I/O off any channel against I/O on one
+    OFF_CHANNEL_WEIGHTS = {True: 5, False: 1}
 
-    def __init__(self, rng: RandNum, mask_pct: int, phys_addr_bits: int):
+    def __init__(self, rng: RandNum, mask_pct: int, phys_addr_bits: int, legal: Sequence[PmaAttrs] = (), maskable: bool = True):
         self.rng = rng
         self.mask_pct = mask_pct
         self.phys_addr_bits = phys_addr_bits
+        self.maskable = maskable
+        self._main = [a for a in legal if a.kind is PmaKind.MAIN]
+        self._io = [a for a in legal if a.kind is PmaKind.IO]
 
     def generate(self, count: int, blocked: list[tuple[int, int]]) -> list[PmaInfo]:
         """
@@ -455,7 +228,7 @@ class PmaRandomizer:
                 log.warning(f"PMA randomizer: no free NAPOT hole after {self.PLACEMENT_RETRIES} tries; " f"truncating to {len(regions)} of {count} regions")
                 break
             base, size = placement
-            pma_info = PmaInfo(pma_name=f"pma_rand_{idx}", pma_address=base, pma_size=size, pma_valid=True, pma_randomized=True, **self._random_legal_attributes())
+            pma_info = PmaInfo(pma_name=f"pma_rand_{idx}", pma_address=base, pma_size=size, pma_randomized=True, attrs=self._random_legal_attributes(), kind=EntryKind.DECOY)
             # Check masks against occupied (not just blocked) so a masked decoy's scattered
             # windows cannot shadow an earlier decoy under first-match-wins priority
             self.apply_random_mask(pma_info, occupied)
@@ -464,47 +237,20 @@ class PmaRandomizer:
             log.info(f"Randomized PMA region: {pma_info} mask=0x{pma_info.pma_mask:x}")
         return regions
 
-    def _random_legal_attributes(self) -> dict:
-        """Pick a random attribute combo for a decoy region (faulting flavors included).
+    def _random_legal_attributes(self) -> PmaAttrs:
+        """A random attribute set for a decoy region, faulting flavors included.
 
-        pmacfg[6:5] is the 2-bit amo type: cacheable main memory is pinned to 0b11 (arithmetic), every
-        other region rolls freely over 0b00-0b11. Routing (bit 8) follows whisper's isLegalPmacfg unless
-        a non-legacy_pma target has retired it, in which case no decoy carries a routing request.
+        Mostly main memory and mostly cacheable, with I/O mostly off any channel, so decoys look like
+        the memory a test is likely to run into; each of those groups is drawn uniformly.
         """
-        memory_type = self.rng.random_choice_weighted(self.MEMORY_TYPE_WEIGHTS)
-        if memory_type == "memory":
-            read, write, execute = self.rng.random_entry_in([(1, 1, 1), (0, 0, 0)])
-            cacheability = self.rng.random_choice_weighted(self.CACHEABILITY_WEIGHTS)
-            combining = "noncombining"
+        main = bool(self._main) and (not self._io or self.rng.with_probability_of(self.MAIN_MEMORY_PCT))
+        if main:
+            groups = {True: [a for a in self._main if a.cacheable], False: [a for a in self._main if not a.cacheable]}
+            weights = {key: self.CACHEABLE_WEIGHTS[key] for key, members in groups.items() if members}
         else:
-            read, write, execute = self.rng.random_entry_in(self.IO_RWX_CHOICES)
-            cacheability = "cacheable"  # unused: bit 7 encodes combining for non-memory types
-            combining = self.rng.random_entry_in(["combining", "noncombining"])
-        if memory_type == "memory" and cacheability == "cacheable":
-            amo_type = "arithmetic"  # pmacfg[6:5]=0b11 is the only legal amo type on cacheable main memory
-        else:
-            # The draw stays even when clamped, so decoy placement is bit-identical across the knob
-            amo_type = self.rng.random_entry_in(["none", "swap", "logical", "arithmetic"])
-            if ncio_amo_clamped(memory_type, cacheability):
-                amo_type = "none"  # a random draw is not a user request, so no warning here
-        if no_routing_on_pma():
-            routing_to = None
-        elif memory_type != "memory":
-            routing_to = "noncoherent"  # whisper's isLegalPmacfg rejects a coherent io/ch region
-        elif cacheability == "cacheable":
-            routing_to = "coherent"  # cacheable main memory must be coherent
-        else:
-            routing_to = self.rng.random_entry_in(["coherent", "noncoherent"])
-        return {
-            "pma_memory_type": memory_type,
-            "pma_read": read,
-            "pma_write": write,
-            "pma_execute": execute,
-            "pma_amo_type": amo_type,
-            "pma_cacheability": cacheability,
-            "pma_combining": combining,
-            "pma_routing_to": routing_to,
-        }
+            groups = {True: [a for a in self._io if a.channel is None], False: [a for a in self._io if a.channel is not None]}
+            weights = {key: self.OFF_CHANNEL_WEIGHTS[key] for key, members in groups.items() if members}
+        return self.rng.random_entry_in(groups[self.rng.random_choice_weighted(weights)])
 
     def _place_napot(self, occupied: list[tuple[int, int]]) -> Optional[tuple[int, int]]:
         """Find a size-aligned NAPOT (base, size) below 2^phys_addr_bits avoiding occupied intervals."""
@@ -533,6 +279,8 @@ class PmaRandomizer:
         :param force: Skip the mask_pct roll and always attempt masking (pma_masked requests)
         :return: True if a nonzero mask was applied
         """
+        if not self.maskable:
+            return False
         if not force and not self.rng.with_probability_of(self.mask_pct):
             return False
         size_bits = common.msb(pma_info.pma_size)

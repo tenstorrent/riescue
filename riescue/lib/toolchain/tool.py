@@ -97,7 +97,7 @@ class Tool(ABC):
             return riescue_relative
         raise FileNotFoundError(f"Couldn't find filepath {riescue_relative} Tried relative to current directory and library [{riescue_relative}]")
 
-    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None) -> subprocess.CompletedProcess:
+    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None, stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
         """
         Run the executable with args, returns CompletedProcess.
         Use output_file to pipe all stdout to a file. stderr piped to terminal
@@ -105,6 +105,7 @@ class Tool(ABC):
         :param output_file: file to pipe output to
         :param cwd: working directory to run the command in
         :param timeout: timeout for the command
+        :param stdin_text: text fed to the tool's standard input (e.g. interactive ISS commands)
 
         :raises ToolchainError if tool failed to run
         """
@@ -118,10 +119,10 @@ class Tool(ABC):
                 raise TypeError(f"Expected output_file to be a Path, got {type(output_file)}. Cannot pipe to output file")
             log.info(f"{run_str} > {str(output_file)}")
             with output_file.open("w") as f:
-                process = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, text=True, cwd=cwd, timeout=timeout)
+                process = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, text=True, cwd=cwd, timeout=timeout, input=stdin_text)
         else:
             log.info(run_str)
-            process = subprocess.run(cmd, text=True, cwd=cwd, timeout=timeout, stderr=subprocess.PIPE)
+            process = subprocess.run(cmd, text=True, cwd=cwd, timeout=timeout, stderr=subprocess.PIPE, input=stdin_text)
 
         if process.returncode == 139:
             self._raise_toolchain_error(process, kind=ToolFailureType.SEGFAULT, error_text=process.stderr)
@@ -153,15 +154,9 @@ class Tool(ABC):
 
 class Compiler(Tool):
     """
-    Default compiler march uses GCC march.
+    GCC-style compiler. ``-march`` is only passed when ``compiler_march`` is set; otherwise callers derive it
+    from the cpuconfig's enabled features (:meth:`FeatureDiscovery.get_compiler_march_string`).
     """
-
-    default_compiler_march = (
-        "rv64imafdcvh_svinval_zfh_zba_zbb_zbc_zbs_zifencei_zicsr_zca_zvkned_zicbom_zicbop_zicboz_zacas_zawrs_zihintpause_zihintntl"
-        "_zvbb1_zicond_zvkg_zvkn_zvbc_zfa_zk_zksed_zksh_zvfbfmin_zvfbfwma_zfbfmin"
-    )
-
-    default_compiler_march_no_vector = "rv64imafdch_svinval_zfh_zba_zbb_zbc_zbs_zifencei_zicsr_zca_zicbom_zicbop_zicboz_zacas_zawrs_zihintpause_zihintntl_zicond_zfa_zk_zksed_zksh_zfbfmin"
 
     def __init__(
         self,
@@ -170,14 +165,16 @@ class Compiler(Tool):
         compiler_march: str = "",
         test_equates: Optional[list[str]] = None,
         abi: Optional[str] = None,
+        timeout: int = 90,
     ):
+        self.timeout = timeout
         if compiler_opts is None:
             compiler_opts = []
         if test_equates is None:
             test_equates = []
 
-        if not compiler_march:
-            compiler_march = self.default_compiler_march
+        self.march_overridden = bool(compiler_march) or any(opt.startswith("-march") for opt in compiler_opts)
+        self.mabi_overridden = abi is not None or any(opt.startswith("-mabi") for opt in compiler_opts)
 
         args = [
             "-static",
@@ -189,8 +186,10 @@ class Compiler(Tool):
             # defaults to this; clang defaults to PIC, where `la` becomes a GOT load and
             # every one fails with "relocation truncated to fit: R_RISCV_GOT_HI20".
             "-fno-pic",
-            f"-march={compiler_march}",
-        ] + compiler_opts
+        ]
+        if compiler_march:
+            args.append(f"-march={compiler_march}")
+        args += compiler_opts
 
         if abi is not None:
             args.append(f"-mabi={abi}")
@@ -206,8 +205,9 @@ class Compiler(Tool):
         # fmt: off
         compiler_parser.add_argument("--compiler_path", type=Path, default=None, help="Path to compiler executable. If not provided, will use RV_GCC environment variable")
         compiler_parser.add_argument("--compiler_opts", nargs="*", default=[], help="Additional args to pass to the compiler")
-        compiler_parser.add_argument("--compiler_march", type=str, default=None, help="march to pass to compiler. If not provided and config.json is available, will be generated from enabled features")   # noqa: E501
+        compiler_parser.add_argument("--compiler_march", type=str, default=None, help="march to pass to compiler. If not provided, generated from the cpuconfig's enabled features")   # noqa: E501
         compiler_parser.add_argument("--compiler_mabi", type=str, default=None, help="ABI to use for compiler. Leave unset to use compiler default")   # noqa: E501
+        compiler_parser.add_argument("--compile_timeout", type=int, default=90, help="Seconds each compile or link step may run before it is killed. Raise it for very large tests")   # noqa: E501
         compiler_parser.add_argument("--test_equates", "-teq", action="append", help="Variables to have compiler define with -Dkey=value. e.g \n\t--test_equates EQUATE1=0x1 \nCan use multiple times, e.g. \n\t-teq A=1 -teq B=2.")  # noqa: E501
         # fmt: on
 
@@ -221,7 +221,13 @@ class Compiler(Tool):
             compiler_opts=args.compiler_opts,
             compiler_march=march_override or args.compiler_march,
             test_equates=args.test_equates,
+            abi=args.compiler_mabi,
+            timeout=args.compile_timeout,
         )
+
+    def run(self, output_file=None, cwd=None, timeout: Optional[int] = None, args: Optional[list[str]] = None, stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
+        """Run the compiler; ``timeout`` defaults to this compiler's ``timeout``."""
+        return super().run(output_file=output_file, cwd=cwd, timeout=self.timeout if timeout is None else timeout, args=args, stdin_text=stdin_text)
 
     def _classify(self, process: subprocess.CompletedProcess, output_file: Optional[Path]):
         if process.returncode != 0:
@@ -319,13 +325,10 @@ class Spike(Tool):
         args = spike_args + ["-l", "--log-commits"]
         tool_name = "spike" if third_party_spike else "tt_spike"
 
-        if spike_isa:
-            self.spike_isa = spike_isa
-        else:
-            if third_party_spike:
-                self.spike_isa = "RV64IMAFDCVH_zba_zbb_zbc_zfh_zbs_zfbfmin_zvfh_zvbb_zvbc_zvfbfmin_zvfbfwma_zvkg_zvkned_zvl256b_zve64d_zicond_svpbmt_svnapot"
-            else:
-                self.spike_isa = "RV64IMAFDCVH_zba_zbb_zbc_zfh_zbs_zfbfmin_zvfh_zvbb_zvbc_zvfbfmin_zvfbfwma_zvkg_zvkned_zvknhb_zicond_svpbmt_sstc_zicntr_svnapot"
+        # Without --spike_isa, callers set spike_isa from the cpuconfig (set_isa_from_features)
+        self.isa_overridden = bool(spike_isa)
+        self.spike_isa = spike_isa
+        self.third_party_spike = third_party_spike
 
         if not third_party_spike:
             self.varch = {"vlen": 256, "elen": 64}
@@ -352,8 +355,18 @@ class Spike(Tool):
         if process.returncode != 0:
             self._raise_toolchain_error(process, ToolFailureType.NONZERO_EXIT)
 
-    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None):
+    def run(self, output_file=None, cwd=None, timeout=90, args: Optional[list[str]] = None, stdin_text: Optional[str] = None):
         raise NotImplementedError("Use run_iss() instead of run() for this tool.")
+
+    def set_isa_from_features(self, spike_isa: str, vector: bool) -> None:
+        """
+        Use a cpuconfig-derived ``--isa`` unless ``--spike_isa`` was given. Upstream spike has no ``--varch``, so its vector length goes in the ISA.
+        """
+        if self.isa_overridden:
+            return
+        self.spike_isa = spike_isa
+        if self.third_party_spike and vector:
+            self.spike_isa += "_zvl256b_zve64d"
 
     @staticmethod
     def _spike_supports_misaligned(spike_executable) -> bool:

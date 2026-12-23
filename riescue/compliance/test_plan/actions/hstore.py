@@ -101,7 +101,7 @@ class HStoreAction(Action):
         if self.op is not None:
             selected_instruction = ctx.instruction_catalog.get_instruction(self.op)
         else:
-            instruction_choices = ctx.instruction_catalog.filter(
+            instruction_choices = ctx.pick_candidates(
                 category=Category.HYPERVISOR | Category.CONTROL,
                 extension=Extension.H,
             )

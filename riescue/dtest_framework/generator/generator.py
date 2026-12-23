@@ -4,9 +4,8 @@
 import re
 import io
 import logging
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 import copy
 
 import riescue.riemap.addrgen as addrgen
@@ -14,24 +13,36 @@ import riescue.riemap.resolve as resolve
 import riescue.lib.common as common
 import riescue.lib.enums as RV
 from riescue.dtest_framework.runtime.rand_mem_breakpoint import apply as apply_rand_mem_breakpoint
-from riescue.dtest_framework.runtime.loader import decoy_pma_budget
+from riescue.dtest_framework.runtime.tb_trigger_points import apply as apply_tb_trigger_points
 from riescue.dtest_framework.runtime.rand_mem_breakpoint import apply_icount_park as apply_rand_mem_icount_park
 from riescue.dtest_framework.runtime.selfcheck import SELFCHECK_CHECKSUM_SIZE
 from riescue.dtest_framework.runtime.test_execution_logger import TEST_EXECUTION_DATA_PER_HART_SIZE
 from riescue.lib.address import Address
 from riescue.lib.numgen import NumGen
 from riescue.lib.rand import RandNum
-from riescue.dtest_framework.pool import Pool, PageMapInfo, PageInfo
-from riescue.dtest_framework.parser import PmaInfo, ParsedPageMapping, Parser, ParsedRandomData
-from riescue.dtest_framework.lib.pma import warn_ncio_amo_clamp
+from riescue.dtest_framework.runtime.debug_rom import DEFAULT_DEBUG_ROM_SIZE
+from riescue.dtest_framework.pool import Pool, PageInfo, gpa_equate_name, phys_equate_name
+from riescue.dtest_framework.page_maps import declare_page_maps
+from riescue.dtest_framework.parser import PmaInfo, ParsedPageMapping, ParsedRandomAddress, Parser, ParsedRandomData, pte_key_name, pte_option_suffix
+from riescue.dtest_framework.lib.pma.attrs import PmaAttrs, PmaKind, from_label, to_label
+from riescue.dtest_framework.lib.pma.entries import EntryKind, Fixed, Masked, SlotState
+from riescue.riemap.domains import DomainConflict, DomainPlan, NeedFailure
+from riescue.riemap.labels import Cube
+from riescue.riemap.errors import RieMapError
+from riescue.riemap.addrgen.types import ExcludedRegion
+from riescue.dtest_framework.lib.pma.fixed_map import fixed_regions
+from riescue.dtest_framework.lib.pma.request import PmaUnsupportedError, by_preference, compile_keys, configured_attrs
+from riescue.dtest_framework.lib.pmp import PMP_SPACE, PmpInfo, PmpRegion, pmp_legal_labels
+from riescue.dtest_framework.lib.attr_region import AttrDomains, RegionOption, RegionShare
 from riescue.dtest_framework.config import FeatMgr
+from riescue.dtest_framework.config.featmanager import bare_vs_over_gstage, gstage_active
 from riescue.dtest_framework.config.pma_config import MAX_PMA_REGIONS
-from riescue.dtest_framework.generator.pt_request_builder import build_page_tables, SectionAddr, SectionSpec, _Placement
+from riescue.dtest_framework.generator.pt_request_builder import build_page_tables, MAX_GLEAF_PIECES, pte_pma_frames, pte_root_target, SectionAddr, SectionSpec, _Placement
 from riescue.dtest_framework.lib.pma_generator import PmaGenerator, PmaRandomizer
 from riescue.dtest_framework.generator.assembly_writer import AssemblyWriter
 from riescue.dtest_framework.artifacts import GeneratedFiles
-from riescue.riemap.memory import DramRange, IoRange
-from riescue.lib.enums import PmpAttributes
+from riescue.riemap.memory import IoRange
+from riescue.riemap.request import AttrDomain, Host, MemoryRegion, Need
 
 log = logging.getLogger(__name__)
 
@@ -39,24 +50,6 @@ log = logging.getLogger(__name__)
 def pma_fixed_region_name(range_name: str) -> str:
     """The PMA region name a fixed memory-map window is published under (``pma_<range name>``)."""
     return f"pma_{range_name}"
-
-
-@dataclass
-class PmaRegionBinding:
-    """Provenance for one pre-allocated PMA region: the :class:`PmaInfo` itself, plus
-    whether the read-back must register it into ``pool.pma_regions``.
-
-    Decided at the exact moment :meth:`Generator._pre_allocate_pma_regions_for_in_pma`
-    resolves an ``in_pma`` address to a region: a brand-new region (never seen by the
-    pool before) must be registered once its address is read back
-    (``register_on_readback=True``); a reused hint region, an adopted randomized decoy,
-    or a region shared with an earlier ``in_pma`` address in this same pre-allocation
-    pass is already tracked elsewhere (``pool.pma_regions`` or ``pool.pma_random_regions``)
-    and must NOT be registered again, or it would double-count a PMA entry at emission.
-    """
-
-    info: PmaInfo
-    register_on_readback: bool
 
 
 class Generator:
@@ -68,15 +61,17 @@ class Generator:
     4. Processes init_mem constructs.
     """
 
-    _OS_SHARED_PAGE_MAP_NAMES = frozenset({"map_os", "map_hyp"})
-
     def __init__(self, rng: RandNum, pool: Pool, featmgr: FeatMgr, run_dir=Path.cwd()) -> None:
         self.pool = pool
         self.rng = rng
         self.featmgr = featmgr
-        # Auto-enable debug_mode when ;#discrete_debug_test() is present in the test
-        if self.pool.get_parsed_discrete_debug_test() is not None:
+        # ;#debug_block() switches debug mode on; the ROM then needs an address from cpuconfig or the CLI
+        if self.pool.get_parsed_debug_blocks():
             self.featmgr.debug_mode = True
+            if self.featmgr.debug_rom_address is None:
+                raise ValueError(";#debug_block() needs a debug ROM address: set mmap.io.debug_rom.address in the cpu config")
+        if self.featmgr.debug_mode and self.featmgr.debug_rom_size is None:
+            self.featmgr.debug_rom_size = DEFAULT_DEBUG_ROM_SIZE
         self.numgen = NumGen(self.rng)
         self.numgen.default_genops()
 
@@ -110,132 +105,59 @@ class Generator:
             self.io_sections.append("imsic_mfile")
         if self.featmgr.io_imsic_sfile_addr is not None:
             self.io_sections.append("imsic_sfile")
+        # Debug ROM: untranslated physical window, linked at its address without a page mapping
+        self.debug_rom_sections: list[str] = []
         if self.featmgr.debug_mode and self.featmgr.debug_rom_address is not None and self.featmgr.debug_rom_size is not None:
-            self.io_sections.append("debug_rom")
-
-        self.c_used_sections = [
-            "bss",
-            "sbss",
-            "sdata",
-            "c_text",
-            "rela.c_text",
-            "c_stack",
-            "rodata",
-            "data",
-            "c_comment",
-            "symtab",
-            "strtab",
-        ]
-        self.gcc_cstdlib_sections = [
-            "text.srand",
-            "text.rand",
-            "text.memcpy",
-            "text.memcmp" "text.acos",
-            "text.asin",
-            "text.exp",
-            "text.log",
-            "text.log10",
-            "text.sqrt",
-            "text.atan",
-            "text.cos",
-            "text.sin",
-            "text.tan",
-            "text.exp2",
-            "text.sqrtf",
-            "text.cbrt",
-            "text.expm1",
-            "text.log1p",
-            "text.nan",
-            "text.log2",
-            "text.with_errno",
-            "text.xflow",
-            "text.__math_uflow",
-            "text.__math_may_uflow",
-            "text.__math_oflow",
-            "text.__math_divzero",
-            "text.__math_invalid",
-            "text.__math_check_uflow",
-            "text.__math_check_oflow",
-            "text.__ieee754_sqrt",
-            "text.__ieee754_sqrtf",
-            "text.fabs",
-            "text.finite",
-            "text.__kernel_cos",
-            "text.__kernel_sin",
-            "text.__kernel_tan",
-            "text.__ieee754_acos",
-            "text.__ieee754_asin",
-            "text.__ieee754_exp",
-            "text.__ieee754_log",
-            "text.__ieee754_log10",
-            "text.__ieee754_rem_pio2",
-            "text.pow",
-            "text.__kernel_rem_pio2",
-            "text.__ieee754_pow",
-            "text.floor",
-            "text.scalbn",
-            "text.qsort",
-            "text.memmove",
-            "text.__fp_lock",
-            "text.stdio_exit_handler",
-            "text.cleanup_stdio",
-            "text.__fp_unlock",
-            "sdata._impure_ptr",
-            "data._impure_data",
-            "data.__sglue",
-            "sdata.__malloc_sbrk_base",
-            "sdata.__malloc_trim_threshold",
-            "data.__malloc_av_",
-        ]
-        if self.featmgr.add_gcc_cstdlib_sections:
-            self.c_used_sections += self.gcc_cstdlib_sections
-        self.next_c_section_lin_addr = None
-
-        # Track pre-allocated PMA regions for in_pma=1 addresses
-        self._pre_allocated_pma_regions: dict[str, "PmaInfo"] = {}
+            self.debug_rom_sections.append("debug_rom")
+            if self.featmgr.debug_rom_data_address is not None:
+                self.debug_rom_sections.append("debug_rom_data")
 
         memory = featmgr.memory
 
         # Setup PMAs and PMP regions
+        self.pool.pmp_regions.xlen = featmgr.xlen
+        self.pool.pmp_regions.granule = featmgr.pmp_granule
+        assert featmgr.pma_entries is not None
+        self._pma_space = featmgr.pma_entries.space
+        self._pma_legal = by_preference(featmgr.pma_entries.legal_labels(), self._pma_space)
+        requested = any(parsed_addr.in_pma for parsed_addr in self.pool.get_parsed_addrs().values()) or any(ppm.pte_pma for ppm in self.pool.get_raw_parsed_page_mappings())
+        if featmgr.pma_entries_from_conf and requested:
+            featmgr.needs_pma = True  # the core was described for this run, so a pma_* request is programmed
+        map_attrs = {id(region.source): region.attrs for region in fixed_regions(memory, self._pma_space)}
         for range in memory.dram_ranges:
-            # this should scale to arbitrary PMA attributes
-            pma_cacheability = "cacheable" if range.cacheable else "noncacheable"
-            self.pool.pma_regions.add_region(
-                base=range.start,
-                size=range.size,
-                type="memory",
-                cacheability=pma_cacheability,
-            )
-            self.pool.pmp_regions.add_region(range=range)
+            self.pool.pma_regions.add_region(range.start, range.size, map_attrs[id(range)])
+            self.pool.pmp_regions.add_region(range.start, range.size)
 
         for range in memory.secure_ranges:
-            self.pool.pma_regions.add_region(base=range.start, size=range.size, type="memory")
+            self.pool.pma_regions.add_region(range.start, range.size, map_attrs[id(range)])
 
             # Since this secure region, we need to set bit-55 to 1 for PMP entries only
-            self.pool.pmp_regions.add_region(range=range, secure=True)
+            self.pool.pmp_regions.add_region(range.start, range.size, secure=True)
 
         # Memory-map ranges with pma_randomization: false. Named after the range so the test reaches the
         # window through pma_<name>_base/_size/_end, and so decoys never shadow it.
         for range in memory.pma_fixed_ranges:
-            self.pool.pma_regions.add_entry(PmaInfo(pma_name=pma_fixed_region_name(range.name), pma_address=range.start, pma_size=range.size, pma_valid=True))
-            self._pma_fixed_region_names.add(pma_fixed_region_name(range.name))
+            name = pma_fixed_region_name(range.name)
+            # On a hardwired map the window already has its attributes and takes no entry
+            kind = EntryKind.REQUESTED if featmgr.pma_entries.program_memory_map else EntryKind.MEMORY_MAP
+            self.pool.pma_regions.add_entry(PmaInfo(pma_name=name, pma_address=range.start, pma_size=range.size, attrs=map_attrs[id(range)], kind=kind))
+            self._pma_fixed_region_names.add(name)
 
         for range in memory.io_ranges + memory.reserved_ranges:
-            self.pool.pma_regions.add_region(base=range.start, size=range.size, type="io")
+            self.pool.pma_regions.add_region(range.start, range.size, map_attrs[id(range)])
             if isinstance(range, IoRange) and (range.name == "htif" or range in memory.io_ranges):
-                self.pool.pmp_regions.add_region(range=range)
+                self.pool.pmp_regions.add_region(range.start, range.size)
 
         for range in memory.custom_ranges:
-            self.pool.pmp_regions.add_region(range=range)
+            self.pool.pmp_regions.add_region(range.start, range.size)
+            if id(range) in map_attrs:
+                self.pool.pma_regions.add_region(range.start, range.size, map_attrs[id(range)])
 
-        # Add a catchall PMP entry that covers all memory with RWX permissions.
-        # This ensures that after PMP test scenarios restore original CSR values,
-        # there's always a valid PMP entry allowing S-mode code execution.
-        # The catchall is added as the last entry in pmpcfg0 (entry 1 if only DRAM range exists).
-        # Use a large power-of-two size to cover all practical memory addresses
-        # size = 2^52 results in pmpaddr = 0x1FFFFFFFFFFFF (NAPOT covering 0x0 to 0x10000000000000)
-        catchall_range = DramRange(start=0, size=2**52, permissions=PmpAttributes.R_W_X)
-        self.pool.pmp_regions.add_region(range=catchall_range)
+        # An alias shows another range's storage: nothing is placed through it, so its bytes are never handed out twice
+        all_ranges = (*memory.dram_ranges, *memory.io_ranges, *memory.secure_ranges, *memory.pma_fixed_ranges, *memory.reserved_ranges, *memory.custom_ranges)
+        self._alias_spans = [(r.start, r.start + r.size) for r in all_ranges if r.alias_of]
+        self._alias_exclusions = [ExcludedRegion.from_interval(lo, hi) for lo, hi in self._alias_spans]
+        self.pool.alias_exclusions[:] = self._alias_exclusions
 
         # Set the linear and physical address bits
         self.linear_addr_bits = RV.RiscvPagingModes.linear_addr_bits(self.featmgr.paging_mode)
@@ -243,36 +165,25 @@ class Generator:
         self.featmgr.linear_addr_bits = self.linear_addr_bits
         log.debug(f"Using linear address bits: {self.linear_addr_bits}")
 
-        # Calculate Physical address bits
+        # Physical address bits. HPAs are not GPAs, so the G-stage input width does not cap them.
         self.physical_addr_bits = RV.RiscvPagingModes.physical_addr_bits(self.featmgr.paging_mode)
-        # Since physical addresses are copied into linear when paging_mode is BARE, we need to make sure when in virtualized mode vs-stage=BARE and
-        # g-stage is not disabled, we use the g-stage virtual address bits
-        # if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
-        if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
-            if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-                self.physical_addr_bits = min(RV.RiscvPagingModes.linear_addr_bits(self.featmgr.paging_g_mode), self.physical_addr_bits)
+        # RV32 addresses and ELF32 load addresses are 32 bits wide
+        if self.featmgr.xlen == RV.Xlen.XLEN32:
+            self.linear_addr_bits = min(self.linear_addr_bits, 32)
+            self.featmgr.linear_addr_bits = self.linear_addr_bits
+            self.physical_addr_bits = min(self.physical_addr_bits, 32)
         # Set physical address bits in feature manager
         self.featmgr.physical_addr_bits = self.physical_addr_bits
         log.debug(f"Using physical address bits: {self.physical_addr_bits}")
 
-        # Explicit provenance for every PMA region, keyed by id(PmaInfo): whether the read-back must register it
-        # into pool.pma_regions (see PmaRegionBinding). Decided at the exact decision point -- when a hint region
-        # is generated, or in _pre_allocate_pma_regions_for_in_pma -- not re-derived heuristically at read-back.
-        self._pma_region_bindings: dict[int, PmaRegionBinding] = {}
-
-        # Generate PMA regions from hints and configuration
-        self._generate_pma_from_hints(memory)
+        self._generate_pma_from_config(memory)
 
         # Generate randomized decoy PMA regions (no-op unless enable_pma_randomization)
         self._generate_random_pma_regions(memory)
 
-        # PMA region promised-capacity bookkeeping. The value keeps a PmaInfo reference
-        # so id() keys stay live (consolidation copies can be GC'd).
-        self._pma_region_promised: dict[int, tuple["PmaInfo", int]] = {}
-
-        # Pre-allocate PMA regions for all in_pma=1 addresses
-        # This ensures all PMA regions are determined during initialization
-        self._pre_allocate_pma_regions_for_in_pma(memory)
+        # The PMA and PMP domains RieMap resolves every pma_* / pmp_* request in
+        self.domains = self._attr_domains(memory)
+        self._declare_addr_needs()
 
         self.addrgen = addrgen.AddrGen(
             self.rng,
@@ -281,54 +192,26 @@ class Generator:
             self.featmgr.addrgen_limit_way_predictor_multihit,
             excluded_regions=self.pool.pma_random_exclusions,  # decoys: generated addresses must avoid these
         )
+        for alias in self._alias_exclusions:
+            self.addrgen.exclude_region(alias)
 
-    def _generate_pma_from_hints(self, memory) -> None:
-        """
-        Generate PMA regions from hints and configuration.
-
-        This method:
-        1. Gets PMA config from cpu_config (if available)
-        2. Gets parsed hints from pool
-        3. Uses PmaGenerator to generate regions
-        4. Adds generated regions to pool
-
-        :param memory: Memory configuration object
-        """
-        # Get PMA config from feature manager
+    def _generate_pma_from_config(self, memory) -> None:
+        """Place the cpuconfig ``mmap.pma.regions`` and add them to the pool."""
         pma_config = None
         if hasattr(self.featmgr, "cpu_config") and self.featmgr.cpu_config:
             pma_config = self.featmgr.cpu_config.pma_config
-
-        # Get parsed hints from pool
-        parsed_hints = list(self.pool.get_parsed_pma_hints().values())
-
-        # If no hints and no config, skip
-        if not parsed_hints and not (pma_config and (pma_config.hints or pma_config.regions)):
-            log.debug("No PMA hints or config found, skipping PMA generation from hints")
+        if not (pma_config and pma_config.regions):
             return
 
-        # Create generator
-        pma_generator = PmaGenerator(pma_config, memory, self.rng)
+        generated_regions = PmaGenerator(pma_config, memory, self.rng, self._pma_space, self._configured_attrs).generate_all()
 
-        # Generate regions
-        generated_regions = pma_generator.generate_all(parsed_hints)
-
-        # Add to pool. Record the provenance now, not only when an in_pma address adopts one: a hint region that
-        # nothing binds to is still already tracked here, and read-back would otherwise take the standalone default
-        # (register_on_readback=True) and insert it a second time -- double-counting the PMA entry at emission.
         for pma_info in generated_regions:
             self.pool.pma_regions.add_entry(pma_info)
-            self._pma_region_bindings.setdefault(id(pma_info), PmaRegionBinding(info=pma_info, register_on_readback=False))
-            log.info(f"Generated PMA region: {pma_info.pma_name} at 0x{pma_info.pma_address:x}, " f"size 0x{pma_info.pma_size:x}, type={pma_info.pma_memory_type}")
+            log.info(f"Generated PMA region: {pma_info.pma_name} at 0x{pma_info.pma_address:x}, " f"size 0x{pma_info.pma_size:x}, kind={pma_info.attrs.kind.value}")
 
-        # Log summary
         total_regions = len(self.pool.pma_regions.consolidated_entries())
-        log.info(f"Generated {len(generated_regions)} PMA regions from hints and config. " f"Total PMA regions: {total_regions}")
-
-        # Warn if approaching limit
-        max_regions = pma_config.max_regions if pma_config else MAX_PMA_REGIONS
-        if total_regions > max_regions:
-            log.warning(f"Total PMA regions ({total_regions}) exceeds max_regions limit ({max_regions}). " f"Some regions may not be used.")
+        if total_regions > pma_config.max_regions:
+            log.warning(f"Total PMA regions ({total_regions}) exceeds max_regions limit ({pma_config.max_regions}). " f"Some regions may not be used.")
 
     def _generate_random_pma_regions(self, memory) -> None:
         """
@@ -340,17 +223,27 @@ class Generator:
 
         :param memory: Memory configuration object
         """
-        if not self.featmgr.enable_pma_randomization:
-            return  # keep zero rng draws when disabled
+        if not self.featmgr.enable_pma_randomization or not self._pma_legal:
+            return  # keep zero rng draws when disabled; a core with no settable attributes has no decoys
 
         blocked = self._fixed_blocked_intervals(memory)
         for region in self.pool.pma_regions.consolidated_entries(merge_named=False):
             if region.pma_name.startswith("pma_"):
                 blocked.append((region.pma_address, region.get_end_address()))
 
-        randomizer = PmaRandomizer(self.rng, self.featmgr.pma_random_mask_pct, self.physical_addr_bits)
+        randomizer = self._pma_randomizer(self.featmgr.pma_random_mask_pct)
         self.pool.extend_pma_random_regions(randomizer.generate(self.featmgr.pma_random_regions, blocked))
         log.info(f"Generated {len(self.pool.pma_random_regions)} randomized decoy PMA regions")
+
+    def _pma_randomizer(self, mask_pct: int) -> PmaRandomizer:
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        maskable = any(isinstance(shape, Masked) and shape.free_mask for slot in entries.slots.values() if slot.state is SlotState.RW for shape in slot.shapes)
+        legal = [from_label(label, self._pma_space) for label in self._pma_legal]
+        return PmaRandomizer(self.rng, mask_pct, self.physical_addr_bits, legal=legal, maskable=maskable)
+
+    def _configured_attrs(self, attributes: Mapping[str, Any], source: str) -> PmaAttrs:
+        return configured_attrs(attributes, self._pma_legal, self._pma_space, source)
 
     def _fixed_blocked_intervals(self, memory) -> "list[tuple[int, int]]":
         """
@@ -371,6 +264,7 @@ class Generator:
             (self.featmgr.io_maplic_addr, self.featmgr.io_maplic_size or 0x10_0000),
             (self.featmgr.io_saplic_addr, self.featmgr.io_saplic_size or 0x10_0000),
             (self.featmgr.debug_rom_address, self.featmgr.debug_rom_size or 0x1000),
+            (self.featmgr.debug_rom_data_address, self.featmgr.debug_rom_data_size or 0x1000),
         ):
             if io_addr is not None:
                 blocked.append((io_addr, io_addr + io_size))
@@ -409,7 +303,7 @@ class Generator:
         blocked.extend(self.addrgen.allocated_physical_intervals())
         blocked.extend((decoy.pma_address, decoy.get_end_address()) for decoy in self.pool.pma_random_regions)
 
-        randomizer = PmaRandomizer(self.rng, self.featmgr.pma_carveout_mask_pct, self.physical_addr_bits)
+        randomizer = self._pma_randomizer(self.featmgr.pma_carveout_mask_pct)
         for region in carveouts:
             # Clip the region's own span out of every interval: every mask matches its own base
             # window, so an interval overlapping the span (e.g. the addrgen cluster run that
@@ -433,260 +327,349 @@ class Generator:
                 self.addrgen.exclude_region(region.excluded_region())
                 log.info(f"Masked carve-out region {region.pma_name}: mask=0x{region.pma_mask:x}")
 
-    def _pre_allocate_pma_regions_for_in_pma(self, memory) -> None:
+    def _pma_host(self, region: "PmaInfo") -> Host:
+        """An existing PMA region as a RieMap host; a masked region serves masked requests only."""
+        fixed = MemoryRegion(size=region.pma_size, base=region.pma_address, align=0x1000 if region.pma_address % 0x1000 == 0 else 1)
+        masked = region.pma_mask != 0 or region.pma_mask_requested
+        return Host(region=fixed, label=self._pma_label(region), option=RegionOption.MASKED if masked else None, tag=region)
+
+    def _slice_hosts(self, memory) -> List[Host]:
+        """One settable host per free fixed slice, tagged with its entry index, in random order.
+
+        A slice takes only attributes of the kind of memory under it: one over nothing has no page to give.
         """
-        Pre-allocate PMA regions for all addresses with in_pma=1.
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        slices = [
+            (index, slot.shapes[0].first + (index - indices.start) * slot.shapes[0].size, slot.shapes[0].size)
+            for indices, slot in entries.slots.items()
+            if slot.state is SlotState.RW and isinstance(slot.shapes[0], Fixed)
+            for index in indices
+        ]
+        if len(slices) > 1:
+            self.rng.shuffle(slices)
+        hosts = []
+        for index, base, size in slices:
+            kinds = {kind for kind, ranges in ((PmaKind.MAIN, memory.dram_ranges), (PmaKind.IO, memory.io_ranges)) if any(r.start < base + size and base < r.start + r.size for r in ranges)}
+            legal = tuple(label for label in self._pma_legal if from_label(label, self._pma_space).kind in kinds)
+            if legal:
+                hosts.append(Host(region=MemoryRegion(size=size, base=base, align=0x1000 if base % 0x1000 == 0 else 1), label=None, tag=index, legal=legal))
+        return hosts
 
-        This ensures all PMA regions are determined during initialization.
-        First tries to reuse existing PMA hint regions, then creates new ones if needed.
+    def _attr_domains(self, memory) -> AttrDomains:
+        """The PMA and PMP domains: what a new region may be, how many may be created, and the regions that exist.
 
-        :param memory: Memory configuration object
+        PMA hosts are offered as: the pool's regions by address, unmasked decoys (a masked one matches
+        scattered windows), then the free fixed slices. A hardwired map offers its ranges as declared:
+        a merged region would span addresses between them that the map does not have.
         """
-        # Get PMA config to check max_regions
-        pma_config = None
-        if hasattr(self.featmgr, "cpu_config") and self.featmgr.cpu_config:
-            pma_config = self.featmgr.cpu_config.pma_config
-        max_regions = pma_config.max_regions if pma_config else MAX_PMA_REGIONS
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        pool_regions = self.pool.pma_regions
+        stored = pool_regions.consolidated_entries(merge_named=False) if entries.program_memory_map else sorted(pool_regions.entries(), key=lambda region: region.pma_address)
+        regions = [region for region in stored if region.pma_size > 0]
+        regions += [region for region in self.pool.pma_random_regions if region.pma_mask == 0]
+        hosts = [self._pma_host(region) for region in regions if not any(lo <= region.pma_address and region.get_end_address() <= hi for lo, hi in self._alias_spans)]
+        hosts += self._slice_hosts(memory)
+        pma = AttrDomain(space=self._pma_space, legal=self._pma_legal, budget=max(self._pma_slots_left(), 0), min_region=self._pma_min_region(), hosts=tuple(hosts))
+        pmp_budget = max(self._pmp_slots_left(), 0) if self.featmgr.setup_pmp else 0
+        pmp = AttrDomain(space=PMP_SPACE, legal=pmp_legal_labels(), budget=pmp_budget, min_region=self.pool.pmp_regions.min_region())
+        return AttrDomains(pma=pma, pmp=pmp)
 
-        # Count current PMA regions (after consolidation)
-        current_regions = len(self.pool.pma_regions.consolidated_entries())
-        available_slots = max_regions - current_regions
+    def _pmp_need(self, source: str, requested: PmpInfo, share: Optional[RegionShare], exact_size: Optional[int] = None) -> Need:
+        """The PMP need for ``requested``'s permissions; raises when PMP is off or the size is below the grain."""
+        if not self.featmgr.setup_pmp:
+            raise ValueError(f"{source}: in_pmp / pmp_* need PMP, but PMP setup is off (setup_pmp=false or num_pmp_entries=0)")
+        if exact_size is not None and exact_size < self.pool.pmp_regions.min_region():
+            raise ValueError(f"{source}: pmp_size=0x{exact_size:x} is below the smallest PMP region 0x{self.pool.pmp_regions.min_region():x} (test_generation.pmp_granule={self.featmgr.pmp_granule})")
+        return Need(cube=requested.cube(), exact_size=exact_size, share=share)
 
-        if available_slots <= 0:
-            log.warning(f"No PMA slots available for in_pma=1 addresses. " f"Current regions: {current_regions}, max: {max_regions}")
+    def _declare_addr_needs(self) -> None:
+        """Turn each address's ``pma_*`` / ``pmp_*`` keys into what it needs from the PMA and PMP domains.
 
-        # Find all parsed addresses with in_pma=1
-        in_pma_addresses = []
+        Addresses with equal needs share a region, except with paging disabled (VA == PA: every page
+        anchors its own region). An explicit ``pma_size`` / ``pmp_size`` is an entry of exactly that
+        size; the other side of such an address shares only with others like it.
+        """
         for addr_name, parsed_addr in self.pool.get_parsed_addrs().items():
+            if not (parsed_addr.in_pma or parsed_addr.in_pmp):
+                continue
+            source = f";#random_addr({addr_name})"
+            if parsed_addr.fixed_addr is not None or parsed_addr.derive_from is not None:
+                raise ValueError(f"{source}: pma_* / pmp_* keys place the address in a region, so they cannot be combined with a fixed or derived address")
+            if parsed_addr.pma_masked and not self.featmgr.enable_pma_randomization:
+                raise ValueError(f"random_addr {addr_name}: pma_masked=1 requires --enable_pma_randomization")
+            share = None
+            if self.featmgr.paging_mode != RV.RiscvPagingModes.DISABLE:
+                share = RegionShare.SPAN_MEMBER if self._has_exact_size(parsed_addr) else RegionShare.MEMBER
+            needs: Dict[AttrDomain, Need] = {}
             if parsed_addr.in_pma:
-                in_pma_addresses.append((addr_name, parsed_addr))
+                option = RegionOption.MASKED if parsed_addr.pma_masked else None
+                cube = self._unless_named(compile_keys(parsed_addr.pma_keys, self._pma_space, source), self._ACCESSIBLE)
+                needs[self.domains.pma] = Need(cube=cube, exact_size=parsed_addr.exact_pma_size, share=share, option=option)
+            if parsed_addr.in_pmp:
+                assert parsed_addr.pmp_info is not None
+                needs[self.domains.pmp] = self._pmp_need(source, parsed_addr.pmp_info, share, parsed_addr.exact_pmp_size)
+            parsed_addr.needs = needs
 
-        if not in_pma_addresses:
-            log.debug("No addresses with in_pma=1 found, skipping pre-allocation")
+    def _pma_label(self, region: "PmaInfo"):
+        return to_label(region.attrs, self._pma_space, dict(region.attrs.custom))
+
+    def _declare_pte_needs(self) -> None:
+        """Turn every ``pma_*`` / ``pmp_*`` page-table key into the need of its frame (``ppm.pte_needs``).
+
+        Runs once pagesizes are resolved, since which frames a page's walk has (and how
+        big a VS frame is) follows them. Selectors resolve to the concrete frames of each
+        map's walk; one naming none is skipped with a warning. A frame takes its symbolic
+        selector's PMA attributes and PMP permissions, overlaid by a concrete ``_level`` /
+        ``_glevel`` key's. Unset PMP permissions default to 1 (write to the resolved read).
+        Frames with equal needs share one region.
+        """
+        for ppm in self.pool.get_parsed_page_mappings().values():
+            keys = list(dict.fromkeys([*ppm.pte_pma, *ppm.pte_pmp]))
+            if not keys:
+                continue
+            pagesize = ppm.final_pagesize or RV.RiscvPageSizes.S4KB
+            map_names = self.pool.maps_for_mapping(ppm, self.featmgr.private_maps)
+            walks = [pte_pma_frames(mode, g_mode, pagesize, ppm.gstage_vs_leaf_final_pagesize, ppm.gstage_vs_nonleaf_final_pagesize) for mode, g_mode in self._page_mapping_modes(map_names)]
+            named = self._resolve_pte_frames(keys, walks)
+            for key in keys:
+                if not any(key in found for found in named.values()):
+                    options = "/".join(f"{kind}_*{pte_option_suffix(key)}" for kind, requested in (("pma", ppm.pte_pma), ("pmp", ppm.pte_pmp)) if key in requested)
+                    log.warning(f"page_mapping {ppm.lin_name}: {options} names no page-table frame of this {pagesize.name} page's walk; ignored")
+            for frame, found in named.items():
+                name = pte_key_name(frame)
+                pma_attrs = {attr: value for key in found for attr, value in ppm.pte_pma.get(key, {}).items()}
+                perms = {perm: value for key in found for perm, value in ppm.pte_pmp.get(key, {}).items()}
+                needs: Dict[AttrDomain, Need] = {}
+                if pma_attrs:
+                    cube = compile_keys(pma_attrs, self._pma_space, f"page_mapping {ppm.lin_name}: pma_* for {name}")
+                    needs[self.domains.pma] = Need(cube=self._unless_named(cube, self._WALKABLE), share=RegionShare.MEMBER)
+                if perms:
+                    read = perms.get("pmp_read", 1)
+                    try:
+                        pmp = PmpInfo(pmp_read=read, pmp_write=perms.get("pmp_write", read), pmp_execute=perms.get("pmp_execute", 1))
+                    except ValueError as e:
+                        raise ValueError(f"page_mapping {ppm.lin_name}: illegal pmp_* for {name}: {e}") from e
+                    needs[self.domains.pmp] = self._pmp_need(f";#page_mapping({ppm.lin_name}) pmp_* {name}", pmp, RegionShare.MEMBER)
+                ppm.pte_needs[frame] = needs
+        self._draw_pte_in_pma()
+
+    _WALKABLE = {"kind": [PmaKind.MAIN], "read": [True], "write": [True], "pt_read": [True], "pt_write": [True]}
+
+    _ACCESSIBLE = {"read": [True], "write": [True]}
+
+    def _unless_named(self, cube: Cube, defaults: Mapping[str, list]) -> Cube:
+        """``cube`` narrowed to ``defaults`` (what a page, or a page-table walk, needs of its memory).
+
+        Left alone when it names one of those attributes itself, or a kind the defaults exclude.
+        """
+        named = set(self._pma_space.constrained(cube)) - {"kind"}
+        narrowed = tuple(a & b for a, b in zip(cube, self._pma_space.cube(defaults)))
+        return cube if named & set(defaults) or not all(narrowed) else narrowed
+
+    def _walk_needs(self, size: Optional[int] = None) -> Dict[AttrDomain, Need]:
+        """What a page-table frame riding in a test's region needs of it: main memory a walk can read and update."""
+        return {
+            self.domains.pma: Need(cube=self._pma_space.cube(self._WALKABLE), size=size, join=True),
+            self.domains.pmp: Need(cube=PMP_SPACE.cube({"read": [1], "write": [1]}), size=size, join=True),
+        }
+
+    def _map_modes(self, map_name: str) -> tuple:
+        """``map_name``'s (paging mode, G-stage mode, G map name or None)."""
+        gmap = self.pool.gstage_of(map_name)
+        g_mode = gmap.paging_mode if gmap is not None else RV.RiscvPagingModes.DISABLE
+        return self.pool.get_page_map(map_name).paging_mode, g_mode, gmap.name if gmap is not None else None
+
+    def _draw_pte_in_pma(self) -> None:
+        """``--pte_in_pma_pct``: let page-table frames no ``pma_*`` / ``pmp_*`` key names ride in the test's regions.
+
+        Non-root first-stage frames draw once per ``lin_name=base+offset`` family (a fixed-VA mapping keeps default memory: RieMap
+        cannot move it off a sharer that drew differently). G-stage frames draw once per G map and level:
+        every VS frame sits at a GPA RieMap identity-maps, so their g-stage tables are shared by mappings
+        that cannot move apart. Roots draw once per address space (``pool.pte_root_needs``).
+        RieMap picks the region, among those it creates that a walk can read and update.
+        """
+        pct = self.featmgr.pte_in_pma_pct
+        if not pct:
             return
+        ppms = list(self.pool.get_parsed_page_mappings().values())
+        keyed_roots = set()
+        for ppm in ppms:
+            for map_name in self.pool.maps_for_mapping(ppm, self.featmgr.private_maps):
+                mode, g_mode, gmap = self._map_modes(map_name)
+                keyed_roots.update(pte_root_target(key, map_name, gmap, mode, g_mode) for key in ppm.pte_needs)
 
-        if not self.featmgr.enable_pma_randomization:
-            for addr_name, parsed_addr in in_pma_addresses:
-                if parsed_addr.pma_masked:
-                    # The non-randomized PMA loader emits pmacfg=0 for
-                    # pma_valid regions and cannot represent a masked region.
-                    raise ValueError(f"random_addr {addr_name}: pma_masked=1 requires --enable_pma_randomization")
+        # ``lin_name=base+offset`` mappings sit a fixed offset above their base window, so a
+        # family usually shares its level-1 (and higher) page-table frames with the base
+        # mapping. First-stage frames draw once per family and declare the same need on every
+        # member that walks the frame, so sharers of a frame never disagree on it. G-stage
+        # frames draw once per G map and level (every VS frame sits at a GPA RieMap
+        # identity-maps); fixed-VA mappings take only those shared g-stage draws.
+        families: dict = {}
+        for ppm in ppms:
+            families.setdefault(self._pte_family_of(ppm), []).append(ppm)
+        g_levels: dict = {}
+        for members in families.values():
+            drawn: dict = {}
+            for ppm in members:
+                fixed = self.pool.parsed_random_addr_exists(addr_name=ppm.lin_name) and self.pool.get_parsed_addr(ppm.lin_name).fixed_addr is not None
+                pagesize = ppm.final_pagesize or RV.RiscvPageSizes.S4KB
+                for map_name in self.pool.maps_for_mapping(ppm, self.featmgr.private_maps):
+                    mode, g_mode, gmap = self._map_modes(map_name)
+                    frames, _selectors = pte_pma_frames(mode, g_mode, pagesize, ppm.gstage_vs_leaf_final_pagesize, ppm.gstage_vs_nonleaf_final_pagesize)
+                    for key in frames:
+                        if key in ppm.pte_needs or pte_root_target(key, map_name, gmap, mode, g_mode) is not None:
+                            continue
+                        if key[1] is not None:
+                            g_level = (gmap, key[1])
+                        elif not fixed:
+                            g_level = None
+                        else:
+                            continue
+                        drawn.setdefault(key, (g_level, {}))[1][id(ppm)] = ppm
+            for key, (g_level, owners) in drawn.items():
+                if g_level is None:
+                    hit = self.rng.with_probability_of(pct)
+                else:
+                    if g_level not in g_levels:
+                        g_levels[g_level] = self.rng.with_probability_of(pct)
+                    hit = g_levels[g_level]
+                if hit:
+                    for ppm in owners.values():
+                        ppm.pte_needs[key] = self._walk_needs()
 
-        log.info(f"Pre-allocating PMA regions for {len(in_pma_addresses)} addresses with in_pma=1")
+        roots: dict = {}
+        for map_name in self.pool.first_stage_map_names():
+            mode, g_mode, gmap = self._map_modes(map_name)
+            if mode != RV.RiscvPagingModes.DISABLE:
+                roots[(map_name, None)] = RV.RiscvPageSizes.S4KB
+                if gmap is not None:
+                    roots.update(((map_name, g), RV.RiscvPageSizes.S4KB) for g in range(RV.RiscvPagingModes.max_levels(g_mode) - 1))
+            if gmap is not None:
+                roots[(gmap, None)] = RV.RiscvPageSizes.S2MB
+        for target, frame_size in roots.items():
+            if target not in keyed_roots and self.rng.with_probability_of(pct):
+                self.pool.pte_root_needs[target] = self._walk_needs(RV.RiscvPageSizes.memory(frame_size))
 
-        # Track pre-allocated regions (name -> PmaInfo)
-        self._pre_allocated_pma_regions: dict[str, PmaInfo] = {}
-        # Track pre-allocated regions by attributes for sharing within this batch
-        pre_allocated_by_attrs: dict[tuple, PmaInfo] = {}
+    def _pte_family_of(self, ppm) -> str:
+        """Name of the allocation whose draw fixes ``ppm``'s VA: the base of a ``lin_name=base+offset``
+        mapping, then up every ``derive_from`` link (a buddy page is derived from its source)."""
+        name = ppm.lin_addr_link[0] if ppm.lin_addr_link is not None else ppm.lin_name
+        seen = set()
+        while name not in seen and self.pool.parsed_random_addr_exists(addr_name=name):
+            seen.add(name)
+            parent = self.pool.get_parsed_addr(name).derive_from
+            if parent is None:
+                break
+            name = parent
+        return name
 
-        for addr_name, parsed_addr in in_pma_addresses:
-            if available_slots <= 0:
-                log.error(f"Cannot pre-allocate PMA region for {addr_name}: " f"no available slots (max_regions={max_regions})")
-                continue
+    def _page_mapping_modes(self, map_names: list[str]) -> list:
+        """The distinct (paging mode, G-stage mode) pairs of ``map_names`` (G mode DISABLE: single stage)."""
+        modes = {}
+        for map_name in map_names:
+            gmap = self.pool.gstage_of(map_name)
+            modes[(self.pool.get_page_map(map_name).paging_mode, gmap.paging_mode if gmap is not None else RV.RiscvPagingModes.DISABLE)] = None
+        return list(modes)
 
-            # Ensure pma_info exists
-            if parsed_addr.pma_info is None:
-                parsed_addr.pma_info = PmaInfo()
+    @staticmethod
+    def _resolve_pte_frames(keys: list, walks: list) -> dict:
+        """The concrete frames ``keys`` name across ``walks``: frame -> its keys, symbolic
+        first, so a concrete key's attributes win."""
+        named: dict = {}
+        for frames, selectors in walks:
+            for key in keys:
+                for frame in selectors[key] if isinstance(key, str) else [key] if key in frames else []:
+                    named.setdefault(frame, {})[key] = None
+        return {frame: sorted(found, key=lambda k: not isinstance(k, str)) for frame, found in named.items()}
 
-            # Default pma_size if unspecified; the region must cover the whole allocation
-            parsed_addr.pma_info.pma_size = max(parsed_addr.pma_info.pma_size, parsed_addr.size)
+    def _max_pma_regions(self) -> int:
+        "The configured cap on regions in the pool"
+        pma_config = self.featmgr.cpu_config.pma_config if self.featmgr.cpu_config else None
+        return pma_config.max_regions if pma_config else MAX_PMA_REGIONS
 
-            # Try to find matching existing PMA hint region (bound decoys by the page's addressable range)
-            matching_region = self._find_matching_pma_region(
-                parsed_addr.pma_info,
-                max_end=1 << (parsed_addr.addr_bits or self.linear_addr_bits),
-                require_masked=bool(parsed_addr.pma_masked),
-            )
+    def _creatable_entries(self) -> int:
+        "Programmable entries a new region can take: every RW entry that is not a fixed slice"
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        return sum(len(indices) for indices, slot in entries.slots.items() if slot.state is SlotState.RW and not isinstance(slot.shapes[0], Fixed))
 
-            # If no hint region matches, check if we've already pre-allocated a region with matching attributes
-            if not matching_region:
-                # Create a key from PMA attributes to check for sharing (masked requests never share unmasked)
-                attr_key = (
-                    parsed_addr.pma_info.pma_memory_type,
-                    parsed_addr.pma_info.pma_cacheability,
-                    parsed_addr.pma_info.pma_combining,
-                    parsed_addr.pma_info.pma_read,
-                    parsed_addr.pma_info.pma_write,
-                    parsed_addr.pma_info.pma_execute,
-                    parsed_addr.pma_info.atomicity_bits,
-                    parsed_addr.pma_info.effective_rsrv,
-                    parsed_addr.pma_info.effective_routing_to,
-                    bool(parsed_addr.pma_masked),
-                )
-                # Check if we've already pre-allocated a region with these attributes
-                if attr_key in pre_allocated_by_attrs:
-                    if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
-                        pass  # VA==PA: every mapped page anchors its own region at its lin address; no sharing
-                    else:
-                        # Share and grow the region so every sharer fits, incl. coarse-aligned ones (alignment from and_mask)
-                        existing_pre_alloc = pre_allocated_by_attrs[attr_key]
-                        request_step = parsed_addr.and_mask & -parsed_addr.and_mask if parsed_addr.and_mask else 0x1000
-                        existing_pre_alloc.pma_size += max(parsed_addr.pma_info.pma_size, request_step)
-                        matching_region = existing_pre_alloc
-                        log.debug(f"Sharing pre-allocated region '{existing_pre_alloc.pma_name}' " f"for address {addr_name}, grown to 0x{existing_pre_alloc.pma_size:x}")
+    def _pma_entries_used(self, merge_named: bool = True) -> int:
+        "Pool regions that will take one of the creatable entries"
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        regions = [r for r in self.pool.pma_regions.consolidated_entries(merge_named=merge_named) if r.entry_index is None]
+        if entries.program_memory_map:
+            return len(regions)
+        return sum(1 for r in regions if r.kind is EntryKind.REQUESTED)
 
-            if matching_region:
-                # Reuse existing PMA hint region
-                log.debug(f"Reusing PMA hint region '{matching_region.pma_name}' " f"for address {addr_name}")
-                self._promise_region_capacity(matching_region, parsed_addr.pma_info.pma_size)
-                # Store reference to existing region
-                self._pre_allocated_pma_regions[addr_name] = matching_region
-                # Update parsed_addr to point to existing region
-                # Reused hint / adopted decoy / shared-with-an-earlier-member region: it is
-                # already tracked in pool.pma_regions or pool.pma_random_regions, so read-back
-                # must not register it again (setdefault: a share only ever revisits the SAME
-                # object this loop already bound, never overwrites its provenance).
-                self._pma_region_bindings.setdefault(id(matching_region), PmaRegionBinding(info=matching_region, register_on_readback=False))
-                parsed_addr.pma_info = matching_region
-            else:
-                # Need to create new PMA region
-                # Warned here, not at parse time: the directive is read before the ncio latch is set
-                warn_ncio_amo_clamp(
-                    f";#random_addr({addr_name})",
-                    parsed_addr.pma_info.pma_memory_type,
-                    parsed_addr.pma_info.pma_cacheability,
-                    parsed_addr.pma_info.pma_amo_type,
-                    parsed_addr.pma_info.pma_rsrv,
-                )
-                # Generate a placeholder address (will be updated when actual address is generated)
-                pma_info = PmaInfo(
-                    pma_name=f"pma_{addr_name}",
-                    pma_address=0,  # Will be set when address is generated
-                    pma_size=parsed_addr.pma_info.pma_size,
-                    pma_memory_type=parsed_addr.pma_info.pma_memory_type,
-                    pma_read=parsed_addr.pma_info.pma_read,
-                    pma_write=parsed_addr.pma_info.pma_write,
-                    pma_execute=parsed_addr.pma_info.pma_execute,
-                    pma_amo_type=parsed_addr.pma_info.pma_amo_type,
-                    pma_rsrv=parsed_addr.pma_info.pma_rsrv,
-                    pma_cacheability=parsed_addr.pma_info.pma_cacheability,
-                    pma_combining=parsed_addr.pma_info.pma_combining,
-                    pma_routing_to=parsed_addr.pma_info.pma_routing_to,
-                    pma_valid=True,
-                    pma_mask_requested=bool(parsed_addr.pma_masked),
-                )
+    def _pma_slots_left(self) -> int:
+        """PMA entries free for a new region. None is free when the fixed memory map outranks the entries: a new one could not take effect."""
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        if entries.fixed_wins and not entries.program_memory_map:
+            return 0
+        by_cap = self._max_pma_regions() - len(self.pool.pma_regions.consolidated_entries())
+        return min(by_cap, self._creatable_entries() - self._pma_entries_used())
 
-                # Store pre-allocated region
-                self._pre_allocated_pma_regions[addr_name] = pma_info
-                # Update parsed_addr to point to pre-allocated region
-                parsed_addr.pma_info = pma_info
-                # Brand new: never seen by pool.pma_regions before, so read-back must register
-                # it exactly once when its address is finally chosen.
-                self._pma_region_bindings[id(pma_info)] = PmaRegionBinding(info=pma_info, register_on_readback=True)
+    def _pma_min_region(self) -> int:
+        "The smallest region a programmable entry can match"
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        sizes = [
+            shape.min_size if isinstance(shape, Masked) else shape.granule for slot in entries.slots.values() if slot.state is SlotState.RW for shape in slot.shapes if not isinstance(shape, Fixed)
+        ]
+        return max(min(sizes, default=0x1000), 0x1000)
 
-                # Track this region by attributes for potential sharing
-                attr_key = (
-                    pma_info.pma_memory_type,
-                    pma_info.pma_cacheability,
-                    pma_info.pma_combining,
-                    pma_info.pma_read,
-                    pma_info.pma_write,
-                    pma_info.pma_execute,
-                    pma_info.atomicity_bits,
-                    pma_info.effective_rsrv,
-                    pma_info.effective_routing_to,
-                    pma_info.pma_mask_requested,
-                )
-                pre_allocated_by_attrs[attr_key] = pma_info
+    def _pmp_slots_left(self) -> int:
+        """PMP entries free for a requested region: less the loader catchalls and the pool."""
+        catchall = self.featmgr.pmp_catchall and not self.featmgr.secure_mode
+        reserved = len(PmpRegion.catchall_entries(self.featmgr.num_pmp_entries, catchall))
+        used = self.pool.pmp_regions.entry_count(self.featmgr.pmp_programs_memory_map())
+        return self.featmgr.num_pmp_entries - reserved - used
 
-                # Not added to pool.pma_regions yet: its address is chosen later, when the
-                # builder resolves the region and the allocation is read back.
-                available_slots -= 1
-                log.debug(f"Pre-allocated PMA region for {addr_name}: " f"size=0x{pma_info.pma_size:x}, type={pma_info.pma_memory_type}")
+    @staticmethod
+    def _has_exact_size(parsed_addr: ParsedRandomAddress) -> bool:
+        return parsed_addr.exact_pma_size is not None or parsed_addr.exact_pmp_size is not None
 
-        # Log summary
-        reused = sum(1 for r in self._pre_allocated_pma_regions.values() if r.pma_address != 0)  # Address != 0 means it's from existing region
-        new_regions = len(self._pre_allocated_pma_regions) - reused
-        log.info(f"Pre-allocated PMA regions: {reused} reused from hints, {new_regions} new regions. " f"Remaining slots: {available_slots}")
+    def _truncate_decoys(self, plan: DomainPlan) -> None:
+        """Drop the randomized decoys that will not be programmed, before RieMap draws an address.
 
-    def _find_matching_pma_region(self, pma_info: "PmaInfo", max_end: Optional[int] = None, require_masked: bool = False) -> Optional["PmaInfo"]:
-        """
-        Find an existing PMA region that matches the given PMA attributes.
-
-        :param pma_info: PMA info to match against
-        :param max_end: Skip decoy regions ending above this bound (page addressability limit)
-        :param require_masked: Only match regions that carry (or will carry) a forced pmamask
-        :return: Matching PmaInfo if found, None otherwise
-        """
-        # Check consolidated entries (final PMA regions); named regions stay unmerged so capacity tracking keys stay stable
-        for region in self.pool.pma_regions.consolidated_entries(merge_named=False):
-            # Masked requests only match masked/to-be-masked regions, and vice versa
-            if require_masked != (region.pma_mask != 0 or region.pma_mask_requested):
-                continue
-            # Check if attributes match (excluding address and size)
-            if (
-                region.pma_memory_type == pma_info.pma_memory_type
-                and region.pma_read == pma_info.pma_read
-                and region.pma_write == pma_info.pma_write
-                and region.pma_execute == pma_info.pma_execute
-                and region.atomicity_bits == pma_info.atomicity_bits
-                and region.pma_cacheability == pma_info.pma_cacheability
-                and region.pma_combining == pma_info.pma_combining
-                and region.effective_routing_to == pma_info.effective_routing_to
-            ):
-                # Check if region has enough space (at least the requested size)
-                if region.pma_size >= pma_info.pma_size and self._pma_region_has_capacity(region, pma_info.pma_size):
-                    return region
-
-        # Unmasked randomized decoys are also valid placement targets (masked ones match scattered
-        # windows, and decoy masks are not cross-validated against sibling decoys' spans; TODO)
-        for region in self.pool.pma_random_regions:
-            if region.pma_mask != 0 or require_masked:
-                continue
-            if max_end is not None and region.get_end_address() > max_end:
-                continue  # decoy lies beyond what this page's addr_bits can address
-            if region.attrib_matches(pma_info) and region.pma_size >= pma_info.pma_size and self._pma_region_has_capacity(region, pma_info.pma_size):
-                return region
-
-        return None
-
-    def _promise_region_capacity(self, region: "PmaInfo", size: int) -> None:
-        """Record a promised placement so later matches can't overflow the region."""
-        self._pma_region_promised[id(region)] = (region, self._promised_bytes(region) + size)
-
-    def _promised_bytes(self, region: "PmaInfo") -> int:
-        entry = self._pma_region_promised.get(id(region))
-        return entry[1] if entry else 0
-
-    def _pma_region_has_capacity(self, region: "PmaInfo", size: int) -> bool:
-        """Reject regions whose promised placements would overflow them."""
-        return region.pma_size - self._promised_bytes(region) >= size
-
-    def _resolved_request_size(self, phys_name: str) -> int:
-        """Bytes phys_name's placement will request: directive size grown by any resolved mapping pagesize."""
-        size = self.pool.get_parsed_addr(phys_name).size if self.pool.parsed_random_addr_exists(addr_name=phys_name) else 0x1000
-        for (_, _), parsed_page_mapping in self.pool.get_parsed_page_mappings().items():
-            if parsed_page_mapping.phys_name != phys_name:
-                continue
-            if parsed_page_mapping.final_pagesize:  # unresolved (0) when paging is disabled
-                size = max(size, RV.RiscvPageSizes.memory(parsed_page_mapping.final_pagesize))
-            if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-                size = max(size, parsed_page_mapping.gstage_vs_leaf_address_size)
-        return size
-
-    def _pma_region_demand(self, region: "PmaInfo") -> int:
-        """Total bytes all sharers of this pre-allocated region will place (mapping pagesizes resolve after pre-allocation)."""
-        return sum(self._resolved_request_size(name) for name, shared in self._pre_allocated_pma_regions.items() if shared is region)
-
-    def _project_decoy_budget(self) -> int:
-        """Project how many randomized decoys will survive to be emitted, before RieMap runs.
-
-        ``loader.setup_pma`` truncates decoys to fit only at emission time (deep inside
-        ``writer.write()``), long after RieMap already drew page-table frames and pages
-        avoiding every decoy in ``pool.pma_random_exclusions``. A decoy that would be
-        truncated away at emission time must not still veto placements here, so this
-        mirrors that same essential-entry accounting (:func:`decoy_pma_budget`) using the
-        entries already known before RieMap runs: the current consolidated PMA count plus
-        every ``in_pma`` region this pass pre-allocated but has not yet added to the pool
-        (``register_on_readback=True`` bindings whose address is still unresolved).
+        ``loader.setup_pma`` truncates decoys to the entries left after everything else
+        (``loader.decoy_pma_budget``); one it would drop must not veto a placement here. The
+        entries taken are the pool's regions plus the regions ``plan`` creates. A decoy that
+        hosts a request is kept: dropping it would leave its pages unprogrammed.
         """
         if not self.featmgr.enable_pma_randomization:
-            return len(self.pool.pma_random_regions)
-        randomize = True
-        existing = len(self.pool.pma_regions.consolidated_entries(merge_named=not randomize))
-        pending_new = len({id(binding.info) for binding in self._pma_region_bindings.values() if binding.register_on_readback and binding.info.pma_address == 0})
-        reserved = self.featmgr.user_programmable_pmacfg
-        return decoy_pma_budget(reserved, existing + pending_new, self.featmgr.num_pmas, shift=self.featmgr.shift_pma_on_load)
+            return
+        budget = max(self._creatable_entries() - self._pma_entries_used(merge_named=False) - plan.created(self.domains.pma), 0)
+        if budget < len(self.pool.pma_random_regions):
+            log.warning(f"PMA randomization: projecting decoys {len(self.pool.pma_random_regions)} -> {budget} to fit before RieMap allocation")
+            hosts = [planned.host.tag for planned in plan.domain_regions(self.domains.pma) if planned.host is not None]
+            adopted = [decoy for decoy in self.pool.pma_random_regions if any(decoy is tag for tag in hosts)]
+            self.pool.truncate_pma_random_regions(budget, keep=adopted)
+
+    def _unserved_need(self, error: DomainConflict) -> ValueError:
+        """A RieMap need no region can serve, as the error of the directive that asked."""
+        source = error.context.get("directive", "a pma_* / pmp_* request")
+        if "frame" in error.context:
+            source += f" {'pmp_*' if error.domain is self.domains.pmp else 'pma_*'} {error.context['frame']}"
+        if error.domain is self.domains.pmp:
+            return ValueError(f"{source}: no PMP entry left for its region (num_pmp_entries={self.featmgr.num_pmp_entries}, {len(self.pool.pmp_regions)} memory-map entries)")
+        entries = self.featmgr.pma_entries
+        assert entries is not None
+        wanted = self._pma_space.describe(error.need.cube)
+        if error.failure is NeedFailure.CONTRADICTION:
+            return PmaUnsupportedError(f"{source}: the request contradicts itself on {', '.join(error.fields)}")
+        if error.failure is NeedFailure.NO_LABEL:
+            blocked = f"the requested {', '.join(error.fields)}" if error.fields else "this combination of attributes"
+            return PmaUnsupportedError(f"{source}: no existing region has {wanted}, and no programmable entry can take {blocked}")
+        if error.need.exact_size is not None:
+            return PmaUnsupportedError(f"{source}: no existing region is exactly 0x{error.need.exact_size:x} bytes with {wanted}, and no PMA entry is left to create one")
+        if entries.fixed_wins:
+            return PmaUnsupportedError(f"{source}: no existing region has {wanted} with room, and the fixed memory map outranks any entry")
+        return PmaUnsupportedError(f"{source}: no existing region has {wanted} with room, and no PMA entry is left to create one")
 
     def generate(self, file_in: Path, generated_files: GeneratedFiles):
         """
@@ -704,11 +687,15 @@ class Generator:
         # Same ordering requirement -- must precede writer.write().
         apply_rand_mem_icount_park(self.featmgr, self.pool, self.rng, icount_slot_claimed=icount_slot_claimed)
 
+        # --tb_trigger_pcs / _loads / _stores: single-shot triggers on addresses the testbench provides at
+        # run time. Same ordering requirement -- must precede writer.write().
+        apply_tb_trigger_points(self.featmgr, self.pool)
+
         # The order of calling following functions is very important, please do not change
         # unless you know what you are doing
+        self.add_page_maps()
         self.process_raw_parsed_page_mappings()
         self.generate_data()
-        self.add_page_maps()
         self.generate_sections()
         self.handle_res_mem()
         self.allocate_via_riemap()
@@ -756,32 +743,15 @@ class Generator:
             self.addrgen.reserve_memory(address_type=addr_type, start_address=address, size=size)
 
     def _page_maps_are_os_shared(self, page_maps: list[str]) -> bool:
-        return len(page_maps) == 0 or all(pm in self._OS_SHARED_PAGE_MAP_NAMES for pm in page_maps)
+        return len(page_maps) == 0 or all(self.pool.is_os_shared_map(pm) for pm in page_maps)
 
     def add_page_maps(self):
-        """
-        Add all the required page maps here
-
-        These are RiescueD's lightweight ``PageMapInfo`` records: name,
-        paging mode, and an ``sptbr`` filled from RieMap's
-        ``AllocationResult``.
-        """
-        # Before generating any addresses, create default map_os paging_map
-        # If paging is disabled, we still need to add dummy map_os (let's choose the paging mode to be SV39)
-        map_os = PageMapInfo(name="map_os", paging_mode=self.featmgr.paging_mode)
-        self.pool.add_page_map(map_instance=map_os)
-
-        # If virtualization is enabled and g_stage is not bare, setup map_hyp
-        if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and (self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE or self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE):
-            map_hyp = PageMapInfo(name="map_hyp", paging_mode=self.featmgr.paging_g_mode)
-            self.pool.add_page_map(map_instance=map_hyp)
-
-        # Handle user defined maps
-        for map_name, parsed_map in self.pool.get_parsed_page_maps().items():
-            mode = self.featmgr.paging_mode
-            if parsed_map.mode != "testmode":
-                mode = RV.RiscvPagingModes[parsed_map.mode.upper()]
-            map_inst = PageMapInfo(name=map_name, paging_mode=mode)
+        """Declare the test's page maps (see :func:`declare_page_maps`): RiescueD's lightweight
+        ``PageMapInfo`` records, whose ``sptbr`` is filled from RieMap's ``AllocationResult``."""
+        referenced = dict.fromkeys(name for ppm in self.pool.get_raw_parsed_page_mappings() for name in ppm.page_maps)
+        referenced.update(dict.fromkeys(name for ppm in self.pool.get_parsed_page_mappings().values() for name in ppm.page_maps))
+        self.pool.page_maps.clear()
+        for map_inst in declare_page_maps(self.featmgr, self.pool.get_parsed_page_maps(), referenced):
             self.pool.add_page_map(map_instance=map_inst)
 
     def canonicalize_lin_addr(self, lin_addr):
@@ -795,7 +765,7 @@ class Generator:
             if common.bitn(lin_addr, self.linear_addr_bits - 1) == 1:
                 # Set the top bits for the canonical address
                 canon_mask = (1 << (64 - self.linear_addr_bits)) - 1
-                log.debug(f"canonicalizing: {lin_addr:x}, {canon_mask:x}")
+                log.debug("canonicalizing: %x, %x", lin_addr, canon_mask)
                 return lin_addr | (canon_mask << self.linear_addr_bits)
 
         return lin_addr
@@ -806,16 +776,17 @@ class Generator:
         selected pagesize
         """
         # Log entering this function with page_mapping information
-        log.debug(f"Handling page: {page_mapping}")
+        log.debug("Handling page: %s", page_mapping)
+        g_mode = self._gstage_mode_of(page_mapping)
 
         # If the paging is disabled, we don't need to do anything with the pagesize
-        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and self.featmgr.paging_g_mode == RV.RiscvPagingModes.DISABLE:
+        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and g_mode == RV.RiscvPagingModes.DISABLE:
             return
 
         addr_size = 0x1000  # Default to 4KB
         final_pagesize = RV.RiscvPageSizes.S4KB
 
-        log.debug(f"Page: {page_mapping.lin_name}")
+        log.debug("Page: %s", page_mapping.lin_name)
         lin_name = page_mapping.lin_name
         if self.pool.random_addr_exists(addr_name=lin_name):
             # If size specified for the linear address then use that as default
@@ -824,9 +795,9 @@ class Generator:
         # Check what pagesizes are specified and pick one and set the address size
         # Generally, we want to use main paging mode, but in virtualization if vs-stage is BARE then use g-mode paging
         # paging_mode = self.featmgr.paging_mode
-        # if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
+        # if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and g_mode != RV.RiscvPagingModes.DISABLE:
         #     if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
-        #         paging_mode = self.featmgr.paging_g_mode
+        #         paging_mode = g_mode
         # valid_pagesizes = RV.RiscvPagingModes.supported_pagesizes(paging_mode)
         # valid_fixed_pagesizes_str = [f'{str(x).lower()}page' for x in valid_pagesizes]
         # specified_pagesizes = page_mapping.pagesizes
@@ -857,58 +828,61 @@ class Generator:
         # addr_mask = RV.RiscvPageSizes.address_mask(final_pagesize)
 
         specified_pagesizes = page_mapping.pagesizes
-        log.debug(f"lin_name: {lin_name}, specified_pagesizes: {specified_pagesizes}")
+        log.debug("lin_name: %s, specified_pagesizes: %s", lin_name, specified_pagesizes)
+        # A forced g-stage pointer PTE must not be the g-stage root: that one PTE spans all of
+        # low memory, so every other GPA beneath it (shared VS tables, code) would fault too.
+        exclude_largest_gstage = g_mode != RV.RiscvPagingModes.DISABLE and self._has_gstage_nonleaf_constraints(page_mapping)
         (final_pagesize, addr_size, addr_mask) = self.pick_pagesize(
             specified_pagesizes=specified_pagesizes,
             paging_mode=self.featmgr.paging_mode,
             page_mapping=page_mapping,
             exclude_largest=self._has_vs_nonleaf_constraints(page_mapping) or page_mapping.modify_nonleaf_pt,
-            exclude_after_bump=bool(page_mapping.modify_leaf_pt) and self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE,
-            bump_mode=self.featmgr.paging_g_mode if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE else None,
+            exclude_after_bump=(bool(page_mapping.modify_leaf_pt) and g_mode != RV.RiscvPagingModes.DISABLE) or exclude_largest_gstage,
+            bump_mode=g_mode if g_mode != RV.RiscvPagingModes.DISABLE else None,
         )
-        log.debug(f"lin_name: {lin_name}, final_pagesize: {final_pagesize}, addr_size: {addr_size:x}, addr_mask: {addr_mask:x}")
+        log.debug("lin_name: %s, final_pagesize: %s, addr_size: %x, addr_mask: %x", lin_name, final_pagesize, addr_size, addr_mask)
 
-        if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-            exclude_largest_gstage = self._has_gstage_nonleaf_constraints(page_mapping)
+        if g_mode != RV.RiscvPagingModes.DISABLE:
             if not page_mapping.gstage_vs_leaf_pagesizes:
                 if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
                     # VS-stage is Bare: there is no VS-stage pagesize to inherit (pick_pagesize(DISABLE)
                     # forced final_pagesize to 4KB). The single page-table walk is G-stage, so size the
                     # G-stage leaf from the page's OWN specified pagesize via the G-stage mode — otherwise
                     # a 2MB/1GB region only gets a 4KB G-stage leaf and accesses past 4KB fault (guest-page
-                    # fault).
+                    # fault). The VS non-leaf forcing lands on this walk too, so its root-level
+                    # exclusion applies here.
                     (
                         gstage_vs_leaf_final_pagesize,
                         gstage_vs_leaf_addr_size,
                         gstage_vs_leaf_addr_mask,
                     ) = self.pick_pagesize(
                         specified_pagesizes=page_mapping.pagesizes,
-                        paging_mode=self.featmgr.paging_g_mode,
+                        paging_mode=g_mode,
                         page_mapping=page_mapping,
-                        exclude_largest=exclude_largest_gstage or page_mapping.modify_leaf_pt,
-                        exclude_after_bump=bool(page_mapping.modify_leaf_pt),
+                        exclude_largest=exclude_largest_gstage or page_mapping.modify_leaf_pt or self._has_vs_nonleaf_constraints(page_mapping) or page_mapping.modify_nonleaf_pt,
+                        exclude_after_bump=bool(page_mapping.modify_leaf_pt) or exclude_largest_gstage,
                     )
                 else:
                     # Not specified — use the exact same pagesize as the VS-stage page
                     gstage_vs_leaf_final_pagesize = final_pagesize
                     gstage_vs_leaf_addr_size = RV.RiscvPageSizes.memory(final_pagesize)
                     gstage_vs_leaf_addr_mask = RV.RiscvPageSizes.address_mask(final_pagesize)
-                    log.debug(f"lin_name_leaf: {lin_name}, gstage_vs_leaf_pagesize defaulting to VS-stage pagesize: {final_pagesize}")
+                    log.debug("lin_name_leaf: %s, gstage_vs_leaf_pagesize defaulting to VS-stage pagesize: %s", lin_name, final_pagesize)
             else:
-                specified_pagesizes = page_mapping.gstage_vs_leaf_pagesizes
-                log.debug(f"lin_name_leaf: {lin_name}, specified_pagesizes: {specified_pagesizes}")
+                specified_pagesizes = self._gstage_leaf_pagesizes_for(page_mapping, final_pagesize, g_mode)
+                log.debug("lin_name_leaf: %s, specified_pagesizes: %s", lin_name, specified_pagesizes)
                 (
                     gstage_vs_leaf_final_pagesize,
                     gstage_vs_leaf_addr_size,
                     gstage_vs_leaf_addr_mask,
                 ) = self.pick_pagesize(
                     specified_pagesizes=specified_pagesizes,
-                    paging_mode=self.featmgr.paging_g_mode,
+                    paging_mode=g_mode,
                     page_mapping=page_mapping,
                     exclude_largest=exclude_largest_gstage or page_mapping.modify_leaf_pt,
-                    exclude_after_bump=bool(page_mapping.modify_leaf_pt),
+                    exclude_after_bump=bool(page_mapping.modify_leaf_pt) or exclude_largest_gstage,
                 )
-            log.debug(f"lin_name_nonleaf: {lin_name}, specified_pagesizes: {specified_pagesizes}")
+            log.debug("lin_name_nonleaf: %s, specified_pagesizes: %s", lin_name, specified_pagesizes)
             specified_pagesizes = page_mapping.gstage_vs_nonleaf_pagesizes
             # Only the chosen pagesize is used: the size/mask this returns described the
             # (now removed) reservation bump, which pt_request_builder derives from the pagesize
@@ -920,107 +894,44 @@ class Generator:
                 _gstage_vs_nonleaf_addr_mask,
             ) = self.pick_pagesize(
                 specified_pagesizes=specified_pagesizes,
-                paging_mode=self.featmgr.paging_g_mode,
+                paging_mode=g_mode,
                 page_mapping=page_mapping,
                 exclude_largest=exclude_largest_gstage or page_mapping.modify_nonleaf_pt,
-                exclude_after_bump=bool(page_mapping.modify_nonleaf_pt),
+                exclude_after_bump=bool(page_mapping.modify_nonleaf_pt) or exclude_largest_gstage,
             )
 
         # When VS-stage is disabled but G-stage is active, the only page table
         # walk is G-stage. Override the 4KB fallback from pick_pagesize(DISABLE)
         # with the G-stage leaf pagesize.
-        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
+        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and g_mode != RV.RiscvPagingModes.DISABLE:
             final_pagesize = gstage_vs_leaf_final_pagesize
             addr_size = gstage_vs_leaf_addr_size
             addr_mask = gstage_vs_leaf_addr_mask
 
         # Generally, we want to use main paging mode, but in virtualization if vs-stage is BARE then use g-mode paging
         paging_mode = self.featmgr.paging_mode
-        if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
+        if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and g_mode != RV.RiscvPagingModes.DISABLE:
             if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
-                paging_mode = self.featmgr.paging_g_mode
+                paging_mode = g_mode
 
-        # Handle the non-leaf attributes forcing, i.e. v_level1=0 etc. This materializes the
-        # concrete {base}_level{n} keys onto the mapping (the translator reads them back as
-        # Mapping.pt_nodes); the isolation growth the resolver also returns is DROPPED --
-        # attr-aware coloring (PageTableBuilder(color=True)) now separates conflicting siblings.
+        # Materialize the {base} / {base}_nonleaf forcing as concrete {base}_level{n} keys
+        # on the mapping; the translator reads them back as Mapping.pt_nodes.
         for attr in ["v", "a", "d", "g", "u", "x", "w", "r", "n", "pbmt"]:
-            self.randomize_pt_attrs(
-                attr=attr,
-                page_mapping=page_mapping,
-                paging_mode=paging_mode,
-                final_pagesize=final_pagesize,
+            resolve.pt_attrs(attr, page_mapping.__dict__, paging_mode, final_pagesize, self.featmgr.priv_mode)
+
+        # Bare VS: seed the g-stage U/R/W/X/A/D defaults as the single-stage {base}_level{n}
+        # keys the request builder forwards. The g-stage forcing shorthand is expanded by the
+        # request builder (_resolve_gstage_forcing) for every two-stage page.
+        if g_mode != RV.RiscvPagingModes.DISABLE and self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
+            page_mapping.__dict__.update(
+                resolve.uwrx_bit_writes(
+                    self.featmgr.paging_mode,
+                    g_mode,
+                    final_pagesize,
+                    gstage_vs_leaf_final_pagesize,
+                    gstage_vs_nonleaf_final_pagesize,
+                )
             )
-
-        # Handle gstage atrribute randomization. This materializes the concrete
-        # {base}_level{vs}_glevel{g} g-stage forcing keys onto the mapping (the translator
-        # reads them back as the G-frame mappings' pt_nodes); the isolation growth the
-        # resolver also returns (g-stage reservation widening + VS-stage VA isolation) is
-        # DROPPED -- attr-aware coloring separates conflicting siblings.
-        if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-            attrs = [
-                "v_nonleaf_gnonleaf",
-                "v_nonleaf_gleaf",
-                "v_leaf_gnonleaf",
-                "v_leaf_gleaf",
-                "a_nonleaf_gnonleaf",
-                "a_nonleaf_gleaf",
-                "a_leaf_gnonleaf",
-                "a_leaf_gleaf",
-                "d_nonleaf_gnonleaf",
-                "d_nonleaf_gleaf",
-                "d_leaf_gnonleaf",
-                "d_leaf_gleaf",
-                "g_nonleaf_gnonleaf",
-                "g_nonleaf_gleaf",
-                "g_leaf_gnonleaf",
-                "g_leaf_gleaf",
-                "w_nonleaf_gnonleaf",
-                "w_nonleaf_gleaf",
-                "w_leaf_gnonleaf",
-                "w_leaf_gleaf",
-                "r_nonleaf_gnonleaf",
-                "r_nonleaf_gleaf",
-                "r_leaf_gnonleaf",
-                "r_leaf_gleaf",
-                "x_nonleaf_gnonleaf",
-                "x_nonleaf_gleaf",
-                "x_leaf_gnonleaf",
-                "x_leaf_gleaf",
-                "u_nonleaf_gnonleaf",
-                "u_nonleaf_gleaf",
-                "u_leaf_gnonleaf",
-                "u_leaf_gleaf",
-                "n_nonleaf_gnonleaf",
-                "n_nonleaf_gleaf",
-                "n_leaf_gnonleaf",
-                "n_leaf_gleaf",
-                "pbmt_nonleaf_gnonleaf",
-                "pbmt_nonleaf_gleaf",
-                "pbmt_leaf_gnonleaf",
-                "pbmt_leaf_gleaf",
-            ]
-
-            # Setup the U-bit
-            for attr in ["u", "r", "w", "x", "a", "d"]:
-                self.setup_uwrx_bit(
-                    attr,
-                    page_mapping=page_mapping,
-                    final_pagesize=final_pagesize,
-                    gstage_vs_leaf_final_pagesize=gstage_vs_leaf_final_pagesize,
-                    gstage_vs_nonleaf_final_pagesize=gstage_vs_nonleaf_final_pagesize,
-                )
-
-            for attr in attrs:
-                self.randomize_gstage_pt_attrs(
-                    attr=attr,
-                    page_mapping=page_mapping,
-                    paging_mode_g=self.featmgr.paging_g_mode,
-                    paging_mode_vs=self.featmgr.paging_mode,
-                    final_pagesize_vs=final_pagesize,
-                    final_pagesize_gleaf=gstage_vs_leaf_final_pagesize,
-                    final_pagesize_gnonleaf=gstage_vs_nonleaf_final_pagesize,
-                )
 
         # modify_pt / modify_nonleaf_pt declare owned PT nodes as pinned
         # Mapping.pt_nodes frames (see pt_request_builder._modify_pt_frames): modify_pt pins
@@ -1045,92 +956,58 @@ class Generator:
         # The ownership span for a rewritten g-stage pointer travels with the
         # page and is applied by pt_request_builder from
         # resolve.gstage_pointer_span, shared with the declared-force path.
-        if self.featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE:
-            log.debug(f"adding for {page_mapping.lin_name} gstage_vs_leaf_final_pagesize: {gstage_vs_leaf_final_pagesize}, gstage_vs_nonleaf_final_pagesize: {gstage_vs_nonleaf_final_pagesize}")
+        if g_mode != RV.RiscvPagingModes.DISABLE:
+            log.debug(
+                "adding for %s gstage_vs_leaf_final_pagesize: %s, gstage_vs_nonleaf_final_pagesize: %s",
+                page_mapping.lin_name,
+                gstage_vs_leaf_final_pagesize,
+                gstage_vs_nonleaf_final_pagesize,
+            )
             page_mapping.gstage_vs_nonleaf_final_pagesize = gstage_vs_nonleaf_final_pagesize
             page_mapping.gstage_vs_leaf_final_pagesize = gstage_vs_leaf_final_pagesize
-            # gstage_vs_leaf_address_size is read by the PMA pre-allocation capacity estimate
-            # (_resolved_request_size); the gstage_vs_nonleaf_* pair had no reader at all.
-            page_mapping.gstage_vs_leaf_address_size = gstage_vs_leaf_addr_size
             page_mapping.gstage_vs_leaf_address_mask = gstage_vs_leaf_addr_mask
 
         # For physical addresses, there's a case where we will not be looking at page_mapping.address_size while generating the address
         # So, make sure we update the address_size/mask in the random_address instance as well
-        if self.pool.parsed_random_addr_exists(page_mapping.phys_name):
+        # An exact-size address keeps its own size and alignment: it is the span inside the page, not the page.
+        if self.pool.parsed_random_addr_exists(page_mapping.phys_name) and not self.pool.get_parsed_addr(page_mapping.phys_name).needs:
             phys_random_addr = self.pool.get_parsed_addr(page_mapping.phys_name)
             phys_random_addr.size = max(page_mapping.phys_address_size, phys_random_addr.size)
             phys_random_addr.and_mask = min(page_mapping.phys_address_mask, phys_random_addr.and_mask)
 
-    def setup_uwrx_bit(self, attr, page_mapping, final_pagesize, gstage_vs_leaf_final_pagesize, gstage_vs_nonleaf_final_pagesize):
-        """Set up the initial G-stage U/R/W/X/A/D level bits (delegates to riemap)."""
-        resolve.setup_uwrx_bit(
-            attr,
-            attrs=page_mapping.__dict__,
-            paging_mode=self.featmgr.paging_mode,
-            paging_g_mode=self.featmgr.paging_g_mode,
-            final_pagesize=final_pagesize,
-            gstage_vs_leaf_final_pagesize=gstage_vs_leaf_final_pagesize,
-            gstage_vs_nonleaf_final_pagesize=gstage_vs_nonleaf_final_pagesize,
-        )
+    def _gstage_leaf_pagesizes_for(self, ppm: ParsedPageMapping, vs_pagesize: RV.RiscvPageSizes, g_mode: RV.RiscvPagingModes) -> list:
+        """The declared ``gstage_vs_leaf_pagesizes`` that split one VS leaf into at most ``MAX_GLEAF_PIECES`` G leaves."""
+        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
+            return ppm.gstage_vs_leaf_pagesizes
+        napot = bool(self.featmgr.is_feature_enabled("svnapot"))
+        min_bytes = RV.RiscvPageSizes.memory(vs_pagesize) // MAX_GLEAF_PIECES
+        kept = []
+        for name in ppm.gstage_vs_leaf_pagesizes:
+            ps = RV.RiscvPagingModes.named_pagesize(g_mode, name, napot)
+            if ps is None or RV.RiscvPageSizes.memory(ps) >= min_bytes:
+                kept.append(name)
+        if not kept:
+            raise ValueError(
+                f"{ppm.lin_name}: a {vs_pagesize.name[1:].lower()} VS leaf needs more than {MAX_GLEAF_PIECES} G leaves of every "
+                f"gstage_vs_leaf_pagesizes={ppm.gstage_vs_leaf_pagesizes}; declare a larger G leaf"
+            )
+        return kept
 
-    def randomize_gstage_pt_attrs(
-        self,
-        attr,
-        page_mapping,
-        paging_mode_g,
-        paging_mode_vs,
-        final_pagesize_vs,
-        final_pagesize_gleaf,
-        final_pagesize_gnonleaf,
-    ):
-        """Force a G-stage leaf/non-leaf attribute onto the page mapping (delegates to riemap).
+    def _gstage_mode_of(self, ppm: ParsedPageMapping) -> RV.RiscvPagingModes:
+        """G-stage mode to size ``ppm``'s G leaves in (``paging_g_mode`` when single-stage).
 
-        Called purely for its side effect: it materializes the concrete
-        ``{base}_level{vs}_glevel{g}`` forcing key onto the mapping (the translator reads
-        it back as the G-frame mappings' pt_nodes). The resolver returns nothing: g-stage
-        geometry is declared per node (``PTGPage.pagesize`` / the destination ``Page``'s
-        pagesize), and sibling isolation is the builder's attr-aware coloring.
-        """
-        resolve.randomize_gstage_pt_attrs(
-            attr=attr,
-            attrs=page_mapping.__dict__,
-            paging_mode_g=paging_mode_g,
-            paging_mode_vs=paging_mode_vs,
-            priv_mode=self.featmgr.priv_mode,
-            final_pagesize_vs=final_pagesize_vs,
-            final_pagesize_gleaf=final_pagesize_gleaf,
-            final_pagesize_gnonleaf=final_pagesize_gnonleaf,
-        )
+        A mapping joining maps bound to different G maps takes the mode with the fewest levels, whose
+        pagesizes every other mode can encode."""
+        if not gstage_active(self.featmgr):
+            return self.featmgr.paging_g_mode
+        modes = []
+        for map_name in self.pool.maps_for_mapping(ppm, self.featmgr.private_maps):
+            gstage = self.pool.gstage_of(map_name) if map_name in self.pool.page_maps else None
+            modes.append(gstage.paging_mode if gstage is not None else self.featmgr.paging_g_mode)
+        return min(modes, key=RV.RiscvPagingModes.max_levels)
 
-    def randomize_pt_attrs(
-        self,
-        attr,
-        page_mapping,
-        paging_mode,
-        final_pagesize,
-    ):
-        """Handle single-stage pagetable attribute randomization for one attr.
-
-        Called purely for its side effect: it materializes the concrete
-        ``{base}_level{n}`` key onto the mapping (the translator reads it back as
-        Mapping.pt_nodes). Sibling isolation is now the builder's attr-aware coloring, so
-        no address reservation is computed or returned here.
-        """
-        self.pt_attrs_helper(attr, page_mapping, paging_mode, final_pagesize)
-
-    def pt_attrs_helper(self, attr, page_mapping, paging_mode, final_pagesize):
-        """Force a single-stage attribute onto the page mapping (delegates to riemap)."""
-        updated = resolve.pt_attrs(
-            attr,
-            page_mapping.__dict__,
-            paging_mode,
-            final_pagesize,
-            self.featmgr.priv_mode,
-        )
-        page_mapping.__dict__.update(updated)
-
-    # Insignificant (default) values for VS-stage nonleaf attributes.
-    # Mirrors the logic in randomize_pt_attrs / pt_attrs_helper.
+    # VS-stage nonleaf values that do not constrain the pagesize pick: resolve's insignificant
+    # value per base, or None where any explicit value counts.
     _VS_NONLEAF_CHECKS = [
         ("v_nonleaf", True),
         ("a_nonleaf", True),
@@ -1144,8 +1021,8 @@ class Generator:
         ("n_nonleaf", 0),
     ]
 
-    # Insignificant (default) values for G-stage nonleaf attributes.
-    # Mirrors the logic in randomize_gstage_pt_attrs.
+    # The same for the G-stage nonleaf forcing. resolve.randomize_gstage_pt_attrs still
+    # materializes every non-None force; these only gate the largest g-stage pagesize.
     _GSTAGE_NONLEAF_CHECKS = [
         ("v_leaf_gnonleaf", True),
         ("v_nonleaf_gnonleaf", True),
@@ -1221,26 +1098,24 @@ class Generator:
         # Check what pagesizes are specified and pick one and set the address size
         # Generally, we want to use main paging mode, but in virtualization if vs-stage is BARE then use g-mode paging
         # paging_mode = self.featmgr.paging_mode
-        napot_supported = self.featmgr.is_feature_enabled("svnapot")
-        valid_pagesizes = RV.RiscvPagingModes.supported_pagesizes(paging_mode, napot_supported=napot_supported)
-        # If paging is disabled and valid_pagesizes is empty, then we need to add at least 4kb page
-        if not valid_pagesizes:
-            valid_pagesizes = [RV.RiscvPageSizes.S4KB]
-        valid_fixed_pagesizes_str = [f"{str(x).lower()}page" for x in valid_pagesizes]
+        napot_supported = bool(self.featmgr.is_feature_enabled("svnapot"))
+        valid_pagesizes = list(RV.RiscvPagingModes.pickable_pagesizes(paging_mode, napot_supported))
         # specified_pagesizes = page_mapping.pagesizes
-        log.debug(f"specified_ps: {specified_pagesizes}, {valid_pagesizes}")
+        log.debug("specified_ps: %s, %s", specified_pagesizes, valid_pagesizes)
         # if not RV.RiscvPageSizes.256TB in specified_pagesizes:
         if "256tb" not in specified_pagesizes:
             # Remove 256TB from the randomized pagesizes
             if RV.RiscvPageSizes.S256TB in valid_pagesizes:
                 # Delete 256TB from valid_pagesizes
                 valid_pagesizes.remove(RV.RiscvPageSizes.S256TB)
+        # Root-level exclusions; they apply to named pagesizes as well as to the random pick.
+        excluded: set = set()
         if exclude_largest:
             # When nonleaf_* constraints are specified, the largest pagesize has its leaf PTE
             # at the root level (pt_leaf_level == max_levels - 1), meaning zero non-leaf PTEs
             # exist in the walk, so nonleaf_* attributes cannot be applied.
             max_levels = RV.RiscvPagingModes.max_levels(paging_mode)
-            valid_pagesizes = [ps for ps in valid_pagesizes if RV.RiscvPageSizes.pt_leaf_level(ps) != max_levels - 1]
+            excluded.update(ps for ps in valid_pagesizes if RV.RiscvPageSizes.pt_leaf_level(ps) == max_levels - 1)
         if exclude_after_bump:
             # The caller will bump the chosen pagesize via next_pt_level_pagesize and use it
             # as an address size/alignment. The bumped pagesize must not be the root-level
@@ -1248,7 +1123,8 @@ class Generator:
             # available physical address space.
             bump_paging_mode = bump_mode if bump_mode is not None else paging_mode
             bump_max_levels = RV.RiscvPagingModes.max_levels(bump_paging_mode)
-            valid_pagesizes = [ps for ps in valid_pagesizes if RV.RiscvPageSizes.pt_leaf_level(RV.RiscvPagingModes.next_pt_level_pagesize(bump_paging_mode, ps)) != bump_max_levels - 1]
+            excluded.update(ps for ps in valid_pagesizes if RV.RiscvPageSizes.pt_leaf_level(RV.RiscvPagingModes.next_pt_level_pagesize(bump_paging_mode, ps)) == bump_max_levels - 1)
+        valid_pagesizes = [ps for ps in valid_pagesizes if ps not in excluded]
         # A declared lin_addr/phys_addr pins the address; prefer a pagesize that address
         # already satisfies over a larger one align_down would later move it out from
         # under (see _va_spec/_pa_spec).
@@ -1257,17 +1133,35 @@ class Generator:
         allowed_pagesizes = dict()
         # Find out if any of the _<pagesize>page specified
         for pagesize in specified_pagesizes:
-            matching = [s for s in valid_fixed_pagesizes_str if pagesize in s]
-            if matching:
-                selected_pagesize = RV.RiscvPageSizes["S" + matching[0][:-4].upper()]
+            selected_pagesize = RV.RiscvPagingModes.named_pagesize(paging_mode, pagesize, napot_supported)
+            if selected_pagesize is not None:
                 allowed_pagesizes[selected_pagesize] = RV.RiscvPageSizes.weights(selected_pagesize)
         allowed_pagesizes = self._pagesizes_satisfying_addrs(allowed_pagesizes, exact_addrs)
 
-        # If we found any pagesizes then pick one
-        log.debug(f"allowed_ps: {allowed_pagesizes}")
-        if allowed_pagesizes and any(choice_weight > 0 for choice_weight in allowed_pagesizes.values()):
-            log.debug(f"allowed_ps: {allowed_pagesizes}")
-            final_pagesize = self.rng.random_choice_weighted(allowed_pagesizes)
+        # Named sizes are subject to the same root-level exclusions as the random pick, as long as
+        # one named size survives them. When the exclusions rule out every named size (e.g. a
+        # misaligned G-stage superpage in Sv39x4, where 2 MB bumps to the root-level 1 GB), the
+        # request keeps its previous behavior: weighted named sizes are picked regardless.
+        named_pagesizes = {pagesize: weight for pagesize, weight in allowed_pagesizes.items() if pagesize not in excluded}
+        if allowed_pagesizes and not named_pagesizes:
+            log.debug(
+                "Page mapping %s: every requested pagesize %s is excluded in %s (exclude %s); ignoring the exclusions",
+                page_mapping.lin_name,
+                specified_pagesizes,
+                paging_mode.name,
+                sorted(ps.name for ps in excluded),
+            )
+            if any(choice_weight > 0 for choice_weight in allowed_pagesizes.values()):
+                named_pagesizes = allowed_pagesizes
+
+        # If we found any pagesizes then pick one. Named sizes with no random weight (512 GB, 256 TB)
+        # remain an explicit request.
+        log.debug("allowed_ps: %s", named_pagesizes)
+        if any(choice_weight > 0 for choice_weight in named_pagesizes.values()):
+            final_pagesize = self.rng.random_choice_weighted(named_pagesizes)
+            addr_size = RV.RiscvPageSizes.memory(final_pagesize)
+        elif named_pagesizes:
+            final_pagesize = self.rng.random_entry_in(list(named_pagesizes))
             addr_size = RV.RiscvPageSizes.memory(final_pagesize)
         else:
             valid_pagesizes_weighted = {pagesize: RV.RiscvPageSizes.weights(pagesize) for pagesize in valid_pagesizes}
@@ -1275,10 +1169,10 @@ class Generator:
             addr_size = RV.RiscvPageSizes.memory(final_pagesize)
         addr_mask = RV.RiscvPageSizes.address_mask(final_pagesize)
 
-        log.debug(f"final_pagesize: {final_pagesize}, addr_size: {addr_size:016x}, addr_mask: {addr_mask:016x}\n")
+        log.debug("final_pagesize: %s, addr_size: %016x, addr_mask: %016x\n", final_pagesize, addr_size, addr_mask)
         # Force final pagesize to 4kb if switch says so
         if self.featmgr.all_4kb_pages:
-            log.debug(f"Forcing 4KB pagesize for {page_mapping.lin_name}")
+            log.debug("Forcing 4KB pagesize for %s", page_mapping.lin_name)
             final_pagesize = RV.RiscvPageSizes.S4KB
             addr_size = RV.RiscvPageSizes.memory(final_pagesize)
             addr_mask = RV.RiscvPageSizes.address_mask(final_pagesize)
@@ -1335,9 +1229,8 @@ class Generator:
                     # "allocate a fresh random page" -- so it never marks an alias.
                     # Offset forms (name+0xN) name a byte in a random_addr window.
                     if val != "&random" and "+" not in val:
-                        exists = any(ppm.phys_name == val for ppm in self.pool.get_parsed_page_mappings().values())
-                        if exists:
-                            log.debug(f"phys_name {val} already exists in another page mapping, marking as alias case")
+                        if self.pool.parsed_phys_name_exists(val):
+                            log.debug("phys_name %s already exists in another page mapping, marking as alias case", val)
                             ppm_inst.alias = True
 
             # phys_name=random_addr+offset → OffsetFrom that bare physical recipe.
@@ -1349,12 +1242,20 @@ class Generator:
                     raise ValueError(f"phys_name={ppm_inst.phys_name}: parent {phys_parent!r} must be a " f"random_addr for entry:\n \t{line}")
                 ppm_inst.phys_addr_link = (phys_parent, phys_offset)
 
+            # guest_phys_name=random_addr+offset -> OffsetFrom that guest_physical recipe.
+            gpa_match = re.search(r"^(\w+)\+(\w+)$", ppm_inst.guest_phys_name)
+            if gpa_match:
+                gpa_parent = gpa_match.group(1)
+                if not self.pool.parsed_random_addr_exists(addr_name=gpa_parent):
+                    raise ValueError(f"guest_phys_name={ppm_inst.guest_phys_name}: parent {gpa_parent!r} must be a random_addr for entry:\n \t{line}")
+                ppm_inst.guest_phys_addr_link = (gpa_parent, int(gpa_match.group(2), 16))
+
             if fixed_addr_specified:
                 ppm_inst.resolve_priority = 15
 
             if self.featmgr.private_maps:
                 # Make a separate copy of ppm_inst for each private (non-OS) map.
-                private_page_maps = [pm for pm in ppm_inst.page_maps if pm not in self._OS_SHARED_PAGE_MAP_NAMES]
+                private_page_maps = [pm for pm in ppm_inst.page_maps if not self.pool.is_os_shared_map(pm)]
                 if pagemap_str != "" and private_page_maps:
                     ppm_inst.in_private_map = True
                 if private_page_maps:
@@ -1363,6 +1264,8 @@ class Generator:
                         ppm_copy.page_maps = [pm]
                         ppm_copy.lin_name = self.pool.append_map_to_name(ppm_copy.lin_name, pm)
                         ppm_copy.phys_name = self.pool.append_map_to_name(ppm_copy.phys_name, pm)
+                        if ppm_copy.guest_phys_name:
+                            ppm_copy.guest_phys_name = self.pool.append_map_to_name(ppm_copy.guest_phys_name, pm)
                         self.pool.add_parsed_page_mapping(ppm_copy)
                     ppm_inst.page_maps = [private_page_maps[0]]
                     ppm_inst.lin_name = self.pool.append_map_to_name(ppm_inst.lin_name, ppm_inst.page_maps[0])
@@ -1386,23 +1289,6 @@ class Generator:
         for ppm in self.pool.get_parsed_page_mappings().values():
             self.randomize_pagesize(ppm)
 
-        # Grow each pre-allocated in_pma region to the demand of its members now that
-        # page sizes are resolved (pre-allocation ran in __init__ before sizes were
-        # known). Mirrors the eager anchor path so the translator's NAPOT-rounded
-        # region is big enough for a member mapped with a large page size.
-        for region in {id(r): r for r in self._pre_allocated_pma_regions.values()}.values():
-            if region.pma_address == 0:
-                region.pma_size = max(region.pma_size, self._pma_region_demand(region))
-
-        # Truncate decoys (and their aligned exclusion list) to the budget loader.setup_pma
-        # will actually emit, BEFORE RieMap draws a single address: a decoy that will not
-        # survive emission-time truncation must not still veto a page-table placement here
-        # (see _project_decoy_budget).
-        budget = self._project_decoy_budget()
-        if budget < len(self.pool.pma_random_regions):
-            log.warning(f"PMA randomization: projecting decoys {len(self.pool.pma_random_regions)} -> {budget} to fit before RieMap allocation")
-            self.pool.truncate_pma_random_regions(budget)
-
         # The builder owns a separate address generator, so it must avoid everything
         # RiescueD has already reserved in its own -- both physical (page-map roots,
         # section LMAs, ;#reserve_memory) and linear (fixed section/code VAs), so no
@@ -1410,13 +1296,18 @@ class Generator:
         # either space.
         extra_reserved = [(RV.AddressType.PHYSICAL, start, end - start) for start, end in self.addrgen.allocated_physical_intervals()]
         extra_reserved += [(RV.AddressType.LINEAR, start, end - start) for start, end in self.addrgen.allocated_linear_intervals()]
-        result, translation = build_page_tables(
-            self.pool,
-            self.featmgr,
-            self.rng,
-            extra_reserved_spans=extra_reserved,
-            pma_region_bindings=self._pma_region_bindings,
-        )
+        self._place(extra_reserved)
+
+    def _place(self, reserved_spans: List[Tuple[RV.AddressType, int, int]]) -> None:
+        """Declare the page-table needs, have RieMap place everything around ``reserved_spans``, and read it back."""
+        self._declare_pte_needs()
+        try:
+            result, translation = build_page_tables(self.pool, self.featmgr, self.rng, extra_reserved_spans=reserved_spans, on_plan=self._truncate_decoys)
+        except DomainConflict as error:
+            raise self._unserved_need(error) from error
+        except RieMapError as error:
+            error.add_labels({self.domains.pma: "the PMA domain", self.domains.pmp: "the PMP domain"})
+            raise
         self._readback_allocation(result, translation)
 
     def _readback_allocation(self, result, translation):
@@ -1445,7 +1336,8 @@ class Generator:
         # Roots: RieMap owns root allocation. Publish each space's root into its pool
         # page map (satp/vsatp/hgatp read it) and as a {map}_sptbr equate. The Space
         # object carries no name of its own -- look up RiescueD's own map name from
-        # the translation's object -> name map.
+        # the translation's object -> name map. A VS map's root is the address its vsatp
+        # encodes, i.e. the root frame's GPA; a G or single-stage root is an HPA.
         for space in result.spaces():
             if space.paging_mode == RV.RiscvPagingModes.DISABLE:
                 continue
@@ -1458,6 +1350,112 @@ class Generator:
             sptbr_name = f"{map_name}_sptbr"
             self.pool.add_random_addr(addr_name=sptbr_name, addr=Address(name=sptbr_name, address=space.root_addr, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
 
+        self._register_pt_window_equates(result, translation)
+
+        self._readback_regions(result, translation)
+
+        # Bare address requests (no page table). Section skip_page_map addresses are
+        # also bare pages but are read back in the sections loop below (they carry
+        # section metadata), so translation.addr_names only carries a genuine
+        # random-addr's Page.
+        for page, name in translation.addr_names.items():
+            addr_type = translation.addr_types[page]
+            span = result.span_of(page)
+            addr = result.address(page) if span is None else span[0]
+            # A bare linear address is a guest/OS VA: sign-extend it into canonical form
+            # (canonicalize_lin_addr is a no-op when paging is disabled). Physical / GPA
+            # addresses are left raw -- their high bits zero-extend, not sign-extend.
+            if addr_type == RV.AddressType.LINEAR:
+                addr = self.canonicalize_lin_addr(addr)
+            self.pool.add_random_addr(addr_name=name, addr=Address(name=name, address=addr, type=addr_type), allow_duplicate=True)
+
+        # Pages: one per (map, request). The solver already resolved shared (SameAs),
+        # linked (OffsetFrom) and alias addresses, so each page's VA/HPA/GPA is read
+        # straight from the result -- no per-feature handling needed here.
+        virtualized = self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED
+        guest_phys_name_hpas: Dict[Tuple[str, str], int] = {}
+        g_walks: Dict[Tuple[int, int], Optional[int]] = {}
+        for va_page, (map_name, ppm) in translation.page_source.items():
+            lin_name, phys_name = translation.page_names[va_page]
+            va, hpa, gpa = self._page_addrs(result, translation, va_page, virtualized)
+            span = result.span_of(va_page)
+            if span is not None:
+                # An exact-size address sits at the span offset inside its page, the same on VA, GPA and HPA
+                offset = span[0] - result.address_of(va_page)[0]
+                va, hpa, gpa = va + offset, hpa + offset, None if gpa is None else gpa + offset
+            guest_phys_name = self.pool.shared_guest_phys_name(ppm.guest_phys_name, ppm.phys_name) if virtualized else ""
+            # A ``name+offset`` page is addressed via its bare random_addr equate --
+            # never emitted as an equate of its own (an invalid assembler symbol).
+            if "+" not in lin_name:
+                self.pool.add_random_addr(addr_name=lin_name, addr=Address(name=lin_name, address=va, type=RV.AddressType.LINEAR), allow_duplicate=True)
+                if "+" not in phys_name:
+                    self.pool.add_random_addr(addr_name=phys_name, addr=Address(name=phys_name, address=hpa, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+                self.pool.add_random_addr(addr_name=phys_equate_name(lin_name), addr=Address(name=phys_equate_name(lin_name), address=hpa, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+                # Copies agree on the GPA (SameAs across G maps), so the first one names it.
+                lin_gpa = gpa_equate_name(lin_name)
+                if gpa is not None and not self.pool.random_addr_exists(lin_gpa):
+                    self.pool.add_random_addr(addr_name=lin_gpa, addr=Address(name=lin_gpa, address=gpa, type=RV.AddressType.GUEST_PHYSICAL))
+
+            if gpa is not None:
+                self._publish_gpa_handles(ppm, map_name, lin_name, guest_phys_name, gpa, hpa, guest_phys_name_hpas)
+            p = PageInfo(name=lin_name, phys_name=phys_name, lin_addr=va, phys_addr=hpa, alias=ppm.alias, in_private_map=ppm.in_private_map, guest_phys_name=guest_phys_name, guest_phys_addr=gpa)
+            self.pool.add_page(page=p, map_names=[map_name])
+
+            if gpa is not None:
+                self._register_gstage_pt_equates(result, translation, va_page, lin_name, gpa, hpa, g_walks)
+
+        # Section pages: RieMap allocated + mapped them. Publish each section's VMA
+        # into random_addrs (the plain-name equate) and its PA under phys_name, plus
+        # a SectionInfo (linker VMA/LMA). Walk in layout order so pool.sections keeps
+        # the insertion order the linker's segment grouping relies on.
+        for spec, page, is_page in translation.sections:
+            if is_page:
+                vma, pa, gpa = self._page_addrs(result, translation, page, virtualized)
+            else:
+                # A skip_page_map section is untranslated, so its linker VMA is its LMA.
+                pa = result.address(page)
+                vma = pa
+                gpa = None
+            name_type = RV.AddressType.PHYSICAL if spec.skip_page_map else RV.AddressType.LINEAR
+            self.pool.add_random_addr(addr_name=spec.name, addr=Address(name=spec.name, address=vma, type=name_type), allow_duplicate=True)
+            self.pool.add_random_addr(addr_name=spec.phys_name, addr=Address(name=spec.phys_name, address=pa, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+            if not spec.skip_linker:
+                self.pool.set_section(spec.name, vma=vma, lma=pa, gpa=gpa, bss=self.pool.is_parsed_init_mem_zero(spec.name))
+
+    def _readback_regions(self, result, translation) -> None:
+        """Record the PMA and PMP regions RieMap bound the test's needs to.
+
+        A region RieMap created becomes a pool entry named after its first member
+        (``pma_<name>`` / ``pmp_<name>``); a fixed slice a need claimed becomes ``pma_slice_<index>``;
+        any other host is already in the pool. Each ``;#random_addr`` learns its PMA region (``pma_info``).
+        """
+        for placed in result.domain_regions(self.domains.pma):
+            label = placed.labels[self.domains.pma]
+            owners = [translation.need_owners[member] for member in placed.members if member in translation.need_owners]
+            if placed.host is None:
+                masked = placed.options[self.domains.pma] is RegionOption.MASKED
+                attrs = from_label(label, self._pma_space)
+                pma = PmaInfo(pma_name=f"pma_{owners[0].name}", pma_address=placed.base, pma_size=placed.size, attrs=attrs, pma_mask_requested=masked, kind=EntryKind.REQUESTED)
+                self.pool.pma_regions.add_entry(pma)
+            elif isinstance(placed.host.tag, PmaInfo):
+                pma = placed.host.tag
+            else:
+                index = placed.host.tag
+                pma = PmaInfo(pma_name=f"pma_slice_{index}", pma_address=placed.base, pma_size=placed.size, attrs=from_label(label, self._pma_space), kind=EntryKind.REQUESTED, entry_index=index)
+                self.pool.pma_regions.add_entry(pma)
+            for owner in owners:
+                if owner.addr is not None:
+                    self.pool.get_parsed_addr(owner.addr).pma_info = pma
+        for placed in result.domain_regions(self.domains.pmp):
+            owner = next(translation.need_owners[member] for member in placed.members if member in translation.need_owners)
+            pmp = PmpInfo.placed(f"pmp_{owner.name}", placed.base, placed.size, placed.labels[self.domains.pmp])
+            self.pool.pmp_regions.add_entry(pmp)
+            for suffix, value in (("base", pmp.pmp_address), ("size", pmp.pmp_size)):
+                equ = f"{pmp.pmp_name}_{suffix}"
+                self.pool.add_random_addr(addr_name=equ, addr=Address(name=equ, address=value, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+
+    def _register_pt_window_equates(self, result, translation) -> None:
+        """Publish the modify_pt PT-node symbols (``{lin}__pt_level{N}`` and its ``__phys`` / ``__gpa``)."""
         # modify_pt PT-node symbols ({lin}__pt_level{N}): a modify_pt test writes its own
         # live page-table entries at runtime through these. RieMap has no knowledge of the
         # read-back -- RiescueD declared, per modify_pt mapping, a pinned PT-node frame at
@@ -1465,7 +1463,11 @@ class Generator:
         # (translation.pt_windows). Here we resolve the symbols from the built result: walk
         # the source VA to get each level's live PTE slot address (never hand-computed
         # index*8 -- NAPOT leaves make that wrong), then express the writable VA as
-        # ``window_va + (pte_addr - frame_base)`` and the physical slot as ``pte_addr``.
+        # ``window_va + (pte_addr - frame_addr)``. ``pte_addr`` and the frame page's own
+        # address are both in the walk's input domain (GPA for a VS map, PA otherwise).
+        # ``__phys`` is the slot's backing HPA; a virtualized test also gets ``__gpa`` = ``pte_addr``
+        # (the HPA under a bare G-stage, like ``<lin>__gpa``).
+        virtualized = self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED
         for src_page, windows in translation.pt_windows.items():
             names = translation.page_names.get(src_page)
             if names is None:
@@ -1480,110 +1482,82 @@ class Generator:
                 if step is None:
                     continue
                 window_va, _ = result.address_of(window_page)
-                _, frame_base = result.address_of(frame_page)
-                lin_addr = window_va + (step.pte_addr - frame_base)
+                lin_addr = window_va + (step.pte_addr - result.address(frame_page))
                 clean = f"{lin_name}__pt_level{level}"
                 self.pool.add_random_addr(addr_name=clean, addr=Address(name=clean, address=lin_addr, type=RV.AddressType.LINEAR), allow_duplicate=True)
                 phys_sym = f"{clean}__phys"
-                self.pool.add_random_addr(addr_name=phys_sym, addr=Address(name=phys_sym, address=step.pte_addr, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+                assert step.pte_backing_addr is not None
+                self.pool.add_random_addr(addr_name=phys_sym, addr=Address(name=phys_sym, address=step.pte_backing_addr, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
+                if virtualized:
+                    gpa_sym = f"{clean}__gpa"
+                    self.pool.add_random_addr(addr_name=gpa_sym, addr=Address(name=gpa_sym, address=step.pte_addr, type=RV.AddressType.GUEST_PHYSICAL), allow_duplicate=True)
 
-        # PMA regions the builder placed: record base/size for equates + pmacfg. A
-        # custom_region carries no PmaInfo -- its base is fixed and its PMA setup is the
-        # consumer's own responsibility -- so it is absent from region_pma entirely.
-        # Whether to (re-)register into pool.pma_regions is exactly the provenance decided
-        # at pre-allocation time (see PmaRegionBinding): a brand-new region is registered
-        # here for the first time; a reused hint, an adopted decoy, or a region shared with
-        # an earlier in_pma address is already tracked in the pool and must not be added
-        # again, or it would double-count a PMA entry at emission.
-        # The id set is the backstop for the standalone default: a caller that builds without the provenance map
-        # (see PmaRegionBinding) marks every region as new, and a hint region already sitting in the pool would
-        # then be inserted a second time. Registering is idempotent either way.
-        already_tracked = {id(entry) for entry in self.pool.pma_regions.entries()}
-        for region, binding in translation.region_pma.items():
-            binding.info.pma_address = result.region_base(region)
-            binding.info.pma_size = region.size
-            if binding.register_on_readback and id(binding.info) not in already_tracked:
-                self.pool.pma_regions.add_entry(binding.info)
+    @staticmethod
+    def _page_addrs(result, translation, page, virtualized: bool) -> tuple[int, int, Optional[int]]:
+        """``(va, hpa, gpa)`` for a mapped page. ``gpa`` is None unless virtualized; with the G-stage bare it is the HPA."""
+        va, pa = result.address_of(page)
+        hpa_page = translation.page_hpa.get(page)
+        hpa = pa if hpa_page is None else result.address(hpa_page)
+        gpa_page = translation.page_gpa.get(page)
+        if gpa_page is not None:
+            return va, hpa, result.address(gpa_page)
+        return va, hpa, (hpa if virtualized else None)
 
-        # Bare address requests (no page table). Section skip_page_map addresses are
-        # also bare pages but are read back in the sections loop below (they carry
-        # section metadata), so translation.addr_names only carries a genuine
-        # random-addr's Page.
-        for page, name in translation.addr_names.items():
-            addr_type = translation.addr_types[page]
-            addr = result.address(page)
-            # A bare linear address is a guest/OS VA: sign-extend it into canonical form
-            # (canonicalize_lin_addr is a no-op when paging is disabled). Physical / GPA
-            # addresses are left raw -- their high bits zero-extend, not sign-extend.
-            if addr_type == RV.AddressType.LINEAR:
-                addr = self.canonicalize_lin_addr(addr)
-            self.pool.add_random_addr(addr_name=name, addr=Address(name=name, address=addr, type=addr_type), allow_duplicate=True)
+    def _publish_gpa_handles(self, ppm: ParsedPageMapping, map_name: str, lin_name: str, guest_phys_name: str, gpa: int, hpa: int, guest_phys_name_hpas: Dict[Tuple[str, str], int]) -> None:
+        """Check ``guest_phys_addr`` against the page's GPA and publish its ``guest_phys_name`` equate."""
+        if ppm.guest_phys_addr is not None:
+            page_mask = RV.RiscvPageSizes.address_mask(ppm.final_pagesize or RV.RiscvPageSizes.S4KB)
+            if ppm.guest_phys_addr & page_mask != gpa:
+                raise ValueError(f"guest_phys_addr=0x{ppm.guest_phys_addr:x} on {lin_name} differs from its GPA 0x{gpa:x}; the GPA is the VA under a bare VS-stage and the HPA under a bare G-stage")
+        if not guest_phys_name:
+            return
+        if self.featmgr.paging_mode != RV.RiscvPagingModes.DISABLE:
+            # One guest_phys_name is one G leaf per G map, so its declarers in a G map must share the HPA too.
+            gmap = self.pool.gstage_of(map_name)
+            prev_hpa = guest_phys_name_hpas.setdefault((guest_phys_name, gmap.name if gmap is not None else ""), hpa)
+            if prev_hpa != hpa:
+                raise ValueError(
+                    f"guest_phys_name={guest_phys_name} maps one GPA to two HPAs (0x{prev_hpa:x}, and 0x{hpa:x} on {lin_name}). Mappings sharing a guest_phys_name must share their phys_name"
+                )
+        if self.pool.random_addr_exists(guest_phys_name):
+            prev = self.pool.get_random_addr(guest_phys_name).address
+            if prev != gpa:
+                raise ValueError(
+                    f"guest_phys_name={guest_phys_name} names two GPAs (0x{prev:x}, and 0x{gpa:x} on {lin_name}). Mappings sharing a guest_phys_name must "
+                    "resolve to one GPA: one VA under a bare VS-stage, one HPA (phys_name) under a bare G-stage"
+                )
+            return
+        self.pool.add_random_addr(addr_name=guest_phys_name, addr=Address(name=guest_phys_name, address=gpa, type=RV.AddressType.GUEST_PHYSICAL))
 
-        # Pages: one per (map, request). The solver already resolved shared (SameAs),
-        # linked (OffsetFrom) and alias addresses, so each page's VA/PA is read
-        # straight from the result -- no per-feature handling needed here.
-        for va_page, (map_name, ppm) in translation.page_source.items():
-            lin_name, phys_name = translation.page_names[va_page]
-            va, pa = result.address_of(va_page)
-            # A ``name+offset`` page is addressed via its bare random_addr equate --
-            # never emitted as an equate of its own (an invalid assembler symbol).
-            if "+" not in lin_name:
-                self.pool.add_random_addr(addr_name=lin_name, addr=Address(name=lin_name, address=va, type=RV.AddressType.LINEAR), allow_duplicate=True)
-                if "+" not in phys_name:
-                    self.pool.add_random_addr(addr_name=phys_name, addr=Address(name=phys_name, address=pa, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
-
-            p = PageInfo(name=lin_name, phys_name=phys_name, lin_addr=va, phys_addr=pa, alias=ppm.alias, in_private_map=ppm.in_private_map)
-            self.pool.add_page(page=p, map_names=[map_name])
-
-            self._register_gstage_pt_equates(result, va_page, lin_name, pa)
-
-        # Section pages: RieMap allocated + mapped them. Publish each section's VMA
-        # into random_addrs (the plain-name equate) and its PA under phys_name, plus
-        # a SectionInfo (linker VMA/LMA). Walk in layout order so pool.sections keeps
-        # the insertion order the linker's segment grouping relies on.
-        for spec, page, is_page in translation.sections:
-            if is_page:
-                vma, pa = result.address_of(page)
-            else:
-                # A skip_page_map section is untranslated, so its linker VMA is its LMA.
-                pa = result.address(page)
-                vma = pa
-            name_type = RV.AddressType.PHYSICAL if spec.skip_page_map else RV.AddressType.LINEAR
-            self.pool.add_random_addr(addr_name=spec.name, addr=Address(name=spec.name, address=vma, type=name_type), allow_duplicate=True)
-            self.pool.add_random_addr(addr_name=spec.phys_name, addr=Address(name=spec.phys_name, address=pa, type=RV.AddressType.PHYSICAL), allow_duplicate=True)
-            if not spec.skip_linker:
-                self.pool.set_section(spec.name, vma=vma, lma=pa)
-
-    def _register_gstage_pt_equates(self, result, va_page, lin_name, gpa):
+    def _register_gstage_pt_equates(self, result, translation, va_page, lin_name, gpa, hpa, g_walks=None):
         """Register the ``{lin}__vsleaf{N}`` / ``{lin}__vslevel{N}`` equate families for one
         two-stage page.
 
-        A test running under a g-stage needs to name the *guest physical* addresses its own
-        VS-stage walk touches: the GPA of its data page (``__vsleaf{leaf}``) and the GPA of
-        every VS-stage page-table frame below the root (``__vslevel{L}`` -- the frame the
-        level-``L`` pointer PTE targets). Those are the addresses a hypervisor test compares
-        ``htval`` against, and the addresses whose g-stage identity leaves it invalidates to
-        provoke an implicit-page-table-walk fault. Each is published twice: ``__gpa`` as a
-        linear address (it is a GPA -- never sign-extended; guest physical addresses
-        zero-extend) and ``__phys`` as the same value physically, because RieMap
-        identity-maps every VS-stage frame into the g-stage domain.
+        A test running under a g-stage needs to name the guest physical addresses its own
+        VS-stage walk touches: the GPA of its data page's g-stage leaf (``__vsleaf{leaf}``) and
+        of the g-stage page fronting every VS-stage page-table frame below the root
+        (``__vslevel{L}`` -- the frame the level-``L`` pointer PTE targets). Those are what a
+        hypervisor test compares ``htval`` against and whose g-stage leaves it invalidates to
+        provoke an implicit-page-table-walk fault. Each is published as ``__gpa`` and ``__phys``,
+        the HPA backing it.
 
-        No read-back field is needed for the frames: a table's base is its PTE's address with
-        the table's own span masked off, and ``WalkStep.pte_addr`` already carries that. The
-        span is derived (index-field width + PTE stride) rather than hardcoded at 4 KiB, so an
-        sv32 table (1024 x 4 B) and a future x4 g-stage root (2048 x 8 B = 16 KiB) both work.
+        The frame GPAs come from ``PageMeta.vs_frame_gpas``, recorded during RieMap's own walk
+        (:meth:`~riescue.riemap.result.SpaceResult.pointer_frame_bases`); their HPAs from the G walk
+        of each frame, whose leaf may be smaller than the page's ``gstage_vs_nonleaf_pagesize``.
 
         The pair is skipped when either name already exists, so under ``--private_maps`` --
         where the same ``lin_name`` is mapped in several maps -- the first map's frames win
         rather than the last one's. ``allow_duplicate`` would instead make the published value
-        depend on dict iteration order.
+        depend on dict iteration order. ``g_walks`` caches the G walk of each (G space, frame GPA)
+        across pages, which share their upper frames.
         """
         # Every early-out is decided from the DECLARATION (the page's own Space) before
         # ``result.space()`` is called: a space with no page table -- a paging-disabled map, and
         # the physical leaf domain a disabled single-stage page lives in -- has no SpaceResult
         # at all, and asking for one raises KeyError.
-        if self.featmgr.paging_g_mode == RV.RiscvPagingModes.DISABLE:
-            return
+        gpa_page = translation.page_gpa.get(va_page)
+        if gpa_page is None:
+            return  # no G-stage
         if va_page.space.paging_mode == RV.RiscvPagingModes.DISABLE:
             return
         space_result = result.space(va_page.space)
@@ -1598,87 +1572,119 @@ class Generator:
         nonleaf_ps = meta.gstage_vs_nonleaf_pagesize or RV.RiscvPageSizes.S4KB
 
         leaf_level = RV.RiscvPageSizes.pt_leaf_level(meta.pagesize)
-        self._add_gstage_pt_equate(f"{base}__vsleaf{leaf_level}", gpa & RV.RiscvPageSizes.address_mask(leaf_ps))
+        if self.pool.random_addr_exists(f"{base}__vsleaf{leaf_level}__gpa"):
+            return  # another map published this page's family first (--private_maps)
+        leaf_gpa = gpa & RV.RiscvPageSizes.address_mask(leaf_ps)
+        self._add_gstage_pt_equate(f"{base}__vsleaf{leaf_level}", leaf_gpa, hpa - (gpa - leaf_gpa))
 
-        mode = space_result.paging_mode
-        va, _pa = result.address_of(va_page)
-        steps, _translated = space_result.walk(va)
-        stride = RV.RiscvPagingModes.pt_entry_size(mode=mode)
-        for step, child in zip(steps, steps[1:]):
-            # ``child`` is a PTE inside the frame the level-``step.level`` pointer targets, so
-            # that frame's base is the child PTE's address with the frame's own span masked
-            # off: (1 << index-field width) slots of ``stride`` bytes -- 4 KiB for every table
-            # RieMap builds today, in every mode. Every level here came out of a completed walk,
-            # so it is in range; ``index_bits`` raises rather than returning None anyway.
-            hi, lo = RV.RiscvPagingModes.index_bits(mode, child.level)
-            span = (1 << (hi - lo + 1)) * stride
-            frame = child.pte_addr & ~(span - 1)
-            self._add_gstage_pt_equate(f"{base}__vslevel{step.level}", frame & RV.RiscvPageSizes.address_mask(nonleaf_ps))
+        # RieMap records the frame GPAs for every VS page under a g-stage.
+        frames = meta.vs_frame_gpas
+        assert frames is not None, f"RieMap recorded no VS frame GPAs for {lin_name}"
+        g_result = result.space(gpa_page.space)
+        if g_walks is None:
+            g_walks = {}
+        for level, frame in frames.items():
+            # The frame's own G leaf may be smaller than ``nonleaf_ps``: publish the leaf that fronts it.
+            key = (id(g_result), frame)
+            if key not in g_walks:
+                g_walks[key] = g_result.walk(frame)
+            g_steps, frame_hpa = g_walks[key]
+            assert frame_hpa is not None, f"no g-stage leaf fronts {lin_name}'s VS level-{level} frame"
+            g_leaf = 1 << RV.RiscvPagingModes.index_bits(gpa_page.space.paging_mode, g_steps[-1].level)[1]
+            frame_gpa = frame & (RV.RiscvPageSizes.address_mask(nonleaf_ps) | ~(g_leaf - 1))
+            self._add_gstage_pt_equate(f"{base}__vslevel{level}", frame_gpa, frame_hpa - (frame - frame_gpa))
 
-    def _add_gstage_pt_equate(self, name, addr):
-        """Publish one ``__gpa`` / ``__phys`` equate pair for an identity-mapped GPA."""
-        gpa_name = f"{name}__gpa"
+    def _add_gstage_pt_equate(self, name, gpa, hpa):
+        """Publish one ``__gpa`` / ``__phys`` equate pair."""
+        gpa_equate = f"{name}__gpa"
         phys_name = f"{name}__phys"
-        if self.pool.random_addr_exists(gpa_name) or self.pool.random_addr_exists(phys_name):
+        if self.pool.random_addr_exists(gpa_equate) or self.pool.random_addr_exists(phys_name):
             return
-        self.pool.add_random_addr(addr_name=gpa_name, addr=Address(name=gpa_name, address=addr, type=RV.AddressType.LINEAR))
-        self.pool.add_random_addr(addr_name=phys_name, addr=Address(name=phys_name, address=addr, type=RV.AddressType.PHYSICAL))
+        self.pool.add_random_addr(addr_name=gpa_equate, addr=Address(name=gpa_equate, address=gpa, type=RV.AddressType.GUEST_PHYSICAL))
+        self.pool.add_random_addr(addr_name=phys_name, addr=Address(name=phys_name, address=hpa, type=RV.AddressType.PHYSICAL))
 
     def handle_sections(self, section):
-        sections_to_process = ["data", "runtime", "code"] + self.os_data_sections + self.io_sections
-        if self.featmgr.c_used:
-            sections_to_process += self.c_used_sections
+        sections_to_process = ["data", "runtime", "code"] + self.os_data_sections + self.io_sections + self.debug_rom_sections
+        if self.featmgr.uses_link_sections():
+            sections_to_process.append("link_text")
 
         if section not in sections_to_process:
             return
 
         if section == "debug_rom":
-            # Only reserve and create page tables when test has ;#discrete_debug_test()
-            if self.pool.get_parsed_discrete_debug_test() is None:
+            if not self.pool.get_parsed_debug_blocks():
                 return
-            # Reserve memory and create page tables via add_section_handler (same pattern as io_htif/maplic/saplic)
+            # Debug-mode fetches are untranslated: the ROM is linked at its physical address (VMA == LMA)
+            # and gets no page mapping
             page_size = 0x1000
             size = self.featmgr.debug_rom_size
             size_aligned = max((size + page_size - 1) & ~(page_size - 1), page_size)
-            sec_addr = self.add_section_handler(
+            self.add_section_handler(
                 name="debug_rom",
                 size=size_aligned,
                 iscode=True,
                 start_addr=self.featmgr.debug_rom_address,
+                skip_page_map=True,
             )
+            return
+
+        if section == "debug_rom_data":
+            if not self.pool.get_parsed_debug_blocks():
+                return
+            # The ROM's data window (mmap.io.debug_rom.data): pinned physical pages the ROM reaches untranslated.
+            # Like .os_data it is mapped for the test (at a linear address RieMap picks), so test code can read
+            # the debug_* status words under paging.
+            page_size = 0x1000
+            base = self.featmgr.debug_rom_data_address
+            size = self.featmgr.debug_rom_data_size or page_size
+            sec_addr = self.add_section_handler(name="debug_rom_data", size=size, iscode=False, start_addr=base, phys_name="__section_debug_rom_data")
+            for page in range(1, size // page_size):
+                self.add_section_handler(
+                    name=f"__section_debug_rom_data_{page}",
+                    size=page_size,
+                    iscode=False,
+                    phys_name="",
+                    start_addr=base + page * page_size,
+                    start_lin_addr=sec_addr + page * page_size,
+                )
             return
 
         if self.featmgr.wysiwyg and self.pool.random_addr_exists("code"):
             return
 
-        num_runtime_pages = 16
-        num_user_runtime_pages = 1 if self.featmgr.priv_mode == RV.RiscvPrivileges.USER else 0
-        num_runtime_s_pages = 4 if RV.RiscvPrivileges.SUPER in self.featmgr.supported_priv_modes else 0
+        acp = self.featmgr.allocated_code_pages
+        num_runtime_pages = acp.runtime
+        num_user_runtime_pages = acp.resolve_runtime_user(self.featmgr.priv_mode)
+        num_runtime_s_pages = acp.resolve_runtime_s(self.featmgr.supported_priv_modes)
 
-        num_code_pages = 128
-        if self.featmgr.more_os_pages:
-            num_code_pages = 500
+        num_code_pages = acp.code_more_os if self.featmgr.more_os_pages else acp.code
 
-        # C text pages
-        num_c_text_pages = 30 if self.featmgr.c_used else 0
+        num_super_code_pages = acp.super_code
+        num_user_code_pages = acp.user_code
+        num_machine_code_pages = acp.machine_code
 
-        # Also add some default super and user code pages
-        num_super_code_pages = 128
-        num_user_code_pages = 128
-        num_machine_code_pages = 128
+        num_machine_csr_pages = acp.machine_csr
+        num_super_csr_pages = acp.super_csr
+        num_machine_pte_pages = acp.machine_pte
 
-        # csr pages
-        num_machine_csr_pages = 1
-        num_super_csr_pages = 1
-
-        # pte pages (walk is now inline in syscall handler, no separate page needed)
-        num_machine_pte_pages = 0
+        num_code_block_pages = num_code_pages + num_super_code_pages + num_user_code_pages + num_machine_code_pages + num_machine_csr_pages + num_super_csr_pages + num_machine_pte_pages
+        num_runtime_chain_pages = num_runtime_pages + num_user_runtime_pages + num_runtime_s_pages
+        # Bare VS with GPA != HPA: guest runtime/code GPAs chain from reset_pc over free HPAs, and
+        # M-only members sit at their chain offset in the runtime PHYS block (VMA == HPA).
+        split = bare_vs_over_gstage(self.featmgr)
+        code_identity = self.featmgr.identity_map_code or self.featmgr.wysiwyg
+        code_chained = split and not code_identity and not self.featmgr.randomize_code_location
+        m_in_runtime = split and not code_identity
 
         if section == "runtime":
             alloc_size = 0x1000
             alloc_addr = self.featmgr.reset_pc
 
-            reserve_page_count = num_runtime_pages + num_user_runtime_pages + num_runtime_s_pages
+            reserve_page_count = num_runtime_chain_pages
+            if code_chained:
+                reserve_page_count += num_code_block_pages
+            elif m_in_runtime:
+                reserve_page_count += num_machine_code_pages + num_machine_csr_pages
 
             # First allocate space for ALL the pages. Then add all the individual pages
             sec_addr = self.add_section_handler(
@@ -1688,6 +1694,7 @@ class Generator:
                 phys_name="_section_runtime",
                 start_addr=alloc_addr,
                 skip_page_map=True,
+                gshadow_size=alloc_size * num_runtime_pages,
             )
 
             alloc_addr = sec_addr + alloc_size
@@ -1702,6 +1709,8 @@ class Generator:
                 )
                 # increment alloc addresses to the next available address
                 alloc_addr = sec_addr + alloc_size
+            # The M-mode runtime pages: loader, trap handler, scheduler, end of test
+            self.featmgr.runtime_address_ranges.append(("_section_runtime", alloc_size * num_runtime_pages))
 
             if num_user_runtime_pages:
                 # Allocate runtime_user contiguous with runtime
@@ -1711,7 +1720,7 @@ class Generator:
                     iscode=True,
                     always_user=True,
                     phys_name="",
-                    start_addr=alloc_addr,
+                    start_addr=None if split else alloc_addr,
                     start_lin_addr=alloc_addr,
                 )
 
@@ -1736,7 +1745,7 @@ class Generator:
                     iscode=True,
                     always_super=True,
                     phys_name="",
-                    start_addr=alloc_addr,
+                    start_addr=None if split else alloc_addr,
                     start_lin_addr=alloc_addr,
                 )
                 alloc_addr = sec_addr + alloc_size
@@ -1764,17 +1773,18 @@ class Generator:
                 sec_addr = self.add_section_handler(
                     name="code",
                     # +1 at the end to account for loader code
-                    size=alloc_size * (num_code_pages + num_super_code_pages + num_user_code_pages + num_machine_code_pages + num_machine_csr_pages + num_super_csr_pages + num_c_text_pages + 1),
+                    size=alloc_size * (num_code_block_pages + 1),
                     iscode=True,
                     start_addr=self.featmgr.reset_pc,
                     phys_name="__section_code",
                     skip_page_map=code_skip_page_map,
+                    identity_map=split,
                 )
             elif self.featmgr.randomize_code_location:
                 # First allocate space for ALL the code pages. Then add all the individual pages
                 sec_addr = self.add_section_handler(
                     name="code",
-                    size=alloc_size * (num_code_pages + num_super_code_pages + num_user_code_pages + num_machine_code_pages + num_machine_csr_pages + num_super_csr_pages + num_c_text_pages),
+                    size=alloc_size * num_code_block_pages,
                     iscode=True,
                     phys_name="__section_code",
                     skip_page_map=code_skip_page_map,
@@ -1783,8 +1793,7 @@ class Generator:
                 # Reserve PA for all code pages upfront; sub-sections use contiguous block
                 sec_addr = self.add_section_handler(
                     name="code",
-                    size=alloc_size
-                    * (num_code_pages + num_super_code_pages + num_user_code_pages + num_machine_code_pages + num_machine_csr_pages + num_super_csr_pages + num_machine_pte_pages + num_c_text_pages),
+                    size=alloc_size * num_code_block_pages,
                     iscode=True,
                     start_lin_addr=self.runtime_end_addr,
                     phys_name="__section_code",
@@ -1802,6 +1811,7 @@ class Generator:
                         start_addr=alloc_addr,
                         phys_name="",
                         skip_page_map=code_skip_page_map,
+                        skip_linker=True,
                     )
                 else:
                     sec_addr = self.add_section_handler(
@@ -1812,35 +1822,12 @@ class Generator:
                         start_lin_addr=alloc_addr,
                         phys_name="",
                         skip_page_map=code_skip_page_map,
+                        skip_linker=True,
                     )
                 # increment alloc addrs to the next available address
                 alloc_addr += alloc_size
             # Every call to add_section_handler already adds the sections to the pool
             # self.pool.add_section(section_name="code")
-
-            # If C code is used, allocate .text section immediately after the test .code pages
-            # so that jal calls from .code into .text stay within range (JAL has ±1 MiB limit).
-            # This must come before the privileged code pages which can be numerous.
-            if self.featmgr.c_used:
-                sec_addr = self.add_section_handler(
-                    name="text",
-                    size=alloc_size,
-                    iscode=True,
-                    start_addr=alloc_addr,
-                    start_lin_addr=alloc_addr,
-                    phys_name="__section_text",
-                )
-                alloc_addr = sec_addr + alloc_size
-                for i in range(1, num_c_text_pages):
-                    sec_addr = self.add_section_handler(
-                        name=f"__section__text_{i}",
-                        size=alloc_size,
-                        iscode=True,
-                        start_addr=alloc_addr,
-                        start_lin_addr=alloc_addr,
-                        phys_name="",
-                    )
-                    alloc_addr += alloc_size
 
             # Add super pages with name starting code_super
             for i in range(num_super_code_pages):
@@ -1878,6 +1865,16 @@ class Generator:
                 # Every call to add_section_handler already adds the sections to the pool
                 # self.pool.add_section(section_name=page_name)
 
+            # M-only pages' slot in the runtime PHYS block: their chain offset when the code block
+            # follows the runtime chain, else packed right after the runtime chain.
+            m_off = alloc_size * (num_runtime_chain_pages + (num_code_pages + num_super_code_pages + num_user_code_pages if code_chained else 0))
+
+            def m_addr(k):
+                return SectionAddr("runtime", m_off + k * alloc_size) if m_in_runtime else alloc_addr
+
+            # Free guest GPAs stay off M VMAs outside the code block's G reservation.
+            m_shadow = alloc_size * (num_machine_code_pages + num_machine_csr_pages) if m_in_runtime and not code_chained else 0
+
             # Add machine code pages
             for i in range(num_machine_code_pages):
                 page_name = f"code_machine_{i}"
@@ -1887,10 +1884,11 @@ class Generator:
                     size=alloc_size,
                     iscode=True,
                     always_user=True,
-                    start_addr=alloc_addr,
+                    start_addr=m_addr(i),
                     start_lin_addr=alloc_addr,
                     phys_name=page_phys_name,
                     skip_page_map=True,
+                    gshadow_size=m_shadow if i == 0 else 0,
                 )
                 # These sections are untranslated, so they consume no VA space -- but the
                 # cursor is a section anchor, not an address, so it advances as usual.
@@ -1906,7 +1904,7 @@ class Generator:
                     name=page_name,
                     size=alloc_size,
                     iscode=True,
-                    start_addr=alloc_addr,
+                    start_addr=m_addr(num_machine_code_pages + i),
                     start_lin_addr=alloc_addr,
                     phys_name=page_phys_name,
                     skip_page_map=True,
@@ -1929,9 +1927,8 @@ class Generator:
 
         elif section == "data" or section == "os_data":
             data_page_size = 0x1000
-            size = 0x2000
-            if self.featmgr.c_used:
-                size = 0xF0000
+            adp = self.featmgr.allocated_data_pages
+            size = data_page_size * adp.data
             sec_addr = self.add_section_handler(
                 name=section,
                 size=size,
@@ -1939,6 +1936,8 @@ class Generator:
                 phys_name=f"__section_{section}",
             )
 
+            if section == "os_data":
+                self.featmgr.runtime_address_ranges.append(("__section_os_data", size))
             alloc_addr = sec_addr + data_page_size
             for i in range(1, size // data_page_size):
                 sec_addr = self.add_section_handler(
@@ -1951,60 +1950,6 @@ class Generator:
                 )
                 # increment alloc addrs to the next available address
                 alloc_addr = sec_addr + data_page_size
-
-        # SUGGESTION tie the size of these sections to the size of the c code compiled sections that more or less use this exclusively.
-        elif self.featmgr.c_used and section in self.c_used_sections:
-
-            def get_page_count(section: str):
-                page_count = 30
-                if section in ["bss"]:
-                    if self.featmgr.big_bss:
-                        page_count = 3080
-                    elif self.featmgr.small_bss:
-                        page_count = 200
-                elif section in ["c_stack"]:
-                    page_count = 400
-                elif section in ["rodata"]:
-                    page_count = 75
-                elif section in self.gcc_cstdlib_sections:
-                    page_count = 1
-                return page_count
-
-            # C sections share one contiguous VA region: the first C section is a free
-            # anchor RieMap places, and every following C section (here and in later
-            # handle_sections calls, threaded through self.next_c_section_lin_addr) sits
-            # OffsetFrom it. The relation-first solver places the whole chain before any
-            # unrelated free draw, so nothing lands inside the block -- no explicit
-            # up-front region reservation needed.
-            num_total_pages = get_page_count(section)
-            page_name = section
-            is_code = True if "runtime" in section else False
-            phys_page_name = f"__section_{section}"
-            sec_addr = self.add_section_handler(
-                name=page_name,
-                size=0x1000 * num_total_pages,
-                iscode=is_code,
-                phys_name=phys_page_name,
-                always_user=not is_code,
-                start_lin_addr=self.next_c_section_lin_addr,
-            )
-            self.next_c_section_lin_addr = sec_addr + 0x1000 * num_total_pages
-
-            # add page mapping for all pages
-            alloc_addr = sec_addr + 0x1000
-            for i in range(1, num_total_pages):
-                page_name = f"{section}_{i}"
-                phys_page_name = f"__section_{section}_{i}"
-                sec_addr = self.add_section_handler(
-                    name=page_name,
-                    size=0x1000,
-                    iscode=is_code,
-                    phys_name=phys_page_name,
-                    always_user=not is_code,
-                    start_addr=alloc_addr,
-                    start_lin_addr=alloc_addr,
-                )
-                alloc_addr = sec_addr + 0x1000
 
         elif "hart_context" == section:
             # handle hart context and stack
@@ -2026,6 +1971,7 @@ class Generator:
                 phys_name=f"__section_{ctx}",
             )
             hc_base_phys = sec_addr
+            self.featmgr.runtime_address_ranges.append(("__section_hart_context", page_size * num_pages))
 
             # Additional pages (page table entries only, no linker sections)
             alloc_addr = sec_addr + page_size
@@ -2093,6 +2039,7 @@ class Generator:
                 iscode=False,
                 identity_map=True,
                 start_addr=self.featmgr.io_htif_addr,
+                skip_page_map=bare_vs_over_gstage(self.featmgr),
             )
 
         elif section == "maplic":
@@ -2106,6 +2053,8 @@ class Generator:
                     iscode=False,
                     identity_map=True,
                     start_addr=start_addr,
+                    skip_linker=True,
+                    skip_page_map=bare_vs_over_gstage(self.featmgr),
                 )
                 start_addr += page_size
 
@@ -2120,6 +2069,7 @@ class Generator:
                     iscode=False,
                     identity_map=True,
                     start_addr=start_addr,
+                    skip_linker=True,
                 )
                 start_addr += page_size
 
@@ -2127,14 +2077,16 @@ class Generator:
             start_addr = self.featmgr.io_imsic_mfile_addr
             page_size = 0x1000
             for i in range(self.featmgr.num_cpus):
-                sec_addr = self.add_section_handler(name=f"imsic_mfile_{i}", size=page_size, iscode=False, identity_map=True, start_addr=start_addr)
+                sec_addr = self.add_section_handler(
+                    name=f"imsic_mfile_{i}", size=page_size, iscode=False, identity_map=True, start_addr=start_addr, skip_linker=True, skip_page_map=bare_vs_over_gstage(self.featmgr)
+                )
                 start_addr += self.featmgr.io_imsic_mfile_stride
 
         elif section == "imsic_sfile":
             start_addr = self.featmgr.io_imsic_sfile_addr
             page_size = 0x1000
             for i in range(self.featmgr.num_cpus):
-                sec_addr = self.add_section_handler(name=f"imsic_sfile_{i}", size=page_size, iscode=False, identity_map=True, start_addr=start_addr)
+                sec_addr = self.add_section_handler(name=f"imsic_sfile_{i}", size=page_size, iscode=False, identity_map=True, start_addr=start_addr, skip_linker=True)
                 start_addr += self.featmgr.io_imsic_sfile_stride
 
         elif section == "text":
@@ -2191,6 +2143,76 @@ class Generator:
                     skip_page_map=True,
                 )
                 alloc_addr = sec_addr + page_size
+        elif section == "link_text":
+            page_size = 0x1000
+            text_pages = self.featmgr.allocated_code_pages.link_text
+            rodata_pages = self.featmgr.allocated_data_pages.link_rodata
+            data_pages = self.featmgr.allocated_data_pages.link_data
+            text_bytes = text_pages * page_size
+            rodata_bytes = rodata_pages * page_size
+            data_bytes = data_pages * page_size
+            untranslated = self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and self.featmgr.paging_g_mode == RV.RiscvPagingModes.DISABLE
+            text_base = self.add_section_handler(
+                name="link_text",
+                size=text_bytes,
+                iscode=True,
+                writable=False,
+                phys_name="__section_link_text",
+            )
+            if not untranslated:
+                for i in range(1, text_pages):
+                    self.add_section_handler(
+                        name=f"__page_link_text_{i}",
+                        size=page_size,
+                        iscode=True,
+                        writable=False,
+                        phys_name=f"__section___page_link_text_{i}",
+                        start_addr=text_base + i * page_size,
+                        start_lin_addr=text_base + i * page_size,
+                        skip_linker=True,
+                    )
+            rodata_base = self.add_section_handler(
+                name="link_rodata",
+                size=rodata_bytes,
+                iscode=False,
+                writable=False,
+                phys_name="__section_link_rodata",
+                start_addr=text_base + text_bytes,
+                start_lin_addr=text_base + text_bytes,
+            )
+            if not untranslated:
+                for i in range(1, rodata_pages):
+                    self.add_section_handler(
+                        name=f"__page_link_rodata_{i}",
+                        size=page_size,
+                        iscode=False,
+                        writable=False,
+                        phys_name=f"__section___page_link_rodata_{i}",
+                        start_addr=rodata_base + i * page_size,
+                        start_lin_addr=rodata_base + i * page_size,
+                        skip_linker=True,
+                    )
+            data_base = self.add_section_handler(
+                name="link_data",
+                size=data_bytes,
+                iscode=False,
+                writable=True,
+                phys_name="__section_link_data",
+                start_addr=rodata_base + rodata_bytes,
+                start_lin_addr=rodata_base + rodata_bytes,
+            )
+            if not untranslated:
+                for i in range(1, data_pages):
+                    self.add_section_handler(
+                        name=f"__page_link_data_{i}",
+                        size=page_size,
+                        iscode=False,
+                        writable=True,
+                        phys_name=f"__section___page_link_data_{i}",
+                        start_addr=data_base + i * page_size,
+                        start_lin_addr=data_base + i * page_size,
+                        skip_linker=True,
+                    )
         else:
             log.error(f"Unknown section: {section}")
 
@@ -2207,6 +2229,8 @@ class Generator:
         phys_name="",
         skip_linker=False,
         skip_page_map=False,
+        gshadow_size=None,
+        writable=True,
     ):
         """Declare one section page to RieMap -- allocation + mapping happen there.
 
@@ -2223,11 +2247,20 @@ class Generator:
         "contiguous with that section in both domains" -- each side resolving against that
         section's own PA / VA. Passing different anchors is how an alias chains its VAs off
         itself while chaining its PAs off the section it aliases.
+
+        ``gshadow_size`` (bare VS with GPA != HPA only) reserves that many bytes of G space at an
+        untranslated section's address, so no guest GPA shares its linker VMA. ``None`` shadows
+        the section's own size unless it is placed relative to another section.
         """
         if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and self.featmgr.paging_g_mode == RV.RiscvPagingModes.DISABLE:
             skip_page_map = True
-        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE:
+        if self.featmgr.paging_mode == RV.RiscvPagingModes.DISABLE and not bare_vs_over_gstage(self.featmgr):
+            # No translation at all: VA == PA. A bare VS-stage over a G-stage keeps its GPAs apart.
             identity_map = True
+        if not (skip_page_map and bare_vs_over_gstage(self.featmgr)):
+            gshadow_size = 0
+        elif gshadow_size is None:
+            gshadow_size = 0 if isinstance(start_addr if start_addr is not None else start_lin_addr, SectionAddr) else size
         if identity_map:
             if start_addr is None and start_lin_addr is not None:
                 start_addr = start_lin_addr
@@ -2273,11 +2306,13 @@ class Generator:
                 phys=phys,
                 lin=lin,
                 iscode=iscode,
+                writable=writable,
                 always_super=always_super,
                 always_user=always_user,
                 skip_page_map=skip_page_map,
                 skip_linker=skip_linker,
                 identity=identity,
+                gshadow_size=gshadow_size,
             )
         )
         return SectionAddr(name, 0)
@@ -2285,8 +2320,8 @@ class Generator:
     def generate_init_mem(self):
         for init_mem_name in self.pool.get_parsed_init_mem_addrs():
             log.debug(f"Adding init_mem section {init_mem_name}")
-            section_name = self.pool.resolve_canonical_lin_name(init_mem_name, "map_os")
-            self.pool.add_section(section_name=section_name)
+            section_name = self.pool.resolve_canonical_lin_name(init_mem_name, self.pool.runtime_map().name)
+            self.pool.add_section(section_name=section_name, bss=self.pool.is_parsed_init_mem_zero(init_mem_name))
 
     def generate_sections(self):
         if not self.featmgr.wysiwyg:
@@ -2298,10 +2333,12 @@ class Generator:
             self.pool.add_parsed_sections(val=section)
         for section in self.io_sections:
             self.pool.add_parsed_sections(val=section)
+        for section in self.debug_rom_sections:
+            self.pool.add_parsed_sections(val=section)
 
         sections = self.pool.get_parsed_sections()
-        if self.featmgr.c_used:
-            sections += self.c_used_sections
+        if self.featmgr.uses_link_sections():
+            sections.append("link_text")
         sections = list(dict.fromkeys(sections))
         for section_name in sections:
             self.handle_sections(section_name)

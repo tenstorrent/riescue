@@ -19,6 +19,23 @@
 
 // Prints null-terminated string at address in _STR_PTR.
 // _R1, _R2, _R3 are scratch registers.
+#if __riscv_xlen == 32
+// RV32 HTIF: device/command word to tohost+4, then the data word to tohost
+#define RVMODEL_IO_WRITE_STR(_R1, _R2, _R3, _STR_PTR) \
+1:                                                     \
+    lbu _R1, 0(_STR_PTR);                             \
+    beqz _R1, 3f;                                     \
+    la _R2, tohost;                                   \
+2:                                                     \
+    lw _R3, 0(_R2);                                   \
+    bnez _R3, 2b;                                     \
+    li _R3, 0x01010000;                               \
+    sw _R3, 4(_R2);                                   \
+    sw _R1, 0(_R2);                                   \
+    addi _STR_PTR, _STR_PTR, 1;                       \
+    j 1b;                                             \
+3:
+#else
 #define RVMODEL_IO_WRITE_STR(_R1, _R2, _R3, _STR_PTR) \
 1:                                                     \
     lbu _R1, 0(_STR_PTR);                             \
@@ -33,6 +50,7 @@
     addi _STR_PTR, _STR_PTR, 1;                       \
     j 1b;                                             \
 3:
+#endif
 
 ##### Interrupt Latency #####
 
@@ -192,6 +210,29 @@
 #define RVMODEL_SET_MSW_INT(_R1, _R2) 
 #define RVMODEL_CLR_MSW_INT(_R1, _R2) 
 
+#if __riscv_xlen == 32
+// RV32 writes the 64-bit mtimecmp as two words, ordered so no transient value fires early
+#define RVMODEL_SET_MTIMER_INT(_R1, _R2) \
+  li _R2, MTIMECMP_ADDRESS; \
+  sw x0, 0(_R2); \
+  sw x0, 4(_R2);
+
+#define RVMODEL_CLR_MTIMER_INT(_R1, _R2) \
+  li _R1, 0xffffffff; \
+  li _R2, MTIMECMP_ADDRESS; \
+  sw _R1, 0(_R2); \
+  sw x0, 4(_R2);
+
+#define RVMODEL_SET_MTIMER_INT_SOON(_R1, _R2) \
+  li _R2, MTIMECMP_ADDRESS; \
+  li _R1, -1; \
+  sw _R1, 4(_R2); \
+  rdtime _R1; \
+  addi _R1, _R1, 5000; \
+  sw _R1, 0(_R2); \
+  rdtimeh _R1; \
+  sw _R1, 4(_R2);
+#else
 #define RVMODEL_SET_MTIMER_INT(_R1, _R2) \
   li _R1, 0; \
   li _R2, MTIMECMP_ADDRESS; \
@@ -207,6 +248,7 @@
   addi _R1, _R1, 5000; \
   li _R2, MTIMECMP_ADDRESS; \
   sd _R1, 0(_R2);
+#endif
 
 ##### Supervisor Interrupts #####
 

@@ -4,15 +4,14 @@
 import logging
 import copy
 from collections import defaultdict
-from typing import Dict, DefaultDict, Iterable, List, MutableSet, Optional, Tuple
+from typing import Dict, DefaultDict, Iterable, List, Optional, Tuple
 
 from sortedcontainers import SortedSet
 
-import riescue.lib.common as common
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.riemap.addrgen.address_cluster import AddressCluster
-from riescue.riemap.addrgen.exceptions import AddrGenError
+from riescue.riemap.addrgen.exceptions import AddrGenError, AddressDomainEmpty
 from riescue.riemap.addrgen.types import AddressConstraint
 from riescue.riemap.masked_bases import MaskedBases, choose_in_windows, free_windows
 
@@ -51,9 +50,11 @@ class AddressSpace:
         self.rng = rng
         self.address_type = address_type
         self.total_allocated_address = 0
-        self.all_valid_clusters: MutableSet[int] = SortedSet()
         self.clusters: Dict[int, AddressCluster] = dict()
         self.sub_clusters: DefaultDict[RV.AddressQualifiers, SortedSet] = defaultdict(SortedSet)
+        # The same cluster sets as bit masks (bit i = cluster i), for find_clusters.
+        self._valid_cluster_mask = 0
+        self._sub_cluster_masks: Dict[RV.AddressQualifiers, int] = {}
         self._shared_clusters: set[int] = set()
 
         # Create clusters
@@ -85,8 +86,9 @@ class AddressSpace:
 
             super_clster = cluster_instance.super_cluster[qualifier]
             super_clster.add((start_address, end_address))
-            self.all_valid_clusters.add(i)
             self.sub_clusters[qualifier].add(i)
+            self._valid_cluster_mask |= 1 << i
+            self._sub_cluster_masks[qualifier] = self._sub_cluster_masks.get(qualifier, 0) | (1 << i)
             size = end_address - start_address + 1
             allocated = []
             for allocated_start, allocated_end in cluster_instance.allocated_addresses.overlap((start_address, end_address)):
@@ -165,25 +167,31 @@ class AddressSpace:
                 return True
         return cursor > end
 
-    def reserve_memory(self, start: int, end: int, interesting_address: bool = False) -> None:
-        """
-        Interface to reserve memory
-        """
-        cl_start, cl_end = self._address_to_cluster(start, end)
-        for i in range(cl_start, cl_end + 1):
+    def reserve_memory(self, start: int, end: int, interesting_address: bool = False) -> List[Tuple[int, int]]:
+        """Reserve the inclusive span; return the newly reserved inclusive spans."""
+        reserved: List[Tuple[int, int]] = []
+        for i, start_addr, end_addr in self._cluster_pieces(start, end):
             cluster = self._mutable_cluster(i)
-            start_addr = cluster.start_address
-            end_addr = cluster.end_address
-            if i == cl_start:
-                start_addr = start
-            if i == cl_end:
-                end_addr = end
-
-            log.debug(f"reserving memory: {start_addr:x} - {end_addr:x} in cluster {i}, available: {cluster.available_memory:x}")
+            log.debug("reserving memory: %x - %x in cluster %d, available: %x", start_addr, end_addr, i, cluster.available_memory)
             newly_reserved = cluster.reserve_address(start_addr, end_addr, interesting_address)
-            log.debug(f"available memory after: {cluster.available_memory:x}")
+            log.debug("available memory after: %x", cluster.available_memory)
             if newly_reserved:
                 self.total_allocated_address += 1
+                reserved.extend(newly_reserved)
+        return reserved
+
+    def release_memory(self, start: int, end: int) -> None:
+        """Free every reserved address of the inclusive span."""
+        for i, start_addr, end_addr in self._cluster_pieces(start, end):
+            if self.clusters[i].allocated_addresses.overlap((start_addr, end_addr)):
+                self._mutable_cluster(i).release_address(start_addr, end_addr)
+
+    def _cluster_pieces(self, start: int, end: int) -> Iterable[Tuple[int, int, int]]:
+        """``(cluster id, start, end)`` for each cluster's piece of the inclusive span."""
+        cl_start, cl_end = self._address_to_cluster(start, end)
+        for i in range(cl_start, cl_end + 1):
+            cluster = self.clusters[i]
+            yield i, start if i == cl_start else cluster.start_address, end if i == cl_end else cluster.end_address
 
     def generate_address(self, constraint: AddressConstraint) -> int:
         """
@@ -193,11 +201,13 @@ class AddressSpace:
         2. Allocate address in that cluster
         Generating address across cluster is NOT supported yet
         """
-        constraint = copy.deepcopy(constraint)
-        log.debug(f"constraint: {constraint}")
+        # find_clusters writes mask and qualifiers; nothing else nested is mutated.
+        constraint = copy.copy(constraint)
+        constraint.qualifiers = set(constraint.qualifiers)
+        log.debug("constraint: %s", constraint)
         # 1. Step 1
         _list = self.find_clusters(constraint)
-        log.debug(f"clusters: {_list}")
+        log.debug("clusters: %s", _list)
         if not _list:
             spanning = self._generate_spanning_address(constraint)
             if spanning is not None:
@@ -221,7 +231,7 @@ class AddressSpace:
                 if addr is None:
                     log.debug(f"Address generation failed for cluster {i}")
                     continue
-                log.debug(f"allocated: 0x{addr:016x} - " f"0x{addr+constraint.size-1:016x} " f"in cluster {cluster.cluster_id}")
+                log.debug("allocated: 0x%016x - 0x%016x in cluster %s", addr, addr + constraint.size - 1, cluster.cluster_id)
                 if not constraint.dont_allocate:
                     self.total_allocated_address += 1
                 if log.isEnabledFor(logging.DEBUG):
@@ -307,21 +317,20 @@ class AddressSpace:
         # 2. Filter the clusters based on qualifiers
         # 3. Filter them on available memory
 
-        log.debug(f"Finding clusters for {constraint}")
+        log.debug("Finding clusters for %s", constraint)
         qualifiers = constraint.qualifiers
-        log.debug(f"qualifiers: {qualifiers}")
+        log.debug("qualifiers: %s", qualifiers)
+        debug = log.isEnabledFor(logging.DEBUG)
+        if debug:
+            log.debug(f"sub_clusters: {list(self.sub_clusters.keys())}")
 
         # Use random qualifier if no qualifier specified
-        sub_clusters = list(self.sub_clusters.keys())
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"sub_clusters: {sub_clusters}")
-
         if len(qualifiers) == 0:
             if constraint.type == RV.AddressType.PHYSICAL:
                 rnd_qualifier = RV.AddressQualifiers.ADDRESS_DRAM
             else:
-                rnd_qualifier = self.rng.random_entry_in(sub_clusters)
-            log.debug(f"Assigning default qualifier: {rnd_qualifier}")
+                rnd_qualifier = self.rng.random_entry_in(list(self.sub_clusters.keys()))
+            log.debug("Assigning default qualifier: %s", rnd_qualifier)
             qualifiers.add(rnd_qualifier)
 
         mask, bits = constraint.mask, constraint.bits
@@ -329,64 +338,66 @@ class AddressSpace:
 
         # STEE uses physical bit 55 as its secure marker. For non-secure draws the
         # bit must be forced low in every cluster, including clusters above 55.
-        if constraint.type == RV.AddressType.PHYSICAL and RV.AddressQualifiers.ADDRESS_SECURE not in qualifiers:
+        non_secure_physical = constraint.type == RV.AddressType.PHYSICAL and RV.AddressQualifiers.ADDRESS_SECURE not in qualifiers
+        if non_secure_physical:
             secure_bit = 1 << 55
             if constraint.or_mask & secure_bit:
-                raise AddrGenError("Non-secure physical constraint forces secure bit 55")
+                raise AddressDomainEmpty("Non-secure physical constraint forces secure bit 55")
             mask &= ~secure_bit
             constraint.mask = mask
 
+        # Cluster sets are bit masks here (bit i = cluster i).
         # 1. Filter based on size and mask
-        log.debug(f"all valid clusters: {self.all_valid_clusters}")
-        clusters = self._possible_clusters(mask, bits, constraint.or_mask)
-        clusters = clusters.intersection(self.all_valid_clusters)
-        log.debug(f"allowed clusters: {clusters}")
+        clusters = self._possible_cluster_mask(mask, bits, constraint.or_mask) & self._valid_cluster_mask
+        if debug:
+            log.debug(f"all valid clusters: {_mask_bits(self._valid_cluster_mask)}")
+            log.debug(f"allowed clusters: {_mask_bits(clusters)}")
 
         # Cluster 55 itself cannot contain an address with bit 55 clear.
-        if constraint.type == RV.AddressType.PHYSICAL and RV.AddressQualifiers.ADDRESS_SECURE not in qualifiers:
-            clusters.discard(55)
+        if non_secure_physical:
+            clusters &= ~(1 << 55)
 
         # 2. Filter based on qualifiers
-        q = set(qualifiers) - set(sub_clusters)
+        q = {qualifier for qualifier in qualifiers if qualifier not in self.sub_clusters}
         if len(q) != 0:
+            sub_clusters = list(self.sub_clusters.keys())
             msg = "Below sub_clusters are not setup yet:\n"
             for i in q:
                 msg += f"{i}, "
             msg += f"qualifiers: {qualifiers=} sub_clusters: {sub_clusters=}"
-            raise AddrGenError(msg)
+            raise AddressDomainEmpty(msg)
 
         for q in qualifiers:
-            clusters = clusters.intersection(self.sub_clusters[q])
-            if len(clusters) == 0:
-                raise AddrGenError(f"No compatible clusters found for {constraint}")
+            clusters &= self._sub_cluster_masks.get(q, 0)
+            if clusters == 0:
+                raise AddressDomainEmpty(f"No compatible clusters found for {constraint}")
 
         # 3b. If constraint has explicit start/end bounds, keep only clusters that overlap
         if constraint.is_bounded():
             bounds_lo, bounds_hi = constraint.bounds()
             bounds_start_cluster, bounds_end_cluster = self._address_to_cluster(bounds_lo, bounds_hi)
-            bounds_clusters = SortedSet(range(bounds_start_cluster, bounds_end_cluster + 1))
-            clusters = clusters.intersection(bounds_clusters)
-            log.debug(f"filtered clusters with bounds [{bounds_lo:#x}, {bounds_hi:#x}]: {clusters}")
+            clusters &= ((1 << (bounds_end_cluster + 1)) - 1) & ~((1 << bounds_start_cluster) - 1)
+            if debug:
+                log.debug(f"filtered clusters with bounds [{bounds_lo:#x}, {bounds_hi:#x}]: {_mask_bits(clusters)}")
 
-        log.debug(f"filtered clusters with qualifiers {qualifiers}: {clusters}")
+        if debug:
+            log.debug(f"filtered clusters with qualifiers {qualifiers}: {_mask_bits(clusters)}")
         cluster_list2 = []
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"clusters: {clusters}")
-        for i in clusters:
+        for i in _mask_bits(clusters):
             cluster = self.clusters[i]
-            if log.isEnabledFor(logging.DEBUG):
+            if debug:
                 log.debug(f"find cluster: {cluster}")
                 log.debug(f"cluster {i} available_memory: {cluster.available_memory:x}, size: {size:x}")
             if cluster.available_memory < size:
-                log.debug(f"cluster {i} available_memory: {cluster.available_memory:x}, size: {size:x}")
-                log.debug(f"not enough memory in cluster {i}")
+                if debug:
+                    log.debug(f"not enough memory in cluster {i}")
                 continue
-            for qualifier in qualifiers:
-                log.debug(f"cluster {i} qualifier_size: {cluster.qualifier_size[qualifier]:x}, size: {size:x}")
             if min(cluster.qualifier_size[qualifier] for qualifier in qualifiers) < size:
-                log.debug(f"Not adding cluster {i} since qualifier size is less than requested size: {size:x}")
+                if debug:
+                    log.debug(f"Not adding cluster {i} since qualifier size is less than requested size: {size:x}")
                 continue
-            log.debug(f"Adding cluster {i} to the list")
+            if debug:
+                log.debug(f"Adding cluster {i} to the list")
             cluster_list2.append(i)
 
         return cluster_list2
@@ -405,27 +416,25 @@ class AddressSpace:
 
         return ret_list
 
-    def _possible_clusters(
-        self,
-        address_mask: int,
-        address_bits: int,
-        or_mask: int = 0,
-    ) -> SortedSet:
-        """
-        Convert address mask to possible clusters
-        """
-        possible_clusters = SortedSet()
-        log.debug(f"address_mask: {address_mask:x}, address_bits: {address_bits}")
+    @staticmethod
+    def _possible_cluster_mask(address_mask: int, address_bits: int, or_mask: int = 0) -> int:
+        """The clusters an address mask can reach, as a bit mask (bit i = cluster i)."""
         if or_mask >> address_bits:
-            return possible_clusters
+            return 0
+        # The highest forced bit is always set; above it, any free mask bit below the width.
         forced_high_bit = min(or_mask.bit_length(), address_bits) - 1
-        if forced_high_bit >= 0:
-            possible_clusters.add(forced_high_bit)
         bitlen = min(address_mask.bit_length(), address_bits)
-        for i in range(forced_high_bit + 1, bitlen):
-            if common.bitn(address_mask, i):
-                possible_clusters.add(i)
+        clusters = address_mask & ((1 << bitlen) - 1) & ~((1 << (forced_high_bit + 1)) - 1)
+        if forced_high_bit >= 0:
+            clusters |= 1 << forced_high_bit
+        return clusters
 
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"possible_clusters: {possible_clusters}")
-        return possible_clusters
+
+def _mask_bits(mask: int) -> List[int]:
+    """The set bit positions of ``mask``, ascending."""
+    bits = []
+    while mask:
+        low = mask & -mask
+        bits.append(low.bit_length() - 1)
+        mask ^= low
+    return bits

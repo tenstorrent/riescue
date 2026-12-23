@@ -11,37 +11,32 @@
 ;#test.category   arch
 ;#test.class      pma
 ;#test.features   not_hooked_up_yet
-;#test.tags       pma amo atomicity allow_amos_in_pma_ncio
+;#test.tags       pma amo atomicity
 ;#test.summary
-;#test.summary    Atomics against noncacheable and IO PMA space, both sides of the
-;#test.summary    mmap.pma.allow_amos_in_pma_ncio knob.
+;#test.summary    Atomics against noncacheable and IO PMA space, on a core whose entries
+;#test.summary    allow them there.
 ;#test.summary
 ;#test.summary    Run with:
 ;#test.summary      riescued --testfile pma_amo_ncio.s --run_iss --needs_pma \
-;#test.summary               --cpuconfig cpu_config_pma_amo_ncio.json      # knob on
-;#test.summary      riescued --testfile pma_amo_ncio.s --run_iss --needs_pma \
-;#test.summary               --cpuconfig cpu_config_pma_amo_ncio_off.json  # knob off (the default)
+;#test.summary               --cpuconfig cpu_config_pma_amo_ncio.json \
+;#test.summary               --conf riescue/dtest_framework/lib/pma/confs/tt_ncio_atomics.py
 ;#test.summary
-;#test.summary    All three regions below ask for pma_amo_type=arithmetic. What gets programmed
-;#test.summary    depends on the knob, and RiescueD publishes which way it went as the
-;#test.summary    PMA_ALLOW_AMOS_IN_NCIO equate:
+;#test.summary    The noncacheable and IO regions below ask for AMOs and reservations, which only
+;#test.summary    that Conf's entries can hold. RiescueD publishes whether the core's entries
+;#test.summary    allow atomics off cacheable memory as the PMA_ALLOW_AMOS_IN_NCIO equate.
 ;#test.summary
-;#test.summary      knob on   pmacfg[6:5]=0b11 everywhere -> every atomic below succeeds
-;#test.summary      knob off  pmacfg[6:5]=0b00 on NC/IO   -> AMO takes cause 7, LR takes cause 5
+;#test.summary    Cacheable main memory always carries full atomics, so test01 is the control.
 ;#test.summary
-;#test.summary    Cacheable main memory is pinned to 0b11 either way, so test01 is the control
-;#test.summary    that proves the harness itself is not what changed.
-;#test.summary
-;#test.summary    test01: AMO on cacheable memory succeeds (both configs)
-;#test.summary    test02: AMO on noncacheable memory - succeeds or faults, per the knob
-;#test.summary    test03: AMO on IO space           - succeeds or faults, per the knob
-;#test.summary    test04: LR on noncacheable memory - the clamp zeroes bit 6 (Rsrv) too
+;#test.summary    test01: AMO on cacheable memory
+;#test.summary    test02: AMO on noncacheable memory
+;#test.summary    test03: AMO on IO space
+;#test.summary    test04: LR on noncacheable memory
 
 # Paging is disabled, so these physical addresses are what the code loads directly and the PMA
 # is the only thing standing between the atomic and the memory behind it.
-;#random_addr(name=phys_cache, type=physical, size=0x1000, and_mask=0xfffffffffffff000, in_pma=1, pma_size=0x1000, pma_memory_type=memory, pma_cacheability=cacheable, pma_read=1, pma_write=1, pma_execute=1, pma_amo_type=arithmetic)
-;#random_addr(name=phys_nc, type=physical, size=0x1000, and_mask=0xfffffffffffff000, in_pma=1, pma_size=0x1000, pma_memory_type=memory, pma_cacheability=noncacheable, pma_read=1, pma_write=1, pma_execute=1, pma_amo_type=arithmetic)
-;#random_addr(name=phys_io, type=physical, size=0x1000, and_mask=0xfffffffffffff000, in_pma=1, pma_size=0x1000, pma_memory_type=io, pma_combining=noncombining, pma_read=1, pma_write=1, pma_execute=0, pma_amo_type=arithmetic)
+;#random_addr(name=phys_cache, type=physical, size=0x1000, and_mask=0xfffffffffffff000, pma_kind=main, pma_cacheable=1, pma_read=1, pma_write=1, pma_execute=1)
+;#random_addr(name=phys_nc, type=physical, size=0x1000, and_mask=0xfffffffffffff000, pma_kind=main, pma_cacheable=0, pma_read=1, pma_write=1, pma_execute=1, pma_amo=casq, pma_rsrv=non_eventual)
+;#random_addr(name=phys_io, type=physical, size=0x1000, and_mask=0xfffffffffffff000, pma_kind=io, pma_x_combining=0, pma_read=1, pma_write=1, pma_execute=0, pma_amo=casq, pma_rsrv=non_eventual)
 
 .section .code, "ax"
 
