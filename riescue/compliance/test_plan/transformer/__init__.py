@@ -26,7 +26,7 @@ E.g. ``RandNum``, ``InstructionCatalog``, ``MemoryRegistry``.
 :class:`LabelFactory` creates labels for the test plan
 """
 
-from .transformer import Transformer
+from .transformer import Transformer, instruction_catalog
 
 
-__all__ = ["Transformer"]
+__all__ = ["Transformer", "instruction_catalog"]

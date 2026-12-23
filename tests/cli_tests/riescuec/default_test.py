@@ -8,7 +8,7 @@ from riescue.riescuec import RiescueC
 
 class DefaultTest(unittest.TestCase):
     def test_cli(self):
-        args = "--json compliance/tests/rv_i/rv64i.json --max_instrs 5000 --rpt_cnt 5 --seed 0"
+        args = "--json compliance/tests/rv_i/rv64i.json --cpuconfig dtest_framework/lib/config_spike.json --max_instrs 5000 --rpt_cnt 5 --seed 0"
         RiescueC.run_cli(args=args.split())
 
 

@@ -32,12 +32,10 @@
 ;#test.summary    test05: separate custom region probe_buf_io (64KB near MMIO gap before
 ;#test.summary            pcie_tc); 4KB page only. PMA is the user's responsibility.
 ;#test.summary
-;#test.summary    test06: probe_buf_rw (permissions="rw") — load and store succeed,
-;#test.summary            confirming the PMP entry was wired with correct R/W bits.
+;#test.summary    test06: in_pmp rw page — load and store succeed.
 ;#test.summary
-;#test.summary    test07: probe_buf_ro (permissions="r") — load succeeds in all privilege
-;#test.summary            modes. Store-fault enforcement requires functional PMP which the
-;#test.summary            ISS (Whisper) does not implement; fault path is HW-only.
+;#test.summary    test07: in_pmp r-only page — load succeeds; an S/U store takes a store
+;#test.summary            access fault (M-mode ignores the unlocked PMP entry).
 ;#test.summary
 
 
@@ -81,21 +79,18 @@
 ;#page_mapping(lin_name=probe_io_lin, phys_name=probe_io_phys, v=1, r=1, w=1, a=1, d=1, pagesize=['4kb'])
 
 #####################
-# Addresses for test06 — probe_buf_rw (PMP rw, no execute)
-# PTE has w=1 so any fault comes from PMP, not page table.
-# In machine mode PMP is not enforced (no L bit), so load+store succeed.
+# Addresses for test06 — in_pmp rw page
 #####################
 ;#random_addr(name=probe_rw_lin,  type=linear,   size=0x1000, and_mask=0xfffffffffffff000)
-;#random_addr(name=probe_rw_phys, type=physical, size=0x1000, and_mask=0xfffffffffffff000, custom_region=probe_buf_rw)
+;#random_addr(name=probe_rw_phys, type=physical, size=0x1000, and_mask=0xfffffffffffff000, pmp_execute=0)
 ;#page_mapping(lin_name=probe_rw_lin, phys_name=probe_rw_phys, v=1, r=1, w=1, a=1, d=1, pagesize=['4kb'])
 
 #####################
-# Addresses for test07 — probe_buf_ro (PMP r only)
-# ISS load-only path. On HW a store to this region faults via PMP in S/U mode.
+# Addresses for test07 — in_pmp r-only page (PTE w=1, so the store reaches the PMP check)
 #####################
 ;#random_addr(name=probe_ro_lin,  type=linear,   size=0x1000, and_mask=0xfffffffffffff000)
-;#random_addr(name=probe_ro_phys, type=physical, size=0x1000, and_mask=0xfffffffffffff000, custom_region=probe_buf_ro)
-;#page_mapping(lin_name=probe_ro_lin, phys_name=probe_ro_phys, v=1, r=1, w=0, a=1, d=1, pagesize=['4kb'])
+;#random_addr(name=probe_ro_phys, type=physical, size=0x1000, and_mask=0xfffffffffffff000, pmp_write=0, pmp_execute=0)
+;#page_mapping(lin_name=probe_ro_lin, phys_name=probe_ro_phys, v=1, r=1, w=1, a=1, d=1, pagesize=['4kb'])
 
 
 .section .code, "ax"
@@ -224,10 +219,7 @@ failed05:
 
 
 #####################
-# test06: PMP rw region — load and store both succeed
-# probe_buf_rw has permissions="rw" in config, so the framework programs a PMP
-# entry with R=1, W=1, X=0. In machine mode PMP is not locked so M-mode accesses
-# are unrestricted; the test simply confirms the region is accessible for R/W.
+# test06: in_pmp rw page — load and store both succeed
 #####################
 ;#discrete_test(test=test06)
 test06:
@@ -246,18 +238,22 @@ failed06:
 
 
 #####################
-# test07: PMP read-only region — load succeeds (ISS-verifiable subset)
-# probe_buf_ro has permissions="r" in config. The ISS (Whisper) does not
-# implement PMP CSRs, so fault-path testing is skipped here. On real
-# hardware, a store to this region raises STORE_ACCESS_FAULT in S/U mode.
+# test07: in_pmp r-only page — load succeeds; an S/U store faults
 #####################
 ;#discrete_test(test=test07)
 test07:
     li   t0, probe_ro_lin
-
-    # Load from the read-only region must succeed in all privilege modes.
     lwu  t1, 0(t0)
 
+.if !PRIV_MODE_MACHINE
+    OS_SETUP_CHECK_EXCP STORE_ACCESS_FAULT, test07_store, test07_ret, probe_ro_lin
+    li   a0, probe_ro_lin
+    li   a1, 0x13579bdf
+test07_store:
+    sw   a1, 0(a0)
+    ;#test_failed()
+test07_ret:
+.endif
     ;#test_passed()
 
 

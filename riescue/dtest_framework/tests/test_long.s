@@ -33,20 +33,17 @@
 # Code section for the switch to super mode
 .section .code_super_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to user mode
 .section .code_user_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to machine mode
 .section .code_machine_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 

@@ -36,7 +36,7 @@ def experimental_toolchain_from_args(args: argparse.Namespace) -> Toolchain:
     # FIXME: this should probably be part of the toolchain package, as experimental_tool.py
     if experimental_enabled:
         # legacy experimental features support
-        compiler_march = ["rv64imafdcv_zfh_zba_zbb_zbc_zbs"]
+        compiler_march = ["rv64imafdcvh_zfh_zba_zbb_zbc_zbs"]
         disassembler_opts = []
         if args.rv_zfbfmin_experimental:
             compiler_march.append("_zfbfmin0p6")

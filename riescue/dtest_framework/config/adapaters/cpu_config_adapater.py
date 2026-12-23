@@ -109,6 +109,23 @@ class CpuConfigAdapter(Adapter):
             featmgr.vs_randomization_values = vals
         if cpu_config.test_gen.pmp_catchall is not None:
             featmgr.pmp_catchall = cpu_config.test_gen.pmp_catchall
+        if cpu_config.test_gen.setup_pmp is not None:
+            featmgr.setup_pmp = cpu_config.test_gen.setup_pmp
+        if cpu_config.test_gen.num_pmp_entries is not None:
+            if not 0 <= cpu_config.test_gen.num_pmp_entries <= 64:
+                raise ValueError(f"test_generation.num_pmp_entries must be 0-64, got {cpu_config.test_gen.num_pmp_entries}")
+            featmgr.num_pmp_entries = cpu_config.test_gen.num_pmp_entries
+        if cpu_config.test_gen.pmp_granule is not None:
+            granule = cpu_config.test_gen.pmp_granule
+            if isinstance(granule, str):
+                granule = int(granule, 0)
+            if granule < 4 or granule & (granule - 1):
+                raise ValueError(f"test_generation.pmp_granule must be a power of two >= 4, got {cpu_config.test_gen.pmp_granule}")
+            featmgr.pmp_granule = granule
+        if cpu_config.test_gen.allocated_code_pages is not None:
+            featmgr.allocated_code_pages = cpu_config.test_gen.allocated_code_pages
+        if cpu_config.test_gen.allocated_data_pages is not None:
+            featmgr.allocated_data_pages = cpu_config.test_gen.allocated_data_pages
         if cpu_config.pma_config is not None:
             featmgr.user_programmable_pmacfg = cpu_config.pma_config.user_programmable_pmacfg
             if cpu_config.pma_config.num_pmas is not None:
@@ -116,10 +133,8 @@ class CpuConfigAdapter(Adapter):
             featmgr.shift_pma_on_load = cpu_config.pma_config.shift_pma_on_load
             if featmgr.shift_pma_on_load:
                 featmgr.needs_pma = True  # the loader must run setup_pma to perform the move
-            # PMA/PBMT atomicity policy; --legacy_pma / --legacy_pbmt override these in the CLI adapter
             featmgr.legacy_pma = cpu_config.pma_config.legacy_pma
             featmgr.legacy_pbmt = cpu_config.pma_config.legacy_pbmt
-            # Cpuconfig-only by design: there is deliberately no CLI override for this one
             featmgr.allow_amos_in_pma_ncio = cpu_config.pma_config.allow_amos_in_pma_ncio
 
         # Debug mode (from features.debug) and debug ROM (from mmap.io.debug_rom)
@@ -128,5 +143,11 @@ class CpuConfigAdapter(Adapter):
             featmgr.debug_rom_address = cpu_config.debug_rom_address
         if cpu_config.debug_rom_size is not None:
             featmgr.debug_rom_size = cpu_config.debug_rom_size
+        if cpu_config.debug_rom_vectors is not None:
+            featmgr.debug_rom_vectors = cpu_config.debug_rom_vectors
+        featmgr.tb_trigger_points_address = cpu_config.tb_trigger_points_address
+        if cpu_config.debug_rom_data_address is not None:
+            featmgr.debug_rom_data_address = cpu_config.debug_rom_data_address
+            featmgr.debug_rom_data_size = cpu_config.debug_rom_data_size
 
         return builder

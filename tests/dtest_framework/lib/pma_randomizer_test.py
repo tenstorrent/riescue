@@ -4,21 +4,27 @@
 import unittest
 
 import riescue.lib.common as common
-from riescue.dtest_framework.lib.pma import PmaInfo, no_routing_on_pma, allow_amos_in_pma_ncio, set_allow_amos_in_pma_ncio
+from riescue.dtest_framework.lib.pma import PmaInfo
+from riescue.dtest_framework.lib.pma.attrs import AmoClass, PmaKind, RsrvClass, from_label
+from riescue.dtest_framework.lib.pma.entries import EntryKind
+from riescue.dtest_framework.lib.pma.tt_pmacfg import TtCore, pmacfg_value, tt_entries
 from riescue.dtest_framework.lib.pma_generator import PmaRandomizer
 from riescue.lib.rand import RandNum
 
 PHYS_ADDR_BITS = 44
 
 
-def is_legal_pmacfg(value: int) -> bool:
+def legal_attrs(core=TtCore.CURRENT, ncio_atomics=False):
+    entries = tt_entries(core, ncio_atomics=ncio_atomics)
+    return [from_label(label, entries.space) for label in entries.legal_labels()]
+
+
+def is_legal_pmacfg(value: int, routing: bool) -> bool:
     """Standalone re-implementation of the pmacfg legality rules for verification.
 
-    Bits 6:5 are the 2-bit amo type: pinned to 0b11 on cacheable main memory, free over 0b00-0b11
-    everywhere else (the whisper configs shipped here set allow_amo_in_non_cacheable_regions and
-    allow_amo_in_io_regions). Bit 8 is routing: required on cacheable main memory, rejected on io/ch.
-    Off a legacy_pma target bit 8 is reserved instead and must always be 0 --
-    see PMACFG_ROUTING_BIT and docs/source/user_guides/pma.rst.
+    Bits 6:5 are AMO and reservation support: pinned to 0b11 on cacheable main memory, free over
+    0b00-0b11 everywhere else on a core that allows atomics there. Bit 8 is routing where the core
+    has it (required on cacheable main memory, rejected on io/ch) and reads zero otherwise.
     """
     n = value >> 58
     if n == 0 or n < 12:
@@ -32,9 +38,9 @@ def is_legal_pmacfg(value: int) -> bool:
     coherent = (value >> 8) & 1
     if (value >> 9) & 7:
         return False  # bits 11:9 reserved
-    if no_routing_on_pma():
+    if not routing:
         if coherent:
-            return False  # bit 8 is reserved off a legacy_pma target and must never be written
+            return False  # bit 8 reads zero and must never be written
     elif memtype != 0 and coherent:
         return False  # whisper rejects a coherent io/ch region
     if memtype != 0:  # io/ch0/ch1
@@ -45,8 +51,8 @@ def is_legal_pmacfg(value: int) -> bool:
             return False
         if cacheable:
             if amo != 3:
-                return False  # cacheable main memory is the one shape pinned to amo type 0b11
-            if not no_routing_on_pma() and not coherent:
+                return False  # cacheable main memory is the one shape pinned to 0b11
+            if routing and not coherent:
                 return False  # while bit 8 is live, whisper requires cacheable main memory to be coherent
     return True
 
@@ -56,14 +62,8 @@ class PmaRandomizerTest(unittest.TestCase):
     Tests for PmaRandomizer legality, placement, masking, and determinism.
     """
 
-    def setUp(self):
-        # Decoys roll the full NC/IO amo range only on a target that permits it; the legality
-        # oracle above assumes that target, so pin it rather than inherit the process default.
-        self.addCleanup(set_allow_amos_in_pma_ncio, allow_amos_in_pma_ncio())
-        set_allow_amos_in_pma_ncio(True)
-
-    def make_randomizer(self, seed=42, mask_pct=25):
-        return PmaRandomizer(RandNum(seed=seed), mask_pct=mask_pct, phys_addr_bits=PHYS_ADDR_BITS)
+    def make_randomizer(self, seed=42, mask_pct=25, core=TtCore.CURRENT, ncio_atomics=True):
+        return PmaRandomizer(RandNum(seed=seed), mask_pct=mask_pct, phys_addr_bits=PHYS_ADDR_BITS, legal=legal_attrs(core, ncio_atomics))
 
     def test_deterministic_per_seed(self):
         regions_a = self.make_randomizer(seed=7).generate(10, [])
@@ -85,10 +85,11 @@ class PmaRandomizerTest(unittest.TestCase):
                 self.assertLessEqual(region.pma_address + region.pma_size, 1 << PHYS_ADDR_BITS)
 
     def test_all_generated_values_legal(self):
-        for seed in range(10):
-            for region in self.make_randomizer(seed=seed, mask_pct=50).generate(16, []):
-                value = region.generate_pma_value(force=True)
-                self.assertTrue(is_legal_pmacfg(value), f"illegal pmacfg 0x{value:x} from {region}")
+        for core in TtCore:
+            for seed in range(10):
+                for region in self.make_randomizer(seed=seed, mask_pct=50, core=core).generate(16, []):
+                    value = pmacfg_value(region.pma_address, region.pma_size, region.attrs, core)
+                    self.assertTrue(is_legal_pmacfg(value, routing=core is TtCore.LEGACY), f"illegal pmacfg 0x{value:x} from {region}")
 
     def test_blocked_intervals_avoided(self):
         blocked = [(0x0, 0x8000_0000), (0x1_0000_0000, 0x8_0000_0000)]
@@ -136,26 +137,31 @@ class PmaRandomizerTest(unittest.TestCase):
         for idx, region in enumerate(regions):
             self.assertEqual(region.pma_name, f"pma_rand_{idx}")
             self.assertTrue(region.pma_randomized)
-            self.assertTrue(region.pma_valid)
+            self.assertIs(region.kind, EntryKind.DECOY)
 
-    def test_memory_type_bias_favors_cacheable(self):
-        """Decoy attributes follow the fixed bias: ~78% cacheable / ~10% noncacheable / 10% io / 2% ch0+ch1."""
-        counts = {"cacheable": 0, "noncacheable": 0, "io": 0, "ch0": 0, "ch1": 0}
-        total = 0
+    def test_decoys_are_mostly_main_memory(self):
+        counts = {PmaKind.MAIN: 0, PmaKind.IO: 0}
+        channels = set()
         for seed in range(20):
             for region in self.make_randomizer(seed=seed, mask_pct=0).generate(50, []):
-                key = region.pma_cacheability if region.pma_memory_type == "memory" else region.pma_memory_type
-                counts[key] += 1
-                total += 1
-        self.assertGreater(counts["cacheable"] / total, 0.72)
-        self.assertLess(counts["cacheable"] / total, 0.84)
-        self.assertGreater(counts["noncacheable"] / total, 0.05)
-        self.assertLess(counts["noncacheable"] / total, 0.15)
-        self.assertGreater(counts["io"] / total, 0.05)
-        self.assertLess(counts["io"] / total, 0.15)
-        # ch0/ch1 keep a small slice so memory-type encodings 2/3 stay exercised
-        self.assertGreater(counts["ch0"] + counts["ch1"], 0)
-        self.assertLess((counts["ch0"] + counts["ch1"]) / total, 0.06)
+                counts[region.attrs.kind] += 1
+                channels.add(region.attrs.channel)
+        main = counts[PmaKind.MAIN] / sum(counts.values())
+        self.assertGreater(main, PmaRandomizer.MAIN_MEMORY_PCT / 100 - 0.06)
+        self.assertLess(main, PmaRandomizer.MAIN_MEMORY_PCT / 100 + 0.06)
+        # every channel encoding stays exercised
+        self.assertEqual(channels, {None, 0, 1})
+
+    def test_one_kind_legal_draws_only_that_kind(self):
+        io_only = [a for a in legal_attrs() if a.kind is PmaKind.IO]
+        regions = PmaRandomizer(RandNum(seed=1), mask_pct=0, phys_addr_bits=PHYS_ADDR_BITS, legal=io_only).generate(20, [])
+        self.assertTrue(all(r.attrs.kind is PmaKind.IO for r in regions))
+
+    def test_unmaskable_entries_never_get_a_mask(self):
+        randomizer = PmaRandomizer(RandNum(seed=10), mask_pct=100, phys_addr_bits=PHYS_ADDR_BITS, legal=legal_attrs(), maskable=False)
+        self.assertTrue(all(r.pma_mask == 0 for r in randomizer.generate(8, [])))
+        region = PmaInfo(pma_name="pma_force", pma_address=0x8000_0000, pma_size=0x1000)
+        self.assertFalse(randomizer.apply_random_mask(region, [], force=True))
 
     def test_all_strategies_produce_legal_masks(self):
         """Every mask shape strategy yields a nonzero mask using only the candidate bits."""
@@ -172,15 +178,15 @@ class PmaRandomizerTest(unittest.TestCase):
     def test_apply_random_mask_force_ignores_pct(self):
         """force=True masks a maskable region even with mask_pct=0."""
         randomizer = self.make_randomizer(seed=10, mask_pct=0)
-        region = PmaInfo(pma_name="pma_force", pma_address=0x8000_0000, pma_size=0x1000, pma_valid=True)
+        region = PmaInfo(pma_name="pma_force", pma_address=0x8000_0000, pma_size=0x1000)
         self.assertTrue(randomizer.apply_random_mask(region, [], force=True))
         self.assertNotEqual(region.pma_mask, 0)
 
     def test_apply_random_mask_respects_blocked(self):
         """No safe mask exists when everything but the region itself is blocked; it stays unmasked."""
         # Small phys space keeps the page-walking congruence check cheap while blocking every window
-        randomizer = PmaRandomizer(RandNum(seed=11), mask_pct=100, phys_addr_bits=24)
-        region = PmaInfo(pma_name="pma_blocked", pma_address=0x80_0000, pma_size=0x1000, pma_valid=True)
+        randomizer = PmaRandomizer(RandNum(seed=11), mask_pct=100, phys_addr_bits=24, legal=legal_attrs())
+        region = PmaInfo(pma_name="pma_blocked", pma_address=0x80_0000, pma_size=0x1000)
         blocked = [(0x0, 0x80_0000), (0x80_1000, 1 << 24)]
         self.assertFalse(randomizer.apply_random_mask(region, blocked, force=True))
         self.assertEqual(region.pma_mask, 0)
@@ -191,44 +197,30 @@ class PmaRandomizerTest(unittest.TestCase):
         # multi-bit or lower-bit mask collides and the sweep is the only reliable path
         blocked = [(0x0, 0x80_0000), (0x80_1000, 0x80_8000), (0x80_9000, 1 << 24)]
         for seed in range(10):
-            randomizer = PmaRandomizer(RandNum(seed=seed), mask_pct=100, phys_addr_bits=24)
-            region = PmaInfo(pma_name="pma_forced_sweep", pma_address=0x80_0000, pma_size=0x1000, pma_valid=True)
+            randomizer = PmaRandomizer(RandNum(seed=seed), mask_pct=100, phys_addr_bits=24, legal=legal_attrs())
+            region = PmaInfo(pma_name="pma_forced_sweep", pma_address=0x80_0000, pma_size=0x1000)
             self.assertTrue(randomizer.apply_random_mask(region, blocked, force=True), f"seed {seed} found no mask")
             self.assertEqual(region.pma_mask, 1 << 15, f"seed {seed} picked unsafe mask 0x{region.pma_mask:x}")
 
 
-class NcioAmoClampRandomizerTest(unittest.TestCase):
-    """With allow_amos_in_pma_ncio off, no decoy may land a non-AMONone pmacfg on NC/IO space."""
+class NcioAtomicsRandomizerTest(unittest.TestCase):
+    """Decoys carry atomics off cacheable memory only where the core's entries allow them."""
 
-    def setUp(self):
-        self.addCleanup(set_allow_amos_in_pma_ncio, allow_amos_in_pma_ncio())
-
-    def regions(self, seed, allow):
-        set_allow_amos_in_pma_ncio(allow)
-        return PmaRandomizer(RandNum(seed=seed), mask_pct=25, phys_addr_bits=PHYS_ADDR_BITS).generate(16, [])
-
-    def test_no_decoy_carries_ncio_atomicity(self):
-        for seed in range(10):
-            for region in self.regions(seed, allow=False):
-                if region.is_cacheable_memory():
-                    continue
-                bits = (region.generate_pma_value(force=True) >> 5) & 3
-                self.assertEqual(bits, 0, f"decoy {region} programmed pmacfg[6:5]=0b{bits:02b}")
-
-    def test_knob_on_still_rolls_the_full_range(self):
+    def atomics(self, ncio_atomics):
         seen = set()
         for seed in range(10):
-            for region in self.regions(seed, allow=True):
-                if not region.is_cacheable_memory():
-                    seen.add((region.generate_pma_value(force=True) >> 5) & 3)
-        self.assertEqual(seen, {0, 1, 2, 3})
+            for region in PmaRandomizer(RandNum(seed=seed), mask_pct=25, phys_addr_bits=PHYS_ADDR_BITS, legal=legal_attrs(ncio_atomics=ncio_atomics)).generate(16, []):
+                a = region.attrs
+                if not (a.kind is PmaKind.MAIN and a.cacheable):
+                    seen.add((a.amo, a.rsrv))
+        return seen
 
-    def test_placement_is_identical_across_the_knob(self):
-        """The clamp replaces a drawn value, it does not skip the draw, so nothing else may shift"""
-        for seed in range(5):
-            off = [(r.pma_address, r.pma_size, r.pma_mask, r.pma_memory_type, r.pma_cacheability) for r in self.regions(seed, allow=False)]
-            on = [(r.pma_address, r.pma_size, r.pma_mask, r.pma_memory_type, r.pma_cacheability) for r in self.regions(seed, allow=True)]
-            self.assertEqual(off, on, f"seed {seed}: decoy placement shifted with the knob")
+    def test_no_decoy_carries_ncio_atomicity(self):
+        self.assertEqual(self.atomics(False), {(AmoClass.NONE, RsrvClass.NONE)})
+
+    def test_ncio_atomics_rolls_the_full_range(self):
+        expected = {(amo, rsrv) for amo in (AmoClass.NONE, AmoClass.CASQ) for rsrv in (RsrvClass.NONE, RsrvClass.NON_EVENTUAL)}
+        self.assertEqual(self.atomics(True), expected)
 
 
 if __name__ == "__main__":

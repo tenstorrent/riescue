@@ -10,7 +10,7 @@ from typing import Optional
 
 from riescue.lib.rand import RandNum
 from .resource import Resource
-from .base_builder import BaseBuilder
+from .base_builder import BaseBuilder, DEFAULT_CPUCONFIG
 from .tp_cfg import TpCfg
 from .adapters import TpArgsAdapter
 from riescue.dtest_framework.config import FeatMgrBuilder, FeatMgr
@@ -27,12 +27,13 @@ class TpBuilder(BaseBuilder):
     cfg: TpCfg = field(default_factory=TpCfg)
     featmgr_builder: FeatMgrBuilder = field(default_factory=FeatMgrBuilder)
     conf: list[Conf] = field(default_factory=list)
+    conf_paths: list[Path] = field(default_factory=list)  #: ``--conf`` files, loaded in ``build()`` so ``setup()`` gets the rng
 
     def with_args(self, args: argparse.Namespace) -> "TpBuilder":
         """
         Configure command line arguments.
         """
-        self.conf = [Conf.load_conf_from_path(path) for path in Conf.split_conf_paths(args.conf)]
+        self.conf_paths = Conf.split_conf_paths(args.conf)
         return TpArgsAdapter().apply(self, args)
 
     def build(
@@ -74,7 +75,12 @@ class TpBuilder(BaseBuilder):
 
         rng = RandNum(seed)  # create a new RandNum instance. Avoiding tying RandNum to BringupMode
         if featmgr is None:
+            if self.featmgr_builder.cpu_json is None:
+                self.featmgr_builder.with_cpu_json(self.find_config(DEFAULT_CPUCONFIG))
             featmgr = self.featmgr_builder.build(rng)
+        if self.conf_paths:
+            # reuse FeatMgrBuilder's instances so mapping and hooks come from one Conf object
+            self.conf = self.featmgr_builder.conf or [Conf.load_conf_from_path(path, rng) for path in self.conf_paths]
         tp_cfg = self.cfg.duplicate(featmgr=featmgr)
         tp_cfg.seed = seed
         tp_cfg.conf = self.conf

@@ -442,6 +442,34 @@ class TestLinkedFramePinnersStraddleRootEdge(unittest.TestCase):
             b.build()
 
 
+class TestSv32IdentityFamilyRootEdge(unittest.TestCase):
+    """Root-edge placement of an Sv32 frame-pinning family must leave VA bit 31 free.
+
+    An identity page's VA equals its PA, and RV32 DRAM sits at 0x80000000+. Pinning the
+    whole Sv32 root index [31:22] to a slot cleared bit 31 for most draws, so no DRAM
+    address could satisfy the identity pair and the search exhausted its budget."""
+
+    _MODE = RV.RiscvPagingModes.SV32
+
+    def test_identity_family_lands_in_dram(self):
+        memory = Memory.from_dict({"dram": {"dram0": {"address": "0x80000000", "size": "0x80000000", "cacheable": True, "configurable": True}}})
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b = PageTableBuilder(rng=RandNum(seed=seed), memory=memory, physical_addr_bits=32)
+                va = b.add_space(Space(paging_mode=self._MODE))
+                anchor = b.add_page(Page(space=va))
+                child = b.add_page(Page(space=va, addr=AddrSpec(relation=OffsetFrom(anchor, 0x1000))))
+                for src in (anchor, child):
+                    # A distinct pinned leaf-table frame per page makes this a frame-pinning family.
+                    nodes = {LEAF: PTNode(attrs=_leaf_attrs()), 0: PTNode(page=b.add_page(Page(space=b.phys)))}
+                    dst = b.add_page(Page(space=b.phys, addr=AddrSpec(relation=SameAs(src))))
+                    b.add_mapping(Mapping(src=src, dst=dst, pt_nodes=nodes))
+                result = b.build()
+                va_a = result.address_of(anchor)[0]
+                self.assertGreaterEqual(va_a, 0x80000000)
+                self.assertEqual(result.address_of(child)[0], va_a + 0x1000)
+
+
 class TestGstageIdentitySignsApart(unittest.TestCase):
     """A VS node's declared g-stage identity (its :class:`PTGPage`) is part of the level's
     sharing signature.
@@ -1090,6 +1118,72 @@ class TestColoringHelperSignatures(unittest.TestCase):
             self.assertEqual(raised.exception.level, 1)
         finally:
             b._color_buckets = original
+
+
+class TestWithinSignsApart(unittest.TestCase):
+    """A node's ``within`` signs at its parent's level, absent included once any node declares one."""
+
+    def _builder(self, nodes_list):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        mappings = [b.add_mapping(Mapping(src=b.add_page(Page(space=space)), dst=b.add_page(Page(space=b.phys)), pt_nodes=nodes)) for nodes in nodes_list]
+        b.build()
+        return b, mappings
+
+    def test_within_and_absent_sign_apart(self):
+        r1 = MemoryRegion(size=0x10000, base=0x9000_0000)
+        r2 = MemoryRegion(size=0x10000, base=0x9001_0000)
+        floating = MemoryRegion(size=0x10000)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        b.add_region(floating)
+        space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        declared = [(r1,), (r2, r1), (r1, r2), (), (floating,)]
+        mappings = [b.add_mapping(Mapping(src=b.add_page(Page(space=space)), dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs=_leaf_attrs(), within=within)})) for within in declared]
+        b.build()
+        sigs = [dict((part[0], part[1:]) for part in b._color_sig(m, 1)) for m in mappings]
+        self.assertEqual(sigs[0]["child_within"], ((1,),))
+        self.assertEqual(sigs[1]["child_within"], sigs[2]["child_within"])
+        self.assertEqual(sigs[3]["child_within"], ((),))
+        # Added regions number first, so the floating region is 0.
+        self.assertEqual(sigs[4]["child_within"], ((0,),))
+        self.assertNotIn("child_within", {part[0] for part in b._color_sig(mappings[0], 0)})
+
+    def test_g_within_signs(self):
+        region = MemoryRegion(size=0x10000, base=0x9000_0000)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+        mappings = []
+        for nodes in ({0: PTNode(within=(region,))}, {}):
+            va = b.add_page(Page(space=vs))
+            hpa = b.add_page(Page(space=b.phys))
+            gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+            ptg = PTGPage(identity=True, pt_nodes=nodes)
+            mappings.append(b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), 0: PTNode(page=ptg), 1: PTNode(page=PTGPage(identity=True))})))
+            b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        b.build()
+        sigs = [dict((part[0], part[1:]) for part in b._color_sig(m, 1)) for m in mappings]
+        self.assertEqual(sigs[0]["g_within"], ((((0, 0), (0,)),),))
+        self.assertEqual(sigs[1]["g_within"], ((),))
+
+    def test_no_within_signs_nothing(self):
+        b, mappings = self._builder([_leaf_nodes(), _leaf_nodes()])
+        for m in mappings:
+            self.assertFalse({"child_within", "g_within"} & {part[0] for part in b._color_sig(m, 1)})
+
+    def test_coloring_splits_a_free_sharer(self):
+        region = MemoryRegion(size=0x10000, base=0x9000_0000)
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+                space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+                pinned = b.add_page(Page(space=space, addr=AddrSpec(exact=0x1000)))
+                b.add_mapping(Mapping(src=pinned, dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))}))
+                free = b.add_page(Page(space=space, addr=AddrSpec(and_mask=0x3FFFF000)))
+                b.add_mapping(Mapping(src=free, dst=b.add_page(Page(space=b.phys)), pt_nodes=_leaf_nodes()))
+                result = b.build()
+                self.assertTrue(b._page_state[free].color_pinned)
+                self.assertIsNot(_leaf_table(result.space(space), result.address(free)), _leaf_table(result.space(space), 0x1000))
 
 
 class TestExactVaPinnedChildFrameSignsApart(unittest.TestCase):

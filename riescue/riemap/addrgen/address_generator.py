@@ -5,7 +5,7 @@ import copy
 import dataclasses
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Hashable, List, Optional, Sequence, Tuple
 
 import riescue.lib.common as common
 import riescue.lib.enums as RV
@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from riescue.riemap.request import Space
 
 log = logging.getLogger(__name__)
+
+#: ``(pool type, space key, start, size)``: bytes one reservation newly took in one pool.
+ReservedSpan = Tuple[RV.AddressType, "Optional[Space]", int, int]
 
 _EXCLUSION_RETRY_LIMIT = 32
 
@@ -71,6 +74,10 @@ class AddrGen:
         # Space pools that mirror reservations with the global linear pool (VA spaces).
         # G-stage (GPA) pools are a separate address universe and stay isolated.
         self._mirrored_pools: "set[Space]" = set()
+        # Physical pools over one window each, keyed by the caller (make_region_pool):
+        # ``(start, end inclusive, pool)``. A physical reservation that meets a window
+        # is mirrored into its pool, so the pool's free bytes are the window's.
+        self._region_pools: "dict[Hashable, Tuple[int, int, AddressSpace]]" = {}
         # Constructor exclusions are held by reference so a consumer that truncates or
         # appends later still has the exclusion honored. Late carve-outs registered via
         # exclude_region() stay in a separate list that clone() copies.
@@ -143,6 +150,16 @@ class AddrGen:
         # Setting up Linear address space
         self._linear_addr_space.define_segment(RV.AddressQualifiers.ADDRESS_LINEAR, 0, pow(2, 57) - 1)
 
+    @property
+    def rng(self) -> RandNum:
+        """The stream every draw of this generator takes its randomness from."""
+        return self._rng
+
+    @property
+    def dram_ranges(self) -> Sequence:
+        """The DRAM ranges of the memory map this generator draws physical addresses in."""
+        return self._mem.dram_ranges
+
     def clone(self) -> "AddrGen":
         """Copy mutable allocation pools while sharing immutable declarations."""
         result = copy.copy(self)
@@ -151,6 +168,7 @@ class AddrGen:
         result._physical_addr_space = self._physical_addr_space.clone(result._rng)
         result._space_pools = {space: pool.clone(result._rng) for space, pool in self._space_pools.items()}
         result._mirrored_pools = set(self._mirrored_pools)
+        result._region_pools = {key: (lo, hi, pool.clone(result._rng)) for key, (lo, hi, pool) in self._region_pools.items()}
         result._extra_excluded_regions = list(self._extra_excluded_regions)
         result.restricted_indices = defaultdict(int, self.restricted_indices)
         return result
@@ -162,6 +180,8 @@ class AddrGen:
         self._linear_addr_space.rng = rng
         for pool in self._space_pools.values():
             pool.rng = rng
+        for _, _, pool in self._region_pools.values():
+            pool.rng = rng
 
     def adopt_rng_stream(self, other: "AddrGen") -> None:
         """Resume draws from ``other``'s stream position on an independent RNG.
@@ -171,6 +191,22 @@ class AddrGen:
         an abandoned branch does not disturb the probe's subsequent draws.
         """
         self.bind_rng(other._rng.clone())
+
+    def adopt_state(self, other: "AddrGen") -> None:
+        """Take over the allocation state and stream position of ``other``, a clone of this one.
+
+        Used to commit a speculative branch without replaying its reservations. ``other``
+        shares its pools with this generator afterwards and must not be used again.
+        """
+        self._linear_addr_space = other._linear_addr_space
+        self._physical_addr_space = other._physical_addr_space
+        self._space_pools = other._space_pools
+        self._mirrored_pools = other._mirrored_pools
+        self._region_pools = other._region_pools
+        self._extra_excluded_regions = other._extra_excluded_regions
+        self.restricted_indices = other.restricted_indices
+        self._rng.rand.setstate(other._rng.rand.getstate())
+        self.bind_rng(self._rng)
 
     def generate_address(self, constraint: AddressConstraint, space_key: "Optional[Space]" = None) -> int:
         """Generate a random address based on provided constraints and feature manager settings.
@@ -266,7 +302,7 @@ class AddrGen:
             index = common.bits(address, 15, 6)
             if self._check_linear_addr_restrictions(address):
                 raise AddrGenError(f"Restricted address limit reached: {address:x}, index: {self.restricted_indices.get(index, 0):x}")
-            log.debug(f"unique address: {address:x}, index: {index}")
+            log.debug("unique address: %x, index: %s", address, index)
             # A dont_allocate draw is a probe that reserves nothing, so it must not
             # spend quota either -- otherwise probing a layout exhausts the index.
             if self.limit_indices and not constraint.dont_allocate:
@@ -277,7 +313,7 @@ class AddrGen:
             self._commit_draw(constraint, address, space_key)
             self._mirror_linear_span(space_key if constraint.type == RV.AddressType.LINEAR else None, address, constraint.size)
 
-        log.debug(f"Generated address: {address:x}")
+        log.debug("Generated address: %x", address)
         return address
 
     def _commit_draw(self, constraint: AddressConstraint, address: int, space_key: "Optional[Space]") -> None:
@@ -336,6 +372,10 @@ class AddrGen:
             return self._excluded_regions
         return list(self._excluded_regions) + self._extra_excluded_regions
 
+    def exclusions(self, override: Optional[Sequence[ExcludedRegion]] = None) -> Tuple[ExcludedRegion, ...]:
+        """The exclusion set a draw honors; ``override`` replaces it as ``AddressConstraint.exclude`` does."""
+        return tuple(self._effective_excluded_regions() if override is None else override)
+
     def _hits_excluded_region(self, address: int, size: int, excluded: Optional[Sequence[ExcludedRegion]] = None):
         """Return the first excluded region matching [address, address+size), or None."""
         regions = self._effective_excluded_regions() if excluded is None else excluded
@@ -368,39 +408,112 @@ class AddrGen:
             self._mirrored_pools.discard(space_key)
         return pool
 
-    def _mirror_linear_span(self, space_key: "Optional[Space]", start_address: int, size: int) -> None:
+    def has_region_pool(self, key: Hashable) -> bool:
+        return key in self._region_pools
+
+    def make_region_pool(self, key: Hashable, start: int, size: int, secure: bool = False) -> None:
+        """Create a physical pool over ``[start, start + size)``, keyed by ``key``.
+
+        Its free bytes then track the physical reservations made inside the window
+        (see :meth:`_mirror_region_pools`); the global physical pool is unaffected.
+        """
+        qualifier = RV.AddressQualifiers.ADDRESS_SECURE if secure else RV.AddressQualifiers.ADDRESS_DRAM
+        pool = AddressSpace(self._rng, RV.AddressType.PHYSICAL)
+        end = start + size - 1
+        pool.define_segment(qualifier, start, end)
+        self._region_pools[key] = (start, end, pool)
+
+    def generate_in_region(self, key: Hashable, constraint: AddressConstraint) -> int:
+        """Draw ``constraint`` from the region pool ``key`` only; reserves it there unless ``dont_allocate``."""
+        start, end, pool = self._region_pools[key]
+        qualifiers = set(pool.sub_clusters)
+        constraint = dataclasses.replace(constraint, type=RV.AddressType.PHYSICAL, start=start, end=end, qualifiers=qualifiers, custom_region=None)
+        constraint.validate_constraints()
+        return pool.generate_address(constraint)
+
+    def reserve_in_region(self, key: Hashable, start: int, size: int) -> None:
+        """Reserve ``[start, start + size)`` in the region pool ``key`` only."""
+        self._region_pools[key][2].reserve_memory(start, start + size - 1)
+
+    def _mirror_region_pools(self, start: int, end: int, release: bool = False) -> None:
+        """Reserve (or free) the part of the inclusive span inside each region pool's window."""
+        for lo, hi, pool in self._region_pools.values():
+            if start <= hi and lo <= end:
+                if release:
+                    pool.release_memory(max(start, lo), min(end, hi))
+                else:
+                    pool.reserve_memory(max(start, lo), min(end, hi))
+
+    def _mirror_linear_span(self, space_key: "Optional[Space]", start_address: int, size: int) -> "List[ReservedSpan]":
         """Mirror a placed linear span so the global pool means "unmapped anywhere".
 
         A span placed in a mirrored space pool is reserved in the global linear pool
         too (a bare draw must avoid every mapped VA); a span placed globally is
         reserved in every mirrored space pool (a space draw must avoid every bare VA).
-        Mirroring tolerates overlap -- distinct spaces may share a VA.
+        Mirroring tolerates overlap -- distinct spaces may share a VA. Returns the
+        spans newly reserved in each mirror pool.
         """
         end_address = start_address + size - 1
         if space_key is None:
-            for key in self._mirrored_pools:
-                self._space_pools[key].reserve_memory(start_address, end_address)
+            keys = list(self._mirrored_pools)
         elif space_key in self._mirrored_pools:
-            self._linear_addr_space.reserve_memory(start_address, end_address)
+            keys = [None]
+        else:
+            return []
+        reserved: "List[ReservedSpan]" = []
+        for key in keys:
+            pool = self._address_space(RV.AddressType.LINEAR, key)[0]
+            reserved.extend((RV.AddressType.LINEAR, key, lo, hi - lo + 1) for lo, hi in pool.reserve_memory(start_address, end_address))
+        return reserved
 
-    def reserve_memory(self, address_type: RV.AddressType, start_address: int, size: int, interesting_address: bool = False, space_key=None):
+    def reserve_memory(self, address_type: RV.AddressType, start_address: int, size: int, interesting_address: bool = False, space_key=None) -> "List[ReservedSpan]":
         """
         reserve_memory() is used to allocate memory for fixed addresses into a given
         address space. ``space_key`` selects a per-space linear/GPA pool; None uses the
         global linear pool (physical is always global).
+
+        Returns the spans newly reserved in each pool, mirrors included: passing each
+        to :meth:`release_memory` undoes exactly this call.
         """
         if size <= 0:
             raise AddrGenError(f"reserve_memory requires a positive size, got {size}")
         end_address = start_address + size - 1
-        addr_space = self._address_space(address_type, space_key)
+        log.debug("Call to reserving memory: %x - %x", start_address, end_address)
 
-        log.debug(f"Call to reserving memory: {start_address:x} - {end_address:x}")
-
-        for _ in addr_space:
-            _.reserve_memory(start_address, end_address, interesting_address)
+        reserved: "List[ReservedSpan]" = []
+        for pool_type, key in self._pool_keys(address_type, space_key):
+            pool = self._address_space(pool_type, key)[0]
+            reserved.extend((pool_type, key, lo, hi - lo + 1) for lo, hi in pool.reserve_memory(start_address, end_address, interesting_address))
+        if self._region_pools and address_type != RV.AddressType.LINEAR:
+            self._mirror_region_pools(start_address, end_address)
 
         if address_type != RV.AddressType.PHYSICAL:
-            self._mirror_linear_span(space_key, start_address, size)
+            reserved.extend(self._mirror_linear_span(space_key, start_address, size))
+        return reserved
+
+    def release_memory(self, address_type: RV.AddressType, start_address: int, size: int, space_key=None) -> None:
+        """Free ``[start_address, start_address + size)`` in the pools ``reserve_memory`` would reserve it in.
+
+        Mirrors are left alone: they tolerate overlap, so the mirror pool may hold the same
+        bytes for another space. Release the spans :meth:`reserve_memory` returned instead.
+        """
+        if size <= 0:
+            raise AddrGenError(f"release_memory requires a positive size, got {size}")
+        for pool_type, key in self._pool_keys(address_type, space_key):
+            self._address_space(pool_type, key)[0].release_memory(start_address, start_address + size - 1)
+        if self._region_pools and address_type != RV.AddressType.LINEAR:
+            self._mirror_region_pools(start_address, start_address + size - 1, release=True)
+
+    @staticmethod
+    def _pool_keys(address_type: RV.AddressType, space_key) -> "List[Tuple[RV.AddressType, Optional[Space]]]":
+        """The ``(pool type, space key)`` of each pool an ``address_type`` span occupies."""
+        if address_type == RV.AddressType.LINEAR:
+            return [(RV.AddressType.LINEAR, space_key)]
+        if address_type == RV.AddressType.PHYSICAL:
+            return [(RV.AddressType.PHYSICAL, None)]
+        if address_type == RV.AddressType.MEMORY:
+            return [(RV.AddressType.LINEAR, space_key), (RV.AddressType.PHYSICAL, None)]
+        raise TypeError(f"Unknown address type {address_type}")
 
     def _address_space(self, address_type: RV.AddressType, space_key=None) -> list[AddressSpace]:
         """

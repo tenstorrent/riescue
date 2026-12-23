@@ -3,7 +3,7 @@
 
   "address_translation_pmms": ["off", "pm57"],
 
-  "isa": "rv64imafdcvhus_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zihintpause_zihpm_zimop_zacas_zawrs_zfa_zfbfmin_zfh_zkr_zcb_zcmop_zba_zbb_zbs_zvbb_zvbc_zvfbfmin_zvfbfwma_zvfh_zvkg_zvkned_zvknhb_zvqdotq_sdtrig_smaia_smmpm_smnpm_smrnmi_smstateen_ssaia_sscofpmf_ssnpm_ssqosid_sstc_svadu_svinval_svnapot_svpbmt_svvptc_zifencei_zabha_zbc_zkne_zknd_zknh_zbkb_zbkc_zbkx_zksed_zksh",
+  "isa": "rv64imafdchvus_sdtrig_smaia_smmpm_smnpm_smrnmi_smstateen_ssaia_sscofpmf_ssnpm_ssqosid_sstc_svade_svadu_svinval_svnapot_svpbmt_svvptc_za64rs_zabha_zawrs_zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zcb_zcmop_zfa_zfbfmin_zfh_zfhmin_zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zknd_zkne_zknh_zkr_zksed_zksh_zkt_zvbb_zvbc_zvfbfmin_zvfbfwma_zvfh_zvfhmin_zvkg_zvkned_zvknhb_zvqdotq",
 
   "all_inst_addr_trigger": "false",
   "cancel_lr_on_trap": false,
@@ -82,6 +82,7 @@
     },
     "min_bytes_per_elem": 1,
     "partial_segment_update": false,
+    "log_masked_load": true,
     "tail_agnostic_policy": "ones",
     "trap_invalid_vtype": false,
     "trap_non_zero_vstart": true,

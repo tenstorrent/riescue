@@ -15,8 +15,6 @@ class TestCustomMem(BaseRiescuedTest):
         "probe_phys_rps2": (0x60000000, 0x61000000),
         "probe_phys_rps3": (0x60000000, 0x61000000),
         "probe_io_phys": (0x9C00000, 0x9C10000),
-        "probe_rw_phys": (0x61000000, 0x61100000),
-        "probe_ro_phys": (0x62000000, 0x62100000),
     }
 
     def setUp(self):
@@ -33,6 +31,10 @@ class TestCustomMem(BaseRiescuedTest):
             self.assertIn(phys_name, values, f"{phys_name} not emitted")
             addr = values[phys_name]
             self.assertTrue(start <= addr < end, f"{phys_name}=0x{addr:x} outside region [0x{start:x}, 0x{end:x})")
+        # in_pmp pages land inside their PMP region
+        for phys_name in ("probe_rw_phys", "probe_ro_phys"):
+            base, size = values[f"pmp_{phys_name}_base"], values[f"pmp_{phys_name}_size"]
+            self.assertTrue(base <= values[phys_name] < base + size, f"{phys_name}=0x{values[phys_name]:x} outside its PMP region")
 
     def test_cli(self):
         args = [

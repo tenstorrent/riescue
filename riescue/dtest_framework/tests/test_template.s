@@ -1,6 +1,6 @@
 ;#test.name       sample_test
 ;#test.author     dkoshiya@tenstorrent.com
-;#test.arch       rv32
+;#test.arch       rv64
 ;#test.priv       machine super user any
 ;#test.env        virtualized bare_metal
 ;#test.cpus       1

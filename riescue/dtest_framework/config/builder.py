@@ -18,6 +18,7 @@ from .cpu_config import CpuConfig
 from riescue.riemap.memory import Memory
 from .featmanager import FeatMgr
 from .conf import Conf
+from riescue.dtest_framework.lib.pma.resolve import resolve_entries
 import riescue.dtest_framework.config.cmdline as cmdline
 from riescue.lib.feature_discovery import FeatureDiscovery
 
@@ -60,7 +61,9 @@ class FeatMgrBuilder:
 
     featmgr: FeatMgr = field(default_factory=FeatMgr)
     conf: list[Conf] = field(default_factory=list)  #: ``Conf`` class applied to FeatMgrBuilder right before building the ``FeatMgr``
+    conf_paths: list[Path] = field(default_factory=list)  #: ``--conf`` files, loaded in ``build()`` so ``setup()`` gets the rng
     features: list[str] = field(default_factory=list)
+    cpu_json: Optional[Path] = None  #: cpu config applied with :meth:`with_cpu_json`, if any
     medeleg: Optional[int] = None
     mideleg: Optional[int] = None
     hedeleg: Optional[int] = None
@@ -72,6 +75,7 @@ class FeatMgrBuilder:
     paging_mode: Candidate[RV.RiscvPagingModes] = field(
         default_factory=lambda: Candidate(
             RV.RiscvPagingModes.DISABLE,
+            RV.RiscvPagingModes.SV32,
             RV.RiscvPagingModes.SV39,
             RV.RiscvPagingModes.SV48,
             RV.RiscvPagingModes.SV57,
@@ -81,6 +85,7 @@ class FeatMgrBuilder:
     env: Candidate[RV.RiscvTestEnv] = field(default_factory=lambda: Candidate(RV.RiscvTestEnv.TEST_ENV_BARE_METAL))
     arch: Candidate[RV.RiscvBaseArch] = field(default_factory=lambda: Candidate(RV.RiscvBaseArch.ARCH_RV64I))
     secure_mode: Candidate[RV.RiscvSecureModes] = field(default_factory=lambda: Candidate(RV.RiscvSecureModes.NON_SECURE))
+    swid_init: Candidate[RV.RiscvSwid] = field(default_factory=lambda: Candidate(RV.RiscvSwid.SWID0, RV.RiscvSwid.SWID1))
 
     # MP mode
     mp: Candidate[RV.RiscvMPEnablement] = field(default_factory=lambda: Candidate(RV.RiscvMPEnablement.MP_OFF))
@@ -118,12 +123,13 @@ class FeatMgrBuilder:
         .. seealso:: :doc:`/reference/config/configuration_schema` for the required JSON format.
 
         """
+        self.cpu_json = path
         return CpuConfigAdapter().apply(self, path)
 
     def with_args(self, args: Namespace) -> FeatMgrBuilder:
         """
         Update builder with command line arguments.
-        Also updates Conf to path if provided (takes precedence over conf passed in to builder).
+        ``--conf`` paths are loaded in :py:meth:`build` and take precedence over conf passed in to builder.
 
         :param args: The command line arguments to update the builder with
 
@@ -131,7 +137,7 @@ class FeatMgrBuilder:
 
         """
         if args.conf:
-            self.conf = [Conf.load_conf_from_path(path) for path in Conf.split_conf_paths(args.conf)]
+            self.conf_paths = Conf.split_conf_paths(args.conf)
         return CliAdapter().apply(self, args)
 
     def with_vector_delegations(self, delegations) -> FeatMgrBuilder:
@@ -155,6 +161,8 @@ class FeatMgrBuilder:
         :returns: A ``FeatMgr`` object with the randomization applied
         """
 
+        if self.conf_paths:
+            self.conf = [Conf.load_conf_from_path(path, rng) for path in self.conf_paths]
         featmgr = self.featmgr.duplicate()
         featmgr.extension_controls = self._merge_extension_controls()
 
@@ -178,15 +186,10 @@ class FeatMgrBuilder:
 
         # Handle pbmt randomization using feature system
         feature_discovery = featmgr.cpu_config.features
-        if feature_discovery.is_feature_supported("svpbmt") and feature_discovery.get_feature_randomize("svpbmt") > 0:
-            if rng.with_probability_of(feature_discovery.get_feature_randomize("svpbmt")):
-                featmgr.pbmt_ncio = True
-        # ``--pbmt_ncio_randomization`` is the same probability spelled on the command line.
-        # It only ever set featmgr.pbmt_ncio_randomization, which nothing read, so the flag was
-        # a no-op and pbmt_ncio came solely from svpbmt discovery above. Roll it here, where the
-        # rng lives (the CLI adapter runs before build() and has none).
-        if featmgr.pbmt_ncio_randomization > 0 and rng.with_probability_of(featmgr.pbmt_ncio_randomization):
-            featmgr.pbmt_ncio = True
+        if feature_discovery.is_feature_enabled("svpbmt"):
+            for rate in (feature_discovery.get_feature_randomize("svpbmt"), featmgr.pbmt_ncio_randomization):
+                if rate > 0 and rng.with_probability_of(rate):
+                    featmgr.pbmt_ncio = True
         if feature_discovery.is_feature_supported("svadu") and feature_discovery.get_feature_randomize("svadu") > 0:
             if rng.with_probability_of(feature_discovery.get_feature_randomize("svadu")):
                 featmgr.svadu = True
@@ -201,11 +204,27 @@ class FeatMgrBuilder:
             if filtered:
                 valid_envs = Candidate(*filtered)
 
-        featmgr.paging_mode = self.paging_mode.choose(rng)
-        featmgr.paging_g_mode = self.paging_g_mode.choose(rng)
+        featmgr.arch = self.arch.choose(rng)
+        featmgr.paging_mode = self._paging_for_arch(self.paging_mode, featmgr.arch).choose(rng)
+        featmgr.paging_g_mode = self._paging_for_arch(self.paging_g_mode, featmgr.arch).choose(rng)
         featmgr.env = valid_envs.choose(rng)
         featmgr.secure_mode = self.secure_mode.choose(rng)
-        featmgr.arch = self.arch.choose(rng)
+        # SWID is drawn only in secure mode (non-secure seeds are unchanged), and only when there is a
+        # choice to make: a forced --swid_init 0|1 consumes no RNG bits.
+        if not featmgr.secure_mode:
+            featmgr.swid_init = RV.RiscvSwid.SWID0  # loader never writes matp; SWID stays at reset 0
+        elif len(self.swid_init) > 1:
+            featmgr.swid_init = self.swid_init.choose(rng)
+        else:
+            featmgr.swid_init = next(iter(self.swid_init))
+        if featmgr.xlen == RV.Xlen.XLEN32:
+            # Each relies on 64-bit layouts: big-endian tohost/pointer slots, PA bit 55, 64-bit pmacfg
+            if featmgr.big_endian:
+                raise ValueError("Big-endian is not supported on RV32")
+            if featmgr.secure_mode == RV.RiscvSecureModes.SECURE:
+                raise ValueError("Secure mode is not supported on RV32")
+            if featmgr.needs_pma:
+                raise ValueError("PMA setup is not supported on RV32")
         featmgr.mp = self.mp.choose(rng)
         featmgr.mp_mode = self.mp_mode.choose(rng)
 
@@ -239,6 +258,10 @@ class FeatMgrBuilder:
 
         if featmgr.secure_mode:
             featmgr.setup_pmp = True
+        if featmgr.num_pmp_entries == 0:
+            if featmgr.secure_mode:
+                raise ValueError("secure mode needs PMP but num_pmp_entries is 0")
+            featmgr.setup_pmp = False
 
         # ;#test.user_programmable_pmacfg is what the test needs, cpu_config/CLI is what the platform offers.
         # A test hand-programs a fixed set of entries and cannot scale down, so the requirement wins when higher.
@@ -271,8 +294,18 @@ class FeatMgrBuilder:
 
         for conf in self.conf:
             conf.post_build(featmgr)
+        featmgr.pma_entries, featmgr.pma_entries_from_conf = resolve_entries(self.conf, featmgr, rng)
 
         return featmgr
+
+    @staticmethod
+    def _paging_for_arch(modes: Candidate[RV.RiscvPagingModes], arch: RV.RiscvBaseArch) -> Candidate[RV.RiscvPagingModes]:
+        "Drop requested paging modes the arch does not support; fail if none remain"
+        xlen = RV.Xlen.XLEN32 if arch == RV.RiscvBaseArch.ARCH_RV32I else RV.Xlen.XLEN64
+        supported = [m for m in modes if RV.RiscvPagingModes.supported_for_xlen(m, xlen)]
+        if len(modes) and not supported:
+            raise ValueError(f"None of the requested paging modes {[m.name for m in modes]} are supported on {arch.value}")
+        return Candidate(*supported)
 
     def _merge_extension_controls(self) -> dict[str, dict[str, str]]:
         """Union ``get_extension_enablement()`` from every ``--conf`` file.

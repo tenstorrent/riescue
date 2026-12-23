@@ -118,7 +118,7 @@ class TestConstructionSequenceDeterminism(unittest.TestCase):
 
     def test_seq_not_submission_order_drives_the_solver_tiebreak(self):
         """Two equally-ready free requests are drawn in construction (``seq``) order,
-        regardless of the order they are handed to ``solve()`` -- the list position a
+        regardless of the order they are handed to ``solve_in_place()`` -- the list position a
         caller happens to submit them in carries no meaning, only ``seq`` (assigned at
         construction time) does."""
         space = Space(paging_mode=RV.RiscvPagingModes.DISABLE)
@@ -129,7 +129,7 @@ class TestConstructionSequenceDeterminism(unittest.TestCase):
 
         def draw(order):
             addrgen = AddrGen(RandNum(seed=3), _memory())
-            BatchAllocationStrategy().solve(list(order), [], addrgen, RandNum(seed=3))
+            BatchAllocationStrategy().solve_in_place(list(order), [], addrgen, RandNum(seed=3))
             return req_a.allocated, req_b.allocated
 
         forward = draw([req_a, req_b])

@@ -33,7 +33,7 @@ from coretp.step.debug import (
 
 from riescue.compliance.test_plan.actions.action import Action
 from riescue.compliance.test_plan.actions.directive import DirectiveInstruction
-from riescue.compliance.test_plan.actions.csr import CsrApiInstruction, LiT2Action
+from riescue.compliance.test_plan.actions.csr import CsrApiInstruction, LiT2Action, MvT2Action
 from riescue.compliance.test_plan.context import LoweringContext
 
 
@@ -216,7 +216,7 @@ class ConfigureIcountTriggerAction(_TriggerDirectiveAction):
         # trigger slot 8 (whisper_config.json triggers[8].mask = 0xf800000007ffffc7).
         # Slots 0-7 have an mcontrol6-shaped mask that snaps any type=3 write to
         # type=15 DISABLED. Force index=8 here so icount triggers actually arm.
-        # voyager2's sdtrig_stress plugin already uses index=8 for the same reason.
+        # Other trigger stress generators already use index=8 for the same reason.
         #
         # Priv-mode resolution:
         #   - If user used the default ("env",) sentinel, target the test's
@@ -390,9 +390,11 @@ class WriteTriggerCsrAction(Action):
             return None
         self.expanded = True
         if self.src is not None:
-            # Value comes from a prior step's GPR — LI-into-t2 is emitted by the
-            # translate step (`_add_write_trigger_csr_step` mirrors CsrWrite).
-            return [self]
+            # ;#csr_rw reads t2, so move the prior step's GPR into it.
+            t2_id = ctx.new_value_id()
+            mv_t2 = MvT2Action(step_id=t2_id, src1=self.src)
+            self.src = t2_id
+            return [mv_t2, self]
         if self.write_value is None:
             self.write_value = 0
         li_id = ctx.new_value_id()

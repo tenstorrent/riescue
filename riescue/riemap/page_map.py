@@ -12,9 +12,8 @@ import riescue.lib.enums as RV
 import riescue.riemap.pagetables as pagetables
 from riescue.riemap.config import PagingParams
 from riescue.riemap.errors import ConstraintConflict, FailureKind, FailureParticipant, FailurePhase, FailureSite
-from riescue.riemap.attributes import page_default_attrs
+from riescue.riemap.attributes import PageAttrs
 from riescue.riemap.addrgen import AddrGen
-from riescue.lib.rand import RandNum
 
 if TYPE_CHECKING:
     # Declaration-layer types the builder threads onto a walker page. Type-only: the walker
@@ -74,15 +73,15 @@ class Page:
         # ``PageTableBuilder._place_pt_node_frames``), because a frame is also a mapped address in
         # whatever domain it is identity-mapped into and only the solve can see that domain's
         # reservations. A missing entry for a level the walk reaches is a builder bug.
-        self.pinned_frame_bases: dict[int, int] = dict()
+        self.pinned_frame_bases: dict[int, int] = {}
         # Physical storage address for each frame. Absent means the frame is
         # explicitly identity-backed and therefore uses ``pinned_frame_bases``.
-        self.pinned_frame_backings: dict[int, int] = dict()
+        self.pinned_frame_backings: dict[int, int] = {}
 
         # Whether each of those frames was drawn as secure (STEE), same keying. It decides the
         # attrs of the g-stage identity the walker emits for the frame, so the walker must be told
         # rather than re-rolling it. Absent -> non-secure.
-        self.pinned_frame_secure: dict[int, bool] = dict()
+        self.pinned_frame_secure: dict[int, bool] = {}
 
         # Declared g-stage identity forcing for this (VS-stage) page's SYNTHESIZED non-leaf
         # nodes: ``gstage_nodes[vs]`` is a ``request.PTGPage`` whose per-g-level PTE bits
@@ -92,26 +91,26 @@ class Page:
         # ``page.attrs`` at emit time via the resolve converter (``_emit_gstage_identity``), so
         # no ``_glevel`` string grammar lives here. Typed under TYPE_CHECKING only: the walker
         # core imports nothing from the declaration layer at runtime.
-        self.gstage_nodes: dict[int, "PTGPage"] = dict()
+        self.gstage_nodes: dict[int, "PTGPage"] = {}
         # The PTGPage object the consumer declared for each level, kept apart from
         # the canonical ``gstage_nodes`` identity shared by every frame sharer.
         # Attribution is per declaration (``PTEntry.ptg_page`` returns the
         # consumer's own object, and two distinct declarations reaching one interned
         # pointer PTE must clear it); geometry is per frame.
-        self.gstage_node_declarations: dict[int, "PTGPage"] = dict()
-        self.resolved_gstage_pagesizes: dict[int, RV.RiscvPageSizes] = dict()
+        self.gstage_node_declarations: dict[int, "PTGPage"] = {}
+        self.resolved_gstage_pagesizes: dict[int, RV.RiscvPageSizes] = {}
         # Correlated whole-node policy domains, resolved once all sharers of a
         # pointer PTE are known.
-        self.node_choices: dict[int, object] = dict()
+        self.node_choices: dict[int, object] = {}
 
         # Pinned frames declared INSIDE those PTGPages: ``gstage_node_pins[vs]`` is the
         # ``pinned_frame_bases`` the synthesized g-stage identity of the VS-level-``vs`` frame
         # must be built with (``{g_pt_level: base}``, resolved by the builder). Threaded through
         # the identity emitter onto that raw PT page, so the g-stage tables of one VS node's
         # identity land at consumer-chosen host-physical frames.
-        self.gstage_node_pins: dict[int, dict[int, int]] = dict()
+        self.gstage_node_pins: dict[int, dict[int, int]] = {}
 
-        self.attrs: dict[str, Optional[int]] = page_default_attrs(ubit)
+        self.attrs: PageAttrs = PageAttrs(ubit)
 
         # Pagesize of the g-stage translation of THIS page's leaf target -- the geometry of the
         # g-stage leaf fronting the address this page's leaf PTE points at. A superpage here
@@ -130,7 +129,7 @@ class Page:
         s += f"    pagesize: {self.pagesize}\n"
 
         s += "    "
-        for attr, val in self.attrs.items():
+        for attr, val in self.attrs.to_dict().items():
             s += f"{attr}: {val}, "
 
         return s
@@ -142,14 +141,14 @@ class Page:
         # stop_level() provides how many levels to stop at
         self.pt_leaf_level = RV.RiscvPageSizes.pt_leaf_level(self.pagesize)
 
-    def create_pagetables(self, rng: RandNum, page_map: PageMap) -> None:
+    def create_pagetables(self, page_map: PageMap) -> None:
         """
         Create pagetables by using lower level of Pagetable class
         """
         self.set_pagetable_levels(page_map=page_map)
 
         pt = pagetables.Pagetables(page=self, page_map=page_map, featmgr=self.featmgr, addrgen=self.addrgen)
-        pt.create_pagetables(rng=rng)
+        pt.create_pagetables()
 
 
 class PageMap:
@@ -177,12 +176,6 @@ class PageMap:
         # any other map. Required on any two-stage source map (the walker raises if
         # it is unset). Signature: ``emitter(*, gpa, hpa, attrs, pagesize)``.
         self.gstage_emitter: Optional[Callable] = None
-
-        # Whether the walker synthesizes identity G-stage mappings for this
-        # (VS-stage) map's PT nodes. True reproduces today's behavior; a builder
-        # sets it False for a VS map whose G-stage space is non-identity (populated
-        # with explicit GPA->HPA requests instead of derived identity mappings).
-        self.emit_gstage_identity: bool = True
 
         # Set the pagetable levels based on the paging_mode
         self.max_levels: int = RV.RiscvPagingModes.max_levels(self.paging_mode)
@@ -235,7 +228,7 @@ class PageMap:
         if attrs is None:
             attrs = dict()
 
-        log.debug(f"Adding raw page: linear_addr: {linear_addr:x}, physical_addr: {physical_addr:x}")
+        log.debug("Adding raw page: linear_addr: %x, physical_addr: %x", linear_addr, physical_addr)
         page = Page(
             page_map=self,
             featmgr=self.featmgr,
@@ -247,18 +240,17 @@ class PageMap:
         if pinned_frame_bases:
             page.pinned_frame_bases.update(pinned_frame_bases)
 
-        for attr, val in attrs.items():
-            page.attrs[attr] = val
+        page.attrs.update(attrs)
 
         # Make sure to mark u=1 in the user mode
         if self.featmgr.priv_mode == RV.RiscvPrivileges.USER:
-            page.attrs["u"] = 1  # always user
+            page.attrs.page.u = 1  # always user
 
         identity = EmittedGStageIdentity(
             gpa=linear_addr,
             hpa=physical_addr,
             pagesize=pagesize,
-            attrs=tuple(sorted(page.attrs.items())),
+            attrs=tuple(sorted(page.attrs.to_dict().items())),
             pinned_frame_bases=tuple(sorted(page.pinned_frame_bases.items())),
         )
         existing = self.emitted_gstage_identities.get(linear_addr)
@@ -336,7 +328,7 @@ class PageMap:
         index_hi, index_lo = RV.RiscvPagingModes.index_bits(mode=self.paging_mode, level=level)
         return 1 << (index_hi - index_lo + 1)
 
-    def create_pagetables(self, rng: RandNum) -> None:
+    def create_pagetables(self) -> None:
         """
         For every page in this pagemap, create pagetables
         """
@@ -348,11 +340,11 @@ class PageMap:
         pinned = [p for p in self.pages.values() if p.pinned_frame_bases]
         rest = [p for p in self.pages.values() if not p.pinned_frame_bases]
         for page in pinned + rest:
-            page.create_pagetables(rng=rng, page_map=self)
+            page.create_pagetables(page_map=self)
 
         # The above method might have added some additional pages (a g-stage structural
         # identity leaf) to back the page tables themselves. So, we need to iterate through
         # self.pt_pages and create pagetables for the new pages.
         for lin_addr, page in list(self.pt_pages.items()):
             self.pages[lin_addr] = page
-            page.create_pagetables(rng=rng, page_map=self)
+            page.create_pagetables(page_map=self)

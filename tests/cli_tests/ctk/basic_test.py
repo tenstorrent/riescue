@@ -5,6 +5,7 @@
 import unittest
 from pathlib import Path
 from riescue.ctk import Ctk
+from riescue.compliance.config import ResourceBuilder
 from riescue.lib.toolchain import Toolchain, Whisper, Spike
 
 
@@ -51,6 +52,7 @@ class BasicTest(unittest.TestCase):
 
         ctk = Ctk(seed, run_dir, toolchain=self.default_toolchain())
         cfg = ctk.configure()
+        cfg.resource_builder.featmgr_builder.with_cpu_json(ResourceBuilder.find_config(Path("dtest_framework/lib/config_spike.json")))
         cfg.test_count = 5
         cfg.isa = "rv64i"
         cfg.flat_directory_structure = True

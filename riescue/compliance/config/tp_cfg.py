@@ -20,7 +20,6 @@ class TpCfg:
     featmgr: FeatMgr = field(default_factory=FeatMgr)
     toolchain: Toolchain = field(default_factory=Toolchain)
     conf: list[Conf] = field(default_factory=list)
-    isa: str = ""
     test_plan_name: str = ""
     seed: int = 0
     scenarios: Optional[tuple[str, ...]] = None

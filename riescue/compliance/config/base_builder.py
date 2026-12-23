@@ -3,6 +3,13 @@
 
 from pathlib import Path
 
+DEFAULT_CPUCONFIG = Path("dtest_framework/lib/config.json")  #: cpu config used when none is given
+SPIKE_CPUCONFIG = Path("dtest_framework/lib/config_spike.json")  #: bringup default when Spike runs the first pass; Spike can't model DEFAULT_CPUCONFIG
+
+
+def default_bringup_cpuconfig(spike_first_pass: bool) -> Path:
+    return SPIKE_CPUCONFIG if spike_first_pass else DEFAULT_CPUCONFIG
+
 
 class BaseBuilder:
     """

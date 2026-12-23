@@ -11,12 +11,14 @@ import re
 import logging
 import shutil
 from pathlib import Path
-from typing import Any, TYPE_CHECKING, cast
+from typing import Any, Iterator, Optional, TYPE_CHECKING, cast
 
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.lib.csr_manager.csr_manager_interface import CsrManagerInterface
-from riescue.dtest_framework.lib.pma import no_routing_on_pma, allow_amos_in_pma_ncio
+from riescue.dtest_framework.lib.pma.attrs import AmoClass, PmaKind, from_label
+from riescue.dtest_framework.lib.pma.request import describe
+from riescue.dtest_framework.lib.pma import runtime_write
 from riescue.dtest_framework.lib.dtest_instruction_helper import DtestInstructionHelper
 from riescue.dtest_framework.lib.sdtrig import (
     TriggerType,
@@ -26,6 +28,8 @@ from riescue.dtest_framework.lib.sdtrig import (
     build_tdata1_etrigger,
 )
 from riescue.dtest_framework.pool import Pool
+from riescue.dtest_framework.runtime.debug_rom import DebugRom
+from riescue.dtest_framework.page_maps import ASID_BITS, VMID_BITS, MapStage, PageMapInfo, atp_value
 from riescue.dtest_framework.parser import Parser, ParsedPageMapping
 from riescue.riemap.request import Page
 from riescue.riemap.result import SpaceResult
@@ -37,6 +41,10 @@ if TYPE_CHECKING:
     from riescue.dtest_framework.runtime.macros import Macros
 
 log = logging.getLogger(__name__)
+
+#: Whole-line ``;#parse_off`` / ``;#parse_on`` markers; see :mod:`riescue.dtest_framework.parser`.
+_PARSE_OFF = ";#parse_off"
+_PARSE_ON = ";#parse_on"
 
 
 class AssemblyWriter:
@@ -96,36 +104,10 @@ class AssemblyWriter:
         self.create_linker_script(generated_files.linker_script)
         self.create_c_files(generated_files)
 
-    def _generate_aplic_header(self) -> list[str]:
-        aplic_header_content: list[str] = []
-        if self.featmgr.io_maplic_addr is not None:
-            aplic_header_content.append(f"#define MAPLIC_MMR_BASE_ADDR {hex(self.featmgr.io_maplic_addr)}\n")
-        if self.featmgr.io_saplic_addr is not None:
-            aplic_header_content.append(f"#define SAPLIC_MMR_BASE_ADDR {hex(self.featmgr.io_saplic_addr)}\n")
-        if self.featmgr.io_imsic_mfile_addr is not None:
-            aplic_header_content.append(f"#define IMSIC_MFILE_BASE_ADDR {hex(self.featmgr.io_imsic_mfile_addr)}\n")
-        if self.featmgr.io_imsic_mfile_stride is not None:
-            aplic_header_content.append(f"#define IMSIC_MFILE_STRIDE {hex(self.featmgr.io_imsic_mfile_stride)}\n")
-        if self.featmgr.io_imsic_sfile_addr is not None:
-            aplic_header_content.append(f"#define IMSIC_SFILE_BASE_ADDR {hex(self.featmgr.io_imsic_sfile_addr)}\n")
-        if self.featmgr.io_imsic_sfile_stride is not None:
-            aplic_header_content.append(f"#define IMSIC_SFILE_STRIDE {hex(self.featmgr.io_imsic_sfile_stride)}\n")
-        if aplic_header_content:
-            aplic_header_content = ["#ifndef __RIESCUE_APLIC_MMR_H__\n#define __RIESCUE_APLIC_MMR_H__\n\n"] + aplic_header_content
-            aplic_header_content += ["\n#endif\n"]
-        return aplic_header_content
-
     def create_c_files(self, generated_files: GeneratedFiles) -> None:
         """
-        Create C files - for example aplic includes and rvmodel_macros.h
+        Create C files - for example rvmodel_macros.h
         """
-        aplic_header_file = self.run_dir / "riescue_aplic_mmr.h"
-        aplic_header = "".join(self._generate_aplic_header())
-        if aplic_header:
-            with open(aplic_header_file, "w") as f:
-                f.write(aplic_header + "\n")
-            f.close()
-
         # Stage rvmodel_macros.h into run_dir (resolved by riescued.py)
         assert self.featmgr.rvmodel_macros is not None, "rvmodel_macros must be set before assembly generation"
         shutil.copy(self.featmgr.rvmodel_macros, self.run_dir / "rvmodel_macros.h")
@@ -148,11 +130,7 @@ class AssemblyWriter:
         # This must come before equates so macros are available in the opsys #include
         rvmodel_include: list[str] = ['#include "rvmodel_macros.h"\n']
 
-        if self.pool.init_aplic_interrupts:
-            aplic_imsic_assembly = self.generate_aplic_imsic_assembly()
-            assembly_content = header_section + rvmodel_include + equates_section + aplic_imsic_assembly + runtime_sections + test_section
-        else:
-            assembly_content = header_section + rvmodel_include + equates_section + runtime_sections + test_section
+        assembly_content = header_section + rvmodel_include + equates_section + runtime_sections + test_section
 
         # apply find and replace to all code
         all_assembly = "".join(assembly_content)
@@ -172,6 +150,7 @@ class AssemblyWriter:
         - ``.section .code``
         - ``.section .code_super_0``
         - ``.section .code_machine_0``
+        - ``.section .code_user_0``
 
         This ensures includes are placed before all code sections.
 
@@ -179,27 +158,22 @@ class AssemblyWriter:
         with open(rasm, "r") as input_file:
             lines = input_file.readlines()
 
-        # find where to split tests, the first occurrence of any code section
+        # First ``.section .code`` (no ``_`` in the line) is required. ``.code_super_0`` /
+        # ``.code_machine_0`` / ``.code_user_0`` only win if they appear *before* that line, so we can stop
+        # scanning once ``.section .code`` is found.
         code_section_idx = None
-        code_super_0_idx = None
-        code_machine_0_idx = None
+        first_special_idx = None
         for i, line in enumerate(lines):
-            if ".section .code" in line and "_" not in line and code_section_idx is None:
+            if first_special_idx is None and any(f".section .code_{priv}_0" in line for priv in ("super", "machine", "user")):
+                first_special_idx = i
+            if ".section .code" in line and "_" not in line:
                 code_section_idx = i
-            if ".section .code_super_0" in line and code_super_0_idx is None:
-                code_super_0_idx = i
-            if ".section .code_machine_0" in line and code_machine_0_idx is None:
-                code_machine_0_idx = i
+                break
 
         if code_section_idx is None:
             raise ValueError(f"Couldn't find a .section .code section in input file, {rasm.name}.")
 
-        # Use the earliest (lowest line number) of the found code sections
-        test_section_start_idx = code_section_idx
-        if code_super_0_idx is not None and code_super_0_idx < test_section_start_idx:
-            test_section_start_idx = code_super_0_idx
-        if code_machine_0_idx is not None and code_machine_0_idx < test_section_start_idx:
-            test_section_start_idx = code_machine_0_idx
+        test_section_start_idx = first_special_idx if first_special_idx is not None and first_special_idx < code_section_idx else code_section_idx
 
         header_section = lines[:test_section_start_idx]
         test_section = lines[test_section_start_idx:]
@@ -417,6 +391,11 @@ class AssemblyWriter:
         if value is None and isinstance(raw_value, str) and access_type in ("write", "set", "clear"):
             return f"{self._csr_value_load(raw_value)} t2, {raw_value}\n" + self._emit_direct_csr("", csr_name, access_type)
 
+        # The direct fallback below only emits the CSR instruction on t2, so a known integer value
+        # (e.g. a write to an implementation CSR the csr_manager does not model) has to be loaded
+        # here first; otherwise the CSR gets whatever t2 happens to hold.
+        fallback_value_load = f"li t2, {value}\n" if value is not None and access_type in ("write", "set", "clear") else ""
+
         instr_helper = DtestInstructionHelper()
         if csr_config and access_type in ("read", "write", "set", "clear", "write_subfield", "read_subfield"):
             try:
@@ -431,8 +410,8 @@ class AssemblyWriter:
                 )
             except Exception as e:
                 log.warning(f"csr_manager.csr_access failed for {csr_name} {access_type}: {e}, falling back to direct")
-                return self._emit_direct_csr("", csr_name, access_type)
-        return self._emit_direct_csr("", csr_name, access_type)
+                return fallback_value_load + self._emit_direct_csr("", csr_name, access_type)
+        return fallback_value_load + self._emit_direct_csr("", csr_name, access_type)
 
     _ENABLE_EXT_RE = re.compile(r"^;#enable_ext\(([^)]+)\)")
     _DISABLE_EXT_RE = re.compile(r"^;#disable_ext\(([^)]+)\)")
@@ -469,15 +448,43 @@ class AssemblyWriter:
             return ""
         return f"li t2, {action_id}\nli x31, 0xf0001009\necall\n"
 
+    def _expand_pma_runtime_write(self, parsed_line: str) -> str:
+        """Expand ``;#pma_write(...)`` / ``;#pma_clear(...)`` inline: the entries are machine-mode state."""
+        if not (self.featmgr.wysiwyg or self.featmgr.priv_mode == RV.RiscvPrivileges.MACHINE):
+            raise ValueError(f"{parsed_line}: a PMA entry can only be written from machine mode, and this test runs in {self.featmgr.priv_mode.name.lower()} mode")
+        assert self.featmgr.pma_entries is not None
+        return runtime_write.expand(parsed_line, self.featmgr.pma_entries)
+
+    @staticmethod
+    def _active_rewrite_lines(lines: list[str], output: list[str]) -> Iterator[str]:
+        """Yield rewritable lines, copying ``;#parse_off`` spans through untouched."""
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if line == _PARSE_OFF:
+                try:
+                    parse_on = lines.index(_PARSE_ON, index + 1)
+                except ValueError:
+                    raise ValueError(";#parse_off has no matching ;#parse_on") from None
+                output.extend(lines[index : parse_on + 1])
+                index = parse_on + 1
+                continue
+            if line == _PARSE_ON:
+                raise ValueError(";#parse_on without ;#parse_off")
+            yield line
+            index += 1
+
     def find_and_replace_assembly(self, assembly_content: str) -> list[str]:
         """
         Handle overwritting text from input file to output assembly file. Currently handles:
 
         - replacing .section .code, with .section .code, "ax"
-        - ;#init_memory
+        - ;#init_memory / ;#init_memory.zero
         - ;#csr_rw
         - ;#enable_ext, ;#disable_ext
         - ;#test_passed, ;#test_failed
+        - ;#debug_block / ;#dret: the body is appended to the ``.debug_rom`` section as a labelled block
+          (see :meth:`DebugRom.block_open`); ;#dret / ;#test_failed() / ;#debug_arm() inside it expand to ROM code
 
 
         :param lines: List of lines from input file
@@ -487,24 +494,45 @@ class AssemblyWriter:
         section_code_found = False
 
         parsed_lines: list[str] = []
-        in_pma_hint = False
         trigger_config_idx = 0
         trigger_disable_idx = 0
         trigger_enable_idx = 0
         # Sized from the indices actually used by this test's trigger directives;
         # must match OpSys's trigger_saved_tdata1 allocation (same Pool data).
         num_trigger_shadow_slots = self.pool.trigger_shadow_slot_count()
-        for line in assembly_content.split("\n"):
-            # Filter out PMA hint directives - they are processed by parser and should not appear in output
-            # Handle multi-line directives
-            stripped = line.strip()
-            if stripped.startswith(";#pma_hint"):
-                in_pma_hint = True
+        # ;#debug_block() bodies go into the .debug_rom section (whose fixed part is the DebugRom runtime module,
+        # included earlier in the file); a body ends at the next .section line, the next block or the end of the file
+        debug_blocks = self.pool.get_parsed_debug_blocks()
+        debug_block_idx = 0
+        debug_block: Optional[str] = None  # name of the block being woven
+        debug_rom: Optional[DebugRom] = None  # the runtime module, looked up at the first block
+        for line in self._active_rewrite_lines(assembly_content.split("\n"), parsed_lines):
+            if debug_block is not None and debug_rom is not None:
+                stripped = line.strip()
+                if stripped.startswith(".section") or Parser.DEBUG_BLOCK_START_RE.match(stripped):
+                    parsed_lines.append(debug_rom.block_close(debug_block))
+                    debug_block = None
+                else:
+                    parsed_lines.extend(debug_rom.block_body_line(line, debug_block))
+                    continue
+            if Parser.DEBUG_BLOCK_START_RE.match(line.strip()):
+                module = self.runtime.modules.get("debug_rom")
+                if not isinstance(module, DebugRom):
+                    raise ValueError(";#debug_block() needs debug mode (cpu config features.debug)")
+                debug_rom = module
+                debug_block = debug_blocks[debug_block_idx].name
+                debug_block_idx += 1
+                parsed_lines.append(line)
+                parsed_lines.append(debug_rom.block_open(debug_block))
                 continue
-            if in_pma_hint:
-                # Continue skipping until we find the closing parenthesis
-                if ")" in stripped and not stripped.startswith("#"):
-                    in_pma_hint = False
+
+            j = 0
+            n = len(line)
+            while j < n and line[j] in " \t":
+                j += 1
+            # Ordinary assembly (relocs, instructions, comments) does not need rewriting.
+            if j >= n or (line[j] != ";" and ".section .code," not in line):
+                parsed_lines.append(line)
                 continue
 
             # replace .section .code, with .section .code, "ax" or "aw"
@@ -513,10 +541,12 @@ class AssemblyWriter:
                 line = '.section .code, "ax"' if not (self.featmgr.single_assembly_file and not self.featmgr.wysiwyg and len(self.featmgr.hooks) == 0) else '.section .code, "aw"'
 
             # replace ;#init_memory with .section .lin_name, "aw" or .section .lin_name, "ax"
+            # ;#init_memory.zero uses @nobits so the ELF keeps no file-backed zeros.
             if line.startswith(";#init_memory"):
                 lin_name_map = Parser.separate_lin_name_map(line)
                 maps: list[str] = lin_name_map[1]
                 found = False
+                bss = line.startswith(";#init_memory.zero")
                 # Extract the name after @ so we match exactly (e.g. code_mem42 not code_mem4).
                 # Use [^\s:]+ so names with dots (e.g. FADD.D_0_..._lin_aux) are captured fully.
                 init_mem_match = re.search(r"@([^\s:]+)", line)
@@ -524,14 +554,18 @@ class AssemblyWriter:
                 for lin_name in init_mem_sections:
                     if len(maps) == 0:
                         if target_lin_name is not None and lin_name == target_lin_name:
-                            section_lin_name = self.pool.resolve_canonical_lin_name(lin_name, "map_os")
+                            runtime = self.pool.runtime_map().name
+                            section_lin_name = self.pool.resolve_canonical_lin_name(lin_name, runtime)
                             permissions = "aw"
-                            if self.pool.parsed_page_mapping_exists(section_lin_name, "map_os") and self.pool.get_parsed_page_mapping(section_lin_name, "map_os").x:
+                            if self.pool.parsed_page_mapping_exists(section_lin_name, runtime) and self.pool.get_parsed_page_mapping(section_lin_name, runtime).x:
                                 permissions = "ax"
                             print_lin_name = section_lin_name
                             if section_lin_name.startswith("0x"):
                                 print_lin_name = self.prefix_hex_lin_name(section_lin_name)
-                            line = line + "\n" + f'.section .{print_lin_name}, "{permissions}"\n'
+                            type_attr = ", @nobits" if bss else ""
+                            line = line + "\n" + f'.section .{print_lin_name}, "{permissions}"{type_attr}\n'
+                            if bss:
+                                line += f"    .org {hex(self.pool.init_mem_zero_size(section_lin_name))}\n"
                             break
                     else:
                         for m in maps:
@@ -543,7 +577,10 @@ class AssemblyWriter:
                                 print_lin_name = lin_name
                                 if lin_name.startswith("0x"):
                                     print_lin_name = self.prefix_hex_lin_name(lin_name)
-                                line = line + "\n" + f'.section .{print_lin_name}, "{permissions}"\n'
+                                type_attr = ", @nobits" if bss else ""
+                                line = line + "\n" + f'.section .{print_lin_name}, "{permissions}"{type_attr}\n'
+                                if bss:
+                                    line += f"    .org {hex(self.pool.init_mem_zero_size(lin_name))}\n"
                                 found = True
                                 break
                             if found:
@@ -558,13 +595,13 @@ class AssemblyWriter:
 
                     # Build tdata1 and determine whether tdata2 is needed
                     if cfg.trigger_type == TriggerType.ICOUNT:
-                        tdata1_val = build_tdata1_icount(cfg.count, cfg.action, cfg.priv_mode, cfg.pending)
+                        tdata1_val = build_tdata1_icount(cfg.count, cfg.action, cfg.priv_mode, cfg.pending, xlen=self.featmgr.xlen)
                         needs_tdata2 = False
                     elif cfg.trigger_type == TriggerType.ITRIGGER:
-                        tdata1_val = build_tdata1_itrigger(cfg.action, cfg.priv_mode)
+                        tdata1_val = build_tdata1_itrigger(cfg.action, cfg.priv_mode, xlen=self.featmgr.xlen)
                         needs_tdata2 = True  # tdata2 = interrupt cause bitmask (cfg.addr)
                     elif cfg.trigger_type == TriggerType.ETRIGGER:
-                        tdata1_val = build_tdata1_etrigger(cfg.action, cfg.priv_mode)
+                        tdata1_val = build_tdata1_etrigger(cfg.action, cfg.priv_mode, xlen=self.featmgr.xlen)
                         needs_tdata2 = True  # tdata2 = exception cause bitmask (cfg.addr)
                     else:
                         tdata1_val = build_tdata1_mcontrol6(
@@ -574,6 +611,7 @@ class AssemblyWriter:
                             cfg.chain,
                             cfg.match,
                             cfg.priv_mode,
+                            xlen=self.featmgr.xlen,
                         )
                         needs_tdata2 = True
 
@@ -590,8 +628,7 @@ class AssemblyWriter:
                     # the path actually taken at runtime. Materialize tdata1_val in t2 for the
                     # shadow store; the tdata1 write below reloads it via _expand_csr_rw.
                     if cfg.index < num_trigger_shadow_slots:
-                        code += f"li t2, 0x{tdata1_val:x}\n"
-                        code += f"li x31, trigger_saved_tdata1+{cfg.index * 8}\nsd t2, 0(x31)\n"
+                        code += self.runtime.modules["macros"].trigger_shadow_store(cfg.index, tdata1_val)
                     code += self._expand_csr_rw(f";#csr_rw(tdata1, write, force_machine=true, value=0x{tdata1_val:x})")
                     line = line + "\n" + code
                 trigger_config_idx += 1
@@ -624,19 +661,20 @@ class AssemblyWriter:
                     tdata1_acc = csr_acc.get("tdata1", {}).get("write_force_machine")
                     tselect_acc = csr_acc.get("tselect", {}).get("write_force_machine")
                     if tdata1_acc and tselect_acc:
-                        flag_name = "machine_csr_jump_table_flags"
                         sys_call = "0xf0001005"
+                        flag_name = "machine_csr_jump_table_flags"
+                        macros_mod = cast("Macros", self.runtime.modules.get("macros"))
                         code = f"# ;#trigger_enable(index={cfg.index})\n"
                         # tselect = index
-                        code += f"li t2, {cfg.index}\nli x31, {flag_name}\nli t0, {tselect_acc.csr_id}\nsd t0, 0(x31)\nli x31, {sys_call}\necall\n"
+                        code += macros_mod.csr_ecall_stub(tselect_acc.csr_id, sys_call, flag_name, value_insn=f"li t2, {cfg.index}") + "\n"
                         if cfg.index < num_trigger_shadow_slots:
                             # Re-arm tdata1 with the value ;#trigger_config last stored in the
                             # shadow at runtime. This restores whichever config executed on the
                             # path actually taken, even when this enable is a join point reached
                             # from multiple configs (of possibly different trigger types) via
                             # branches -- a case that cannot be resolved at generation time.
-                            code += f"li x31, trigger_saved_tdata1+{cfg.index * 8}\nld t2, 0(x31)\n"
-                            code += f"li x31, {flag_name}\n" f"li t0, {tdata1_acc.csr_id}\nsd t0, 0(x31)\n" f"li x31, {sys_call}\necall\n"
+                            shadow = macros_mod.variable_manager.get_variable("trigger_saved_tdata1")
+                            code += macros_mod.csr_ecall_stub(tdata1_acc.csr_id, sys_call, flag_name, value_insn=shadow.load("t2", index=cfg.index)) + "\n"
                             line = line + "\n" + code
                         else:
                             raise RuntimeError(f"Trigger index {cfg.index} is out of range and was undetected")
@@ -648,6 +686,10 @@ class AssemblyWriter:
             # replace ;#enable_ext / ;#disable_ext with M-mode syscall (or inline in wysiwyg)
             if parsed_line.startswith(";#enable_ext(") or parsed_line.startswith(";#disable_ext("):
                 line = line + "\n" + self._expand_extension_control(parsed_line)
+
+            # replace ;#pma_write / ;#pma_clear with the core's run-time entry write
+            if parsed_line.startswith(";#pma_write(") or parsed_line.startswith(";#pma_clear("):
+                line = line + "\n" + self._expand_pma_runtime_write(parsed_line)
 
             # replace ;#csr_rw with csrr/csrw instructions or system call to jump table
             if parsed_line.startswith(";#csr_rw"):
@@ -671,17 +713,7 @@ class AssemblyWriter:
                     # Generate code to store VA, level, and g_level into pte_access_flags, then ecall
                     g_level_value = g_level if g_level is not None else -1
                     napot_bytes = int(napot_offset) * 0x1000 if napot_offset is not None else 0
-                    code_to_replace = "li x31, pte_access_flags\n"
-                    code_to_replace += f"li t0, {lin_name}\n"
-                    code_to_replace += "sd t0, 0(x31)\n"  # [0] = VA
-                    code_to_replace += f"li t0, {level}\n"
-                    code_to_replace += "sd t0, 8(x31)\n"  # [1] = level
-                    code_to_replace += f"li t0, {g_level_value}\n"
-                    code_to_replace += "sd t0, 16(x31)\n"  # [2] = g_level (-1 = no g-stage)
-                    code_to_replace += f"li t0, {napot_bytes}\n"
-                    code_to_replace += "sd t0, 24(x31)\n"  # [3] = Svnapot sub-page byte offset
-                    code_to_replace += "li x31, 0xf0001007\n"
-                    code_to_replace += "ecall\n"
+                    code_to_replace = self.runtime.modules["macros"].pte_walk_ecall_stub(lin_name, level, g_level_value, napot_bytes, "0xf0001007")
 
                     line = line + "\n" + code_to_replace
 
@@ -700,17 +732,7 @@ class AssemblyWriter:
                     # t2 should already contain the value to write before the ecall
                     g_level_value = g_level if g_level is not None else -1
                     napot_bytes = int(napot_offset) * 0x1000 if napot_offset is not None else 0
-                    code_to_replace = "li x31, pte_access_flags\n"
-                    code_to_replace += f"li t0, {lin_name}\n"
-                    code_to_replace += "sd t0, 0(x31)\n"  # [0] = VA
-                    code_to_replace += f"li t0, {level}\n"
-                    code_to_replace += "sd t0, 8(x31)\n"  # [1] = level
-                    code_to_replace += f"li t0, {g_level_value}\n"
-                    code_to_replace += "sd t0, 16(x31)\n"  # [2] = g_level (-1 = no g-stage)
-                    code_to_replace += f"li t0, {napot_bytes}\n"
-                    code_to_replace += "sd t0, 24(x31)\n"  # [3] = Svnapot sub-page byte offset
-                    code_to_replace += "li x31, 0xf0001008\n"
-                    code_to_replace += "ecall\n"
+                    code_to_replace = self.runtime.modules["macros"].pte_walk_ecall_stub(lin_name, level, g_level_value, napot_bytes, "0xf0001008")
 
                     line = line + "\n" + code_to_replace
 
@@ -726,6 +748,9 @@ class AssemblyWriter:
                 line = line + "\n\t" + "\n\t".join(replaced_lines)
 
             parsed_lines.append(line)
+
+        if debug_block is not None and debug_rom is not None:
+            parsed_lines.append(debug_rom.block_close(debug_block))
 
         return parsed_lines
 
@@ -763,436 +788,7 @@ class AssemblyWriter:
                     f.write(runtime_assembly + "\n")
                 runtime_sections.append(f'#include "{include_file.name}"\n')
 
-        # Debug ROM section: ;#discrete_debug_test() body + DRET epilogue
-        debug_rom_section = self._generate_debug_rom_section()
-        if debug_rom_section:
-            runtime_sections.append(debug_rom_section)
-
         return generated_sections + runtime_sections
-
-    # Assembly emitted when user writes ;#dret in ;#discrete_debug_test() body (restore DPC, return from debug mode)
-    _DEBUG_ROM_DRET_ASM = """
-    # ;#dret: restore DPC from dscratch0 and return from debug mode
-    csrr t0, dscratch0
-    csrw dpc, t0
-    dret
-"""
-
-    def _generate_debug_rom_section(self) -> str:
-        """
-        Generate .debug_rom section when debug_mode is enabled and ;#discrete_debug_test() is present.
-        DCSR is only writable in debug mode: ISS (e.g. whisper_config.json) should reset DCSR to M-mode;
-        the prologue here sets DCSR.prv to test_priv so the debug test runs in the same mode as the main test.
-        Contains prologue (set DCSR.prv) + user body. The user exits debug mode via the ;#dret directive,
-        which expands to restore DPC from dscratch0 and dret (multiple code paths supported).
-        """
-        if not self.featmgr.debug_mode:
-            return ""
-        body_lines = self.pool.get_parsed_discrete_debug_test()
-        if body_lines is None:
-            return ""
-        # DCSR.prv (bits 1:0): 0=U, 1=S, 3=M. Set to test privilege so debug test runs in same mode as main test.
-        if self.featmgr.priv_mode == RV.RiscvPrivileges.MACHINE:
-            prv_val = 3
-        elif self.featmgr.priv_mode == RV.RiscvPrivileges.SUPER:
-            prv_val = 1
-        else:
-            prv_val = 0
-        prologue = f"""
-    # Prologue: set DCSR.prv to test_priv (DCSR only writable in debug mode)
-    csrr t0, dcsr
-    li t1, 0xfffffffffffffffc
-    and t0, t0, t1
-    addi t0, t0, {prv_val}
-    csrw dcsr, t0
-"""
-        # Expand ;#dret directive to restore DPC + dret; no automatic epilogue so user can have multiple exit paths
-        dret_asm = self._DEBUG_ROM_DRET_ASM.strip()
-        body_parts: list[str] = []
-        for line in body_lines:
-            if line.strip() == ";#dret":
-                body_parts.append(dret_asm)
-            else:
-                body_parts.append(line)
-        body = "\n".join(body_parts) if body_parts else "    nop"
-        return f"""
-.section .debug_rom, "ax"
-.globl discrete_debug_test_entry
-discrete_debug_test_entry:
-{prologue}
-{body}
-"""
-
-    def generate_aplic_imsic_assembly(self) -> list[str]:
-        """
-        Generate APLIC/IMSIC related constants
-        """
-        ret: list[str] = []
-        aplic_assembly_inc_content: str = ""
-        if self.featmgr.io_maplic_addr is not None:
-            aplic_assembly_inc_content += f".equ MAPLIC_MMR_BASE_ADDR, {hex(self.featmgr.io_maplic_addr)}\n"
-        if self.featmgr.io_saplic_addr is not None:
-            aplic_assembly_inc_content += f".equ SAPLIC_MMR_BASE_ADDR, {hex(self.featmgr.io_saplic_addr)}\n"
-        if self.featmgr.io_imsic_mfile_addr is not None:
-            aplic_assembly_inc_content += f".equ IMSIC_MFILE_BASE_ADDR, {hex(self.featmgr.io_imsic_mfile_addr)}\n"
-        if self.featmgr.io_imsic_mfile_stride is not None:
-            aplic_assembly_inc_content += f".equ IMSIC_MFILE_STRIDE, {hex(self.featmgr.io_imsic_mfile_stride)}\n"
-        if self.featmgr.io_imsic_sfile_addr is not None:
-            aplic_assembly_inc_content += f".equ IMSIC_SFILE_BASE_ADDR, {hex(self.featmgr.io_imsic_sfile_addr)}\n"
-        if self.featmgr.io_imsic_sfile_stride is not None:
-            aplic_assembly_inc_content += f".equ IMSIC_SFILE_STRIDE, {hex(self.featmgr.io_imsic_sfile_stride)}\n"
-
-        if aplic_assembly_inc_content:
-            aplic_assembly_inc = f"{self.testname}_aplic_imsic.inc"
-            aplic_assembly_path = self.run_dir / aplic_assembly_inc
-            aplic_assembly_inc_content += """
-
-.section .runtime, "ax"
-.option norvc
-
-.balign 16
-
-# __set_maplic_eidelivery(interrrupt_delivery)
-# interrupt_delivery == 0 => interrupt delivery is disabled
-# interrupt_delivery == 1 => interrupt delivery is enabled
-# The argument is not checked for correctness and any other
-# value may have an undetermined effect
-#
-.globl __set_maplic_eidelivery
-__set_maplic_eidelivery:
-    li t0, 0x70
-    csrw miselect, t0
-    csrw mireg, a0
-    ret
-
-# __set_saplic_eidelivery(interrrupt_delivery)
-# interrupt_delivery == 0 => interrupt delivery is disabled
-# interrupt_delivery == 1 => interrupt delivery is enabled
-# The argument is not checked for correctness and any other
-# value may have an undetermined effect
-#
-.globl __set_saplic_eidelivery
-__set_saplic_eidelivery:
-    li t0, 0x70
-    csrw siselect, t0
-    csrw sireg, a0
-    ret
-
-# __set_maplic_eithreshold(interrrupt_threshold)
-#
-.globl __set_maplic_eithreshold
-__set_maplic_eithreshold:
-    li t0, 0x72
-    csrw miselect, t0
-    csrw mireg, a0
-    ret
-
-# __set_saplic_eithreshold(interrrupt_threshold)
-#
-.globl __set_saplic_eithreshold
-__set_saplic_eithreshold:
-    li t0, 0x72
-    csrw siselect, t0
-    csrw sireg, a0
-    ret
-
-# __set_maplic_eie(intr_num, intr_val)
-# Set the interrupt intr_num to intr_val (0 or 1),
-# where 0 indicates that interrupt is disabled
-# and 1 enabled. Any other value may have an
-# undetermined effect
-#
-.globl __set_maplic_eie
-__set_maplic_eie:
-    li t0, 64
-    divw t0, a0, t0
-    addiw t0, t0, 96
-    slliw t0, t0, 1
-    csrw miselect, t0
-    csrr t1, mireg
-    sllw a1, a1, a0
-    bset t0, x0, a0
-    andn t0, t1, t0
-    or a1, a1, t0
-    csrw mireg, a1
-    ret
-
-# __set_saplic_eie(intr_num, intr_val)
-# Set the interrupt intr_num to intr_val (0 or 1),
-# where 0 indicates that interrupt is disabled
-# and 1 enabled. Any other value may have an
-# undetermined effect
-#
-.globl __set_saplic_eie
-__set_saplic_eie:
-    li t0, 64
-    divw t0, a0, t0
-    addiw t0, t0, 96
-    slliw t0, t0, 1
-    csrw siselect, t0
-    csrr t1, sireg
-    sllw a1, a1, a0
-    bset t0, x0, a0
-    andn t0, t1, t0
-    or a1, a1, t0
-    csrw sireg, a1
-    ret
-
-
-# __set_maplic_eip(intr_num, intr_val)
-# Set the interrupt intr_num to intr_val (0 or 1),
-# where 0 indicates that interrupt is disabled
-# and 1 enabled. Any other value may have an
-# undetermined effect
-#
-.globl __set_maplic_eip
-__set_maplic_eip:
-    li t0, 64
-    divw t0, a0, t0
-    addiw t0, t0, 64
-    slliw t0, t0, 1
-    csrw miselect, t0
-    csrr t1, mireg
-    sllw a1, a1, a0
-    bset t0, x0, a0
-    andn t0, t1, t0
-    or a1, a1, t0
-    csrw mireg, a1
-    ret
-
-# __set_saplic_eip(intr_num, intr_val)
-# Set the interrupt intr_num to intr_val (0 or 1),
-# where 0 indicates that interrupt is disabled
-# and 1 enabled. Any other value may have an
-# undetermined effect
-#
-.globl __set_saplic_eip
-__set_saplic_eip:
-    li t0, 64
-    divw t0, a0, t0
-    addiw t0, t0, 64
-    slliw t0, t0, 1
-    csrw siselect, t0
-    csrr t1, sireg
-    sllw a1, a1, a0
-    bset t0, x0, a0
-    andn t0, t1, t0
-    or a1, a1, t0
-    csrw sireg, a1
-    ret
-
-# __set_maplic_domaincfg_ie(val)
-# Set the IE bit in domaincfg. Valid values
-# are 0 or 1.
-.globl __set_maplic_domaincfg_ie
-__set_maplic_domaincfg_ie:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0
-    lw t1, 0(t0)
-    bclri t1, t1, 8
-    slli a1, a1, 8
-    or t1, t1, a1
-    sw t1, 0(t0)
-    ret
-
-# __set_saplic_domaincfg_ie(val)
-# Set the IE bit in domaincfg. Valid values
-# are 0 or 1.
-.globl __set_saplic_domaincfg_ie
-__set_saplic_domaincfg_ie:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0
-    lw t1, 0(t0)
-    bclri t1, t1, 8
-    slli a1, a1, 8
-    or t1, t1, a1
-    sw t1, 0(t0)
-    ret
-
-# __set_maplic_domaincfg_dm(val)
-# Set the DM bit in domaincfg. Valid values
-# are 0 or 1.
-.globl __set_maplic_domaincfg_dm
-__set_maplic_domaincfg_dm:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0
-    lw t1, 0(t0)
-    bclri t1, t1, 2
-    slli a0, a0, 2
-    or t1, t1, a0
-    sw t1, 0(t0)
-    ret
-
-# __set_saplic_domaincfg_dm(val)
-# Set the DM bit in domaincfg. Valid values
-# are 0 or 1.
-.globl __set_saplic_domaincfg_dm
-__set_saplic_domaincfg_dm:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0
-    lw t1, 0(t0)
-    bclri t1, t1, 2
-    slli a0, a0, 2
-    or t1, t1, a0
-    sw t1, 0(t0)
-    ret
-
-# __set_maplic_sourcecfg_sm(source, val)
-# Set the SM field in sourcecfg to the given
-# value. It's a 3 bit field and no checks are
-# made for larger or reserved values.
-.globl __set_maplic_sourcecfg_sm
-__set_maplic_sourcecfg_sm:
-    la t0, MAPLIC_MMR_BASE_ADDR
-    slli a0, a0, 2
-    add t0, a0, a0
-    sw a1, 0(t0)
-    ret
-
-# __set_saplic_sourcecfg_sm(source, val)
-# Set the SM field in sourcecfg to the given
-# value. It's a 3 bit field and no checks are
-# made for larger or reserved values.
-.globl __set_saplic_sourcecfg_sm
-__set_saplic_sourcecfg_sm:
-    la t0, SAPLIC_MMR_BASE_ADDR
-    slli a0, a0, 2
-    add t0, a0, a0
-    sw a1, 0(t0)
-    ret
-
-# __set_maplic_sourcecfg_childindex(source, val)
-.globl __set_maplic_sourcecfg_childindex
-__set_maplic_sourcecfg_childindex:
-    la t0, MAPLIC_MMR_BASE_ADDR
-    slli a0, a0, 2
-    add t0, a0, a0
-    bset a1, a1, 10 # set deleg
-    sw a1, 0(t0)
-    ret
-
-# __set_saplic_sourcecfg_childindex(source, val)
-.globl __set_saplic_sourcecfg_childindex
-__set_saplic_sourcecfg_childindex:
-    la t0, SAPLIC_MMR_BASE_ADDR
-    slli a0, a0, 2
-    add t0, a0, a0
-    bset a1, a1, 10 # set deleg
-    sw a1, 0(t0)
-    ret
-
-# __set_maplic_target_hartindex(target, val)
-.globl __set_maplic_target_hartindex
-__set_maplic_target_hartindex:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    slli a1, a1, 18
-    slli t0, t0, 46
-    srli t0, t0, 46
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_saplic_target_hartindex(target, val)
-.globl __set_saplic_sourcecfg_hartindex
-__set_saplic_target_hartindex:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    slli a1, a1, 18
-    slli t0, t0, 46
-    srli t0, t0, 46
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_maplic_target_intpri(target, val)
-.globl __set_maplic_target_intpri
-__set_maplic_target_intpri:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    andi t0, t0, -256
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_saplic_target_intpri(target, val)
-.globl __set_saplic_sourcecfg_intpri
-__set_saplic_target_intpri:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    andi t0, t0, -256
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_maplic_target_guestindex(target, val)
-.globl __set_maplic_target_guestindex
-__set_maplic_target_guestindex:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    li t1, 0xfffc0fff
-    and t0, t0, t1
-    slli a1, a1, 12
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_saplic_target_guestindex(target, val)
-.globl __set_saplic_sourcecfg_guestindex
-__set_saplic_target_guestindex:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    li t1, 0xfffc0fff
-    and t0, t0, t1
-    slli a1, a1, 12
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_maplic_target_eiid(target, val)
-.globl __set_maplic_target_eiid
-__set_maplic_target_eiid:
-    la t0, MAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    andi t0, t0, -2048
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_saplic_target_eiid(target, val)
-.globl __set_saplic_sourcecfg_eiid
-__set_saplic_target_eiid:
-    la t0, SAPLIC_MMR_BASE_ADDR + 0x3000
-    sh2add a0, a0, t0
-    lw t0, 0(a0)
-    andi t0, t0, -2048
-    or t0, t0, a1
-    sw t0, 0(a0)
-    ret
-
-# __set_aplic_isr(target, isr)
-# Loads the table base via an .os_data pointer (registered by the M-mode trap
-# handler) instead of ``la``, which can't reach .data across the >2GiB gap
-# in high-VA paged layouts. PA equate because this runs in M-mode setup.
-.globl __set_aplic_isr
-__set_aplic_isr:
-    li t0, trap_handler_m__aplic_isr_table_ptr_pa
-    ld t0, 0(t0)
-    slli a0, a0, 3
-    add a0, a0, t0
-    sw a1, 0(a0)
-    ret
-
-            """
-            with open(aplic_assembly_path, "w") as f:
-                f.write(aplic_assembly_inc_content)
-            f.close()
-            ret.append(f'.include "{aplic_assembly_inc}"\n')
-
-        return ret
 
     def generate_equates_section(self) -> list[str]:
         """
@@ -1224,8 +820,8 @@ __set_aplic_isr:
         with open(linker_script, "w") as linker_file:
             linker_file.write('OUTPUT_ARCH("riscv")\nENTRY(_start)\n')
 
-            # Build section list with resolved names, VMAs, and LMAs
-            sections: list[tuple[str, int, int]] = []
+            # Build section list with resolved names, VMAs, LMAs, and BSS size (None when file-backed).
+            sections: list[tuple[str, int, int, Optional[int]]] = []
             for section_name, section_info in self.pool.get_sections().items():
                 vma = section_info.vma
                 lma = section_info.lma
@@ -1239,22 +835,29 @@ __set_aplic_isr:
                 if lma & (1 << 55):
                     lma = lma & ~(1 << 55)
                 log.debug(f"{section_name} -> vma=0x{vma:016x}, lma=0x{lma:016x}")
-                sections.append((print_section_name, vma, lma))
+                bss_size = self.pool.init_mem_zero_size(section_name) if section_info.bss else None
+                sections.append((print_section_name, vma, lma, bss_size))
 
-            # Group contiguous sections into the same segment.  Two adjacent
-            # sections are contiguous when *both* their VMAs and LMAs are
-            # exactly one page (4 KB) apart, so the linker can pack them into
-            # a single LOAD segment without file-offset gaps.
+            # Group contiguous file-backed sections into the same segment.
+            # Two adjacent sections are contiguous when *both* their VMAs and
+            # LMAs are exactly one page (4 KB) apart, so the linker can pack
+            # them into a single LOAD segment without file-offset gaps.
+            # BSS (NOLOAD) sections never share a segment with a file-backed
+            # neighbour, so p_filesz stays 0.
             PAGE_SIZE = 0x1000
+            has_link_objs = self.featmgr.uses_link_sections()
+            isolated_sections = {"link_text", "link_rodata", "link_data"} if has_link_objs else set()
             seg_indices: list[int] = []
             seg_id = 0
-            for i, (_, vma, lma) in enumerate(sections):
+            for i, (sec_name, vma, lma, bss) in enumerate(sections):
                 if i == 0:
                     seg_indices.append(seg_id)
                 else:
+                    prev_name = sections[i - 1][0]
                     prev_vma = sections[i - 1][1]
                     prev_lma = sections[i - 1][2]
-                    if vma - prev_vma == PAGE_SIZE and lma - prev_lma == PAGE_SIZE:
+                    prev_bss = sections[i - 1][3]
+                    if sec_name not in isolated_sections and prev_name not in isolated_sections and bss is None and prev_bss is None and vma - prev_vma == PAGE_SIZE and lma - prev_lma == PAGE_SIZE:
                         # Contiguous with previous section — same segment
                         seg_indices.append(seg_id)
                     else:
@@ -1275,18 +878,73 @@ __set_aplic_isr:
             # VMA bump ld applies for the section's sh_addralign (raised by
             # .align/.balign/.p2align inside the section) while preserving the
             # intended (lma - vma) delta. A literal AT(lma) would stay pinned
-            # and produce a VMA/LMA skew.
+            # and produce a VMA/LMA skew. BSS sections use (NOLOAD) so the
+            # loader zeros them from metadata rather than file contents; the
+            # assembly sizes them to their random_addr with a section-relative .org.
+            test_obj = str(linker_script.with_suffix(".o"))
+            has_test_data_section = any(name == "data" for name, *_ in sections)
+            link_text_bytes = self.featmgr.allocated_code_pages.link_text * PAGE_SIZE
+            link_rodata_bytes = self.featmgr.allocated_data_pages.link_rodata * PAGE_SIZE
+            link_data_bytes = self.featmgr.allocated_data_pages.link_data * PAGE_SIZE
             linker_file.write("SECTIONS\n{\n")
-            for i, (print_section_name, vma, lma) in enumerate(sections):
+            for i, (print_section_name, vma, lma, bss) in enumerate(sections):
+                if has_link_objs and print_section_name == "link_text":
+                    linker_file.write(
+                        f"\t. = {hex(vma)};\n"
+                        f"\t.link_text : AT({hex(lma)} + ADDR(.link_text) - {hex(vma)}) {{\n"
+                        f"\t\t*(.text .text.* .gnu.linkonce.t.*)\n"
+                        f"\t}} :seg{seg_indices[i]}\n"
+                        f'\tASSERT(SIZEOF(.link_text) <= {hex(link_text_bytes)}, ".link_text exceeded allocated pages")\n\n'
+                    )
+                    continue
+                if has_link_objs and print_section_name == "link_rodata":
+                    linker_file.write(
+                        f"\t. = {hex(vma)};\n"
+                        f"\t.link_rodata : AT({hex(lma)} + ADDR(.link_rodata) - {hex(vma)}) {{\n"
+                        f"\t\t*(.rodata .rodata.* .srodata .srodata.* .gnu.linkonce.r.*)\n"
+                        f"\t}} :seg{seg_indices[i]}\n"
+                        f'\tASSERT(SIZEOF(.link_rodata) <= {hex(link_rodata_bytes)}, ".link_rodata exceeded allocated pages")\n\n'
+                    )
+                    continue
+                if has_link_objs and print_section_name == "link_data":
+                    data_rule = f'EXCLUDE_FILE("{test_obj}") .data' if has_test_data_section else ".data"
+                    linker_file.write(
+                        f"\t. = {hex(vma)};\n"
+                        f"\t.link_data : AT({hex(lma)} + ADDR(.link_data) - {hex(vma)}) {{\n"
+                        f"\t\tKEEP(*(.preinit_array .preinit_array.*))\n"
+                        f"\t\t__init_array_start = .;\n"
+                        f"\t\tKEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))\n"
+                        f"\t\tKEEP(*(.init_array .ctors))\n"
+                        f"\t\t__init_array_end = .;\n"
+                        f"\t\t. = ALIGN(8);\n"
+                        f"\t\t__eh_frame_start = .;\n"
+                        f"\t\tKEEP(*(.eh_frame))\n"
+                        f"\t\tLONG(0);\n"
+                        f"\t\t*(.gcc_except_table .gcc_except_table.*)\n"
+                        f"\t\t. = ALIGN(8);\n"
+                        f"\t\t*({data_rule} .data.* .sdata .sdata.* .sdata2 .sdata2.* .tdata .tdata.* .jcr .tm_clone_table .gnu.linkonce.d.*)\n"
+                        f"\t\t*(.got .got.plt .igot.plt)\n"
+                        f"\t\t. = ALIGN(8);\n"
+                        f"\t\t*(.bss .bss.* .sbss .sbss.* .sbss2 .sbss2.* .tbss .tbss.* .gnu.linkonce.b.* COMMON)\n"
+                        f"\t\t. = ALIGN(8);\n"
+                        f"\t}} :seg{seg_indices[i]}\n"
+                        f'\tASSERT(SIZEOF(.link_data) <= {hex(link_data_bytes)}, ".link_data exceeded allocated pages")\n\n'
+                    )
+                    continue
+                noload = " (NOLOAD)" if bss is not None else ""
+                input_spec = f'"{test_obj}"(.data)' if (has_link_objs and print_section_name == "data") else f"*(.{print_section_name})"
                 linker_file.write(
-                    "\t. = {vma};\n\t .{name} : AT({lma} + ADDR(.{name}) - {vma}) {{ *(."
-                    "{name}) }} :seg{sid}\n\n".format(
+                    "\t. = {vma};\n\t .{name}{noload} : AT({lma} + ADDR(.{name}) - {vma}) {{ {input_spec} }} :seg{sid}\n\n".format(
                         vma=hex(vma),
                         name=print_section_name,
+                        noload=noload,
                         lma=hex(lma),
+                        input_spec=input_spec,
                         sid=seg_indices[i],
                     )
                 )
+            if has_link_objs:
+                linker_file.write("\t/DISCARD/ : { *(.comment) *(.note .note.*) *(.fini_array .fini_array.* .dtors .dtors.*) *(.eh_frame_hdr) *(.riscv.attributes) }\n")
             linker_file.write("}")
 
     # helper functions:
@@ -1444,21 +1102,10 @@ __set_aplic_isr:
                     self._page_by_name_and_map[(page_lin_name, source[0])] = page
         return self._page_by_name_and_map.get((lin_name, map_names[0]))
 
-    def _get_page_mapping_for_addr_name(self, addr_name: str) -> ParsedPageMapping | None:
-        """Return a ParsedPageMapping for this equate name if it is a lin_name or phys_name."""
-        if self.pool.parsed_page_mapping_with_lin_name_exists(addr_name):
-            map_names = self.pool.get_parsed_page_mapping_with_lin_name(addr_name)
-            if map_names:
-                return self.pool.get_parsed_page_mapping(addr_name, map_names[0])
-        for ppm in self.pool.get_parsed_page_mappings().values():
-            if ppm.phys_name == addr_name:
-                return ppm
-        return None
-
     def _format_page_mapping_comment(self, ppm: ParsedPageMapping) -> str:
         """Format ParsedPageMapping attributes as a ;#page_mapping(...) comment line."""
         pagesize_str = str(ppm.pagesizes) if ppm.pagesizes else "['4kb']"
-        page_maps_str = str(ppm.page_maps) if ppm.page_maps else "['map_os']"
+        page_maps_str = str(ppm.page_maps) if ppm.page_maps else str([self.pool.runtime_map().name])
         return (
             f"# ;#page_mapping(lin_name={ppm.lin_name}, phys_name={ppm.phys_name}, "
             f"pagesize={pagesize_str}, x={int(ppm.x)}, v={int(ppm.v)}, r={int(ppm.r)}, w={int(ppm.w)}, "
@@ -1467,18 +1114,75 @@ __set_aplic_isr:
         )
 
     def _generate_page_map_satp_equates(self) -> list[str]:
-        """Emit {map_name}_satp equates for Voyager map-switch sequences (mode + PPN, ASID=0)."""
+        """Root-CSR equates for map-switch sequences (mode + PPN, ASID/VMID=0).
+
+        A first-stage map gets ``{map}_satp``, or ``{map}_vsatp`` (0 under a bare VS stage) and ``{map}_hgatp`` (its bound
+        G map's hgatp, 0 under a bare G-stage) when virtualized; a G map gets ``{map}_hgatp``; the HS mirror gets ``map_hs_satp``.
+        """
+        virtualized = self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED
         equates: list[str] = []
-        for map_inst in self.pool.get_page_maps().values():
+
+        def atp(map_inst: Optional[PageMapInfo], id_bits: int) -> Optional[int]:
             # sptbr defaults to 0 until page-table build assigns a root frame.
-            if map_inst.paging_mode == RV.RiscvPagingModes.DISABLE or map_inst.sptbr == 0:
-                continue
-            satp_val = (map_inst.sptbr >> 12) | RV.RiscvPagingModes.enum_to_mode_val(map_inst.paging_mode)
-            name = f"{map_inst.name}_satp"
-            equates.append(f".equ {name:35}, 0x{satp_val:016x}")
+            if map_inst is None or map_inst.paging_mode == RV.RiscvPagingModes.DISABLE or map_inst.sptbr == 0:
+                return None
+            return atp_value(map_inst.sptbr, map_inst.paging_mode, 0, id_bits)
+
+        for map_inst in self.pool.get_page_maps().values():
+            if map_inst.stage is MapStage.FIRST and virtualized:
+                vsatp = atp(map_inst, ASID_BITS)
+                hgatp = atp(self.pool.gstage_of(map_inst.name), VMID_BITS)
+                entries = [(f"{map_inst.name}_vsatp", vsatp or 0), (f"{map_inst.name}_hgatp", hgatp or 0)]
+            else:
+                val = atp(map_inst, VMID_BITS if map_inst.stage is MapStage.G else ASID_BITS)
+                if val is None:
+                    continue
+                entries = [(f"{map_inst.name}_{'hgatp' if map_inst.stage is MapStage.G else 'satp'}", val)]
+            equates.extend(f".equ {name:35}, 0x{val:016x}" for name, val in entries)
         if equates:
-            return ["\n# Page map SATP values (mode + PPN; ASID preserved by map-switch code):"] + equates
+            return ["\n# Page map root CSR values (mode + PPN; ASID/VMID preserved by map-switch code):"] + equates
         return []
+
+    @staticmethod
+    def _rv32_xlen_shims() -> str:
+        """Runtime code uses ld/sd and .d atomics for XLEN-wide accesses; shadow them with word forms on RV32."""
+        shims = {"ld": "lw", "sd": "sw"}
+        for op in ("lr", "sc", "amoswap", "amoadd", "amoand", "amoor", "amoxor", "amomax", "amomaxu", "amomin", "amominu"):
+            for order in ("", ".aq", ".rl", ".aqrl"):
+                shims[f"{op}.d{order}"] = f"{op}.w{order}"
+        return "\n".join(f".macro {name} args:vararg\n    {word} \\args\n.endm" for name, word in shims.items())
+
+    def _generate_section_address_equates(self) -> list[str]:
+        """``{section}_pa`` (HPA) for every named section, plus ``{section}_gpa`` for a mapped section in a virtualized test.
+
+        ``_pa`` is used by M-mode runtime code that accesses data with MPRV=0 (bare physical addresses).
+        Always generated (even when VMA == LMA) so runtime equates can reference them unconditionally.
+        Skip hex-addressed sections (0x...) and internal pagetable sections (__pagetable_*) since
+        they are not referenced by name from runtime code.
+        """
+        equates = ["\n# Physical address equates for sections:"]
+        for section_name, section_info in self.pool.get_sections().items():
+            if section_name.startswith("0x") or section_name.startswith("__"):
+                continue
+            pa_equate_name = f"{section_name}_pa"
+            equates.append(f".equ {pa_equate_name:35}, 0x{section_info.lma:016x}")
+            if section_info.gpa is not None:
+                gpa_equate_name = f"{section_name}_gpa"
+                equates.append(f".equ {gpa_equate_name:35}, 0x{section_info.gpa:016x}")
+        return equates
+
+    def _generate_mmr_equates(self) -> list[str]:
+        """Emit MMR_<name> equates as absolute addresses (trace_cfg/mmr_base + cpuconfig mmrs offset)."""
+        cpu_config = self.featmgr.cpu_config
+        addresses = cpu_config.mmr_addresses()
+        if not addresses:
+            return []
+        base_range = cpu_config.mmr_base_range()
+        assert base_range is not None  # Type narrowing: addresses is non-empty only with a base range
+        equates = [f"\n# MMRs ({base_range.name} base 0x{base_range.start:016x} + cpuconfig mmrs offset):"]
+        for name, addr in addresses.items():
+            equates.append(f".equ {cpu_config.mmr_equate(name):35}, 0x{addr:016x}")
+        return equates
 
     def _generate_equates_assembly(self) -> list[str]:
         """
@@ -1508,7 +1212,7 @@ __set_aplic_isr:
         for data_name, data in data.items():
             equates_assembly.append(f".equ {data_name:35}, 0x{data:016x}")
 
-        # Debug ROM address (when debug_mode and debug_rom_address set)
+        # Debug ROM address and vectors (when debug_mode and debug_rom_address set)
         if self.featmgr.debug_mode and self.featmgr.debug_rom_address is not None:
             equates_assembly.append("\n# Debug ROM (RISC-V Debug Spec Ch.4):")
             equates_assembly.append(f".equ debug_rom{' ':35}, 0x{self.featmgr.debug_rom_address:016x}")
@@ -1516,13 +1220,15 @@ __set_aplic_isr:
             if self.featmgr.debug_rom_size is not None:
                 equates_assembly.append(f".equ debug_rom_size{' ':30}, 0x{self.featmgr.debug_rom_size:016x}")
 
+        equates_assembly.extend(self._generate_mmr_equates())
+
         # Write test addresses
         equates_assembly.append("\n# Test addresses:")
         data = self.pool.get_random_addrs()
         for addr_name, addr in data.items():
             if addr_name == "code":
                 addr.address = addr.address + self.code_offset
-            ppm = self._get_page_mapping_for_addr_name(addr_name)
+            ppm = self.pool.page_mapping_for_name(addr_name)
             if ppm is not None:
                 equates_assembly.append(self._format_page_mapping_comment(ppm))
             equates_assembly.append(f".equ {addr_name:35}, 0x{addr.address:016x}")
@@ -1533,6 +1239,9 @@ __set_aplic_isr:
         equates_assembly.append("\n# PMA regions:")
         pma_regions = self.pool.pma_regions.consolidated_entries()
         equates_assembly.append(f"# Total PMA regions: {len(pma_regions)}")
+        pma_entries = self.featmgr.pma_entries
+        assert pma_entries is not None
+        pma_space = pma_entries.space
         for idx, region in enumerate(pma_regions):
             region_name = region.pma_name if region.pma_name else f"pma_region_{idx}"
             equates_assembly.append(f"# PMA region {idx}: {region_name}")
@@ -1542,26 +1251,9 @@ __set_aplic_isr:
             equates_assembly.append(f".equ {base_name:35}, 0x{region.pma_address:016x}")
             equates_assembly.append(f".equ {size_name:35}, 0x{region.pma_size:016x}")
             equates_assembly.append(f".equ {end_name:35}, 0x{region.get_end_address():016x}")
-            # PMA attributes
-            rwx_str = f"{'r' if region.pma_read else '-'}{'w' if region.pma_write else '-'}{'x' if region.pma_execute else '-'}"
-            routing_str = "" if no_routing_on_pma() else f", routing={region.effective_routing_to}"
-            equates_assembly.append(
-                f"#   type={region.pma_memory_type}, cacheability={region.pma_cacheability}, "
-                f"combining={region.pma_combining}, rwx={rwx_str}, "
-                f"amo_type={region.effective_amo_type}, rsrv={region.effective_rsrv}{routing_str}"
-            )
+            equates_assembly.append(f"#   {describe(region.attrs, pma_space)}")
 
-        # Generate PA equates for all named sections.
-        # These are used by M-mode runtime code that accesses data with MPRV=0 (bare physical addresses).
-        # Always generated (even when VMA == LMA) so runtime equates can reference them unconditionally.
-        # Skip hex-addressed sections (0x...) and internal pagetable sections (__pagetable_*) since
-        # they are not referenced by name from runtime code.
-        equates_assembly.append("\n# Physical address equates for sections:")
-        for section_name, section_info in self.pool.get_sections().items():
-            if section_name.startswith("0x") or section_name.startswith("__"):
-                continue
-            pa_equate_name = f"{section_name}_pa"
-            equates_assembly.append(f".equ {pa_equate_name:35}, 0x{section_info.lma:016x}")
+        equates_assembly.extend(self._generate_section_address_equates())
 
         # Generate any equate file additions from runtime
         equates_assembly.append(self.runtime.generate_equates())
@@ -1575,7 +1267,11 @@ __set_aplic_isr:
         for interrupt_enum in RV.RiscvInterruptCause:
             equates_assembly.append(f".equ EXPECT_{interrupt_enum.name}, {interrupt_enum.value}")
 
-        equates_assembly.append("\n# XLEN\n.equ XLEN, 64")
+        equates_assembly.append(f"\n# XLEN\n.equ XLEN, {self.featmgr.xlen.value}")
+        if self.featmgr.xlen == RV.Xlen.XLEN32:
+            equates_assembly.append(self._rv32_xlen_shims())
+            # RV32 relaxes call to 2-byte c.jal, which breaks .balign under the runtime's .option norvc
+            equates_assembly.append(".option norelax")
         # Also have a special ECALL cause based on the current privilege mode
         # Handle VS mode
         if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and self.featmgr.priv_mode == RV.RiscvPrivileges.SUPER:
@@ -1591,7 +1287,8 @@ __set_aplic_isr:
         equates_assembly.append(f"\n.equ PMA_ENABLED, {pma_enabled}")
 
         # NC/IO atomicity policy, so a test can assert either the passing or the faulting arm
-        ncio_amos = 1 if allow_amos_in_pma_ncio() else 0
+        legal = [from_label(label, pma_space) for label in pma_entries.legal_labels()]
+        ncio_amos = int(any(a.amo is not AmoClass.NONE for a in legal if not (a.kind is PmaKind.MAIN and a.cacheable)))
         equates_assembly.append(f".equ PMA_ALLOW_AMOS_IN_NCIO, {ncio_amos}")
 
         # Add MISA equates

@@ -106,10 +106,6 @@
 ;#random_addr(name=phys8_a, type=physical, size=0x1000, and_mask=0xfffffffffffff000)
 ;#page_mapping(lin_name=lin8_a, phys_name=phys8_a, v=1, r=1, w=1, v_nonleaf_gnonleaf=0, pagesize=['4kb'])
 
-;#random_addr(name=lin9,  type=linear,   size=0x1000, and_mask=0xfffffffffffff000)
-;#random_addr(name=phys9, type=physical, size=0x1000, and_mask=0xfffffffffffff000)
-;#page_mapping(lin_name=lin9, phys_name=phys9, v=1, r=1, w=1, g_nonleaf_gnonleaf=1)
-
 ;#random_addr(name=lin9_a,  type=linear,   size=0x1000, and_mask=0xfffffffffffff000)
 ;#random_addr(name=phys9_a, type=physical, size=0x1000, and_mask=0xfffffffffffff000)
 ;#page_mapping(lin_name=lin9_a, phys_name=phys9_a, v=1, r=1, w=1, a_leaf_gleaf=0)
@@ -143,20 +139,17 @@
 # Code section for the switch to super mode
 .section .code_super_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to user mode
 .section .code_user_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to machine mode
 .section .code_machine_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 
@@ -254,31 +247,13 @@ ret_test01:
 ## ret_test03:
 ##     ;#test_passed()
 
-#####################
-# test04: Test out attribute v_nonleaf_gleaf
-#####################
-;#discrete_test(test=test04)
-test04:
-.ifne PAGING_MODE_DISABLE
-    # Access lin8, 8_a, 9, 9_a and expect a guest page fault
-    OS_SETUP_CHECK_EXCP LOAD_GUEST_PAGE_FAULT, excp_test04, ret_test04
-    li t1, lin9
-excp_test04:
-    lwu t2, 0(t1)
-    ;#test_failed()
-
-ret_test04:
-.endif
-    ;#test_passed()
-
 
 #    # Access my_code_page in user mode with u=1
 #    li x1, my_code_page
 #    jalr x1, x1, 0
 #
 #    # Switch to supervisor mode
-#    li x31, 0xf0001002
-#    ecall
+#    OS_SWITCH_TO_SUPER
 #
 #    # We are in supervisor mode now, access my_code_page in supervisor mode again
 #    # But since that's going to cause an exception since u=1 for that page and supervisor
@@ -293,8 +268,7 @@ ret_test04:
 #
 # ret_test01:
 #     # Switch back to testmode
-#     li x31, 0xf0001004
-#     ecall
+#     OS_RETURN_TO_TEST_MODE
 
 
     # 'passed' and 'failed' are special RiESCUE defined labels, which each

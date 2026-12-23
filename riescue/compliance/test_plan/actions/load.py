@@ -105,7 +105,7 @@ class LoadAction(Action):
     def _recurse_pick_instruction(self, ctx: LoweringContext, constraints: dict[str, Any], access_size_instr: Optional[str]) -> Instruction:
         if self.op is not None:
             return ctx.instruction_catalog.get_instruction(self.op)
-        instruction_choices = ctx.instruction_catalog.filter(**constraints)
+        instruction_choices = ctx.pick_candidates(**constraints)
         if access_size_instr is not None:
             instruction_choices = [i for i in instruction_choices if i.name.endswith(access_size_instr)]
         selected_instruction = ctx.rng.choice(instruction_choices)

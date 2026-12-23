@@ -7,7 +7,7 @@ from pathlib import Path
 import riescue.riemap.addrgen as addrgen
 import riescue.lib.enums as RV
 from riescue.dtest_framework.config import Memory
-from riescue.dtest_framework.lib.pma import PmaInfo
+from riescue.dtest_framework.lib.pma import MASK_ADDR_BITS, PmaInfo
 from riescue.lib.rand import RandNum
 
 
@@ -127,7 +127,7 @@ class AddrGenExclusionTest(unittest.TestCase):
 
     def test_dense_masked_exclusion_avoided(self):
         """A masked decoy excluding 50% of pages (bit 12 clear) is always avoided on the PHYSICAL path"""
-        decoy = PmaInfo(pma_name="pma_rand_2", pma_address=0x0, pma_size=0x1000, pma_mask=PmaInfo.PMAMASK_ADDR_BITS & ~(1 << 12), pma_randomized=True)
+        decoy = PmaInfo(pma_name="pma_rand_2", pma_address=0x0, pma_size=0x1000, pma_mask=MASK_ADDR_BITS & ~(1 << 12), pma_randomized=True)
         self.assertEqual(decoy.effective_match_mask(), 1 << 12)
         generator = addrgen.AddrGen(self.rng, self.mem, excluded_regions=[decoy.excluded_region()])
         for _ in range(30):
@@ -166,7 +166,7 @@ class AddrGenExclusionTest(unittest.TestCase):
     def test_extra_excluded_regions_avoided(self):
         """Regions registered via exclude_region are avoided like constructor exclusions"""
         generator = addrgen.AddrGen(self.rng, self.mem)
-        carveout = PmaInfo(pma_name="pma_carve", pma_address=0x8000_0000, pma_size=0x1000_0000, pma_valid=True)
+        carveout = PmaInfo(pma_name="pma_carve", pma_address=0x8000_0000, pma_size=0x1000_0000)
         generator.exclude_region(carveout.excluded_region())
         for _ in range(20):
             addr = generator.generate_address(self.physical_constraint())

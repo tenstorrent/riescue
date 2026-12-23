@@ -11,7 +11,7 @@ import riescue.lib.enums as RV
 from .adapter import Adapter
 from ..candidate import Candidate
 from ..pma_config import MAX_PMA_REGIONS
-from riescue.dtest_framework.lib.pma import set_legacy_pma, set_legacy_pbmt, set_allow_amos_in_pma_ncio
+from riescue.dtest_framework.lib.sdtrig import EXEC_TRIGGER_SLOTS, LOAD_STORE_TRIGGER_SLOTS, SET_TRIGGER_TYPES, TRIGGER_POINTS_BLOCK_BYTES
 
 if TYPE_CHECKING:
     from ..builder import FeatMgrBuilder
@@ -37,29 +37,24 @@ class CliAdapter(Adapter):
             featmgr.single_assembly_file = cmdline.single_assembly_file
         if cmdline.force_alignment is not None:
             featmgr.force_alignment = cmdline.force_alignment
-        if cmdline.c_used is not None:
-            featmgr.c_used = cmdline.c_used
-        if cmdline.cfile is not None:
-            featmgr.cfiles = cmdline.cfile
-        if cmdline.inc_path is not None:
-            featmgr.inc_path = cmdline.inc_path
+        if cmdline.link_obj is not None:
+            for obj_path in cmdline.link_obj:
+                if obj_path.suffix not in (".o", ".a"):
+                    raise ValueError(f"--link_obj accepts only .o objects and .a archives, got {obj_path}")
+            featmgr.link_objs = list(cmdline.link_obj)
+        if cmdline.link_lib is not None:
+            featmgr.link_libs = list(cmdline.link_lib)
         if cmdline.selfcheck is not None:
             featmgr.selfcheck = cmdline.selfcheck
-        if featmgr.selfcheck or featmgr.cfiles is not None or featmgr.c_used:
+        if featmgr.selfcheck or featmgr.uses_link_sections():
             featmgr.save_restore_gprs = True
         if cmdline.compiler_include_dir is not None:
             featmgr.compiler_include_dir = cmdline.compiler_include_dir
-        if cmdline.small_bss is not None:
-            featmgr.small_bss = cmdline.small_bss
-        if cmdline.big_bss is not None:
-            featmgr.big_bss = cmdline.big_bss
         if cmdline.big_endian is not None:
             featmgr.big_endian = cmdline.big_endian
 
         if cmdline.more_os_pages is not None:
             featmgr.more_os_pages = cmdline.more_os_pages
-        if cmdline.add_gcc_cstdlib_sections is not None:
-            featmgr.add_gcc_cstdlib_sections = cmdline.add_gcc_cstdlib_sections
         if cmdline.addrgen_limit_indices is not None:
             featmgr.addrgen_limit_indices = cmdline.addrgen_limit_indices
         if cmdline.randomize_code_location is not None:
@@ -114,6 +109,56 @@ class CliAdapter(Adapter):
             featmgr.rand_mem_n_triggers = cmdline.rand_mem_n_triggers
         if cmdline.rand_mem_max_fires is not None:
             featmgr.rand_mem_max_fires = cmdline.rand_mem_max_fires
+        if cmdline.set_trigger_types is not None:
+            types = tuple(tok.strip() for tok in cmdline.set_trigger_types.split(",") if tok.strip())
+            unknown = [tok for tok in types if tok not in SET_TRIGGER_TYPES]
+            if unknown or not types:
+                raise ValueError(f"--set_trigger_types {cmdline.set_trigger_types!r}: expected a comma-separated list of {', '.join(SET_TRIGGER_TYPES)}")
+            featmgr.set_trigger_types = types
+            if not cmdline.set_trigger:
+                log.warning("--set_trigger_types has no effect without --set_trigger N (N > 0)")
+        if cmdline.tb_trigger_pcs is not None:
+            featmgr.tb_trigger_pcs = cmdline.tb_trigger_pcs
+        if cmdline.tb_trigger_loads is not None:
+            featmgr.tb_trigger_loads = cmdline.tb_trigger_loads
+        if cmdline.tb_trigger_stores is not None:
+            featmgr.tb_trigger_stores = cmdline.tb_trigger_stores
+        tb_points = {"--tb_trigger_pcs": featmgr.tb_trigger_pcs, "--tb_trigger_loads": featmgr.tb_trigger_loads, "--tb_trigger_stores": featmgr.tb_trigger_stores}
+        for flag, value in tb_points.items():
+            if value < 0:
+                raise ValueError(f"{flag} {value} must not be negative")
+        if featmgr.tb_trigger_pcs > len(EXEC_TRIGGER_SLOTS):
+            raise ValueError(f"--tb_trigger_pcs {featmgr.tb_trigger_pcs}: at most {len(EXEC_TRIGGER_SLOTS)} (the execute trigger slots)")
+        if featmgr.tb_trigger_loads + featmgr.tb_trigger_stores > len(LOAD_STORE_TRIGGER_SLOTS):
+            raise ValueError(
+                f"--tb_trigger_loads {featmgr.tb_trigger_loads} + --tb_trigger_stores {featmgr.tb_trigger_stores}: at most {len(LOAD_STORE_TRIGGER_SLOTS)} together (the load/store trigger slots)"
+            )
+        if cmdline.tb_trigger_points_addr is not None:
+            if cmdline.tb_trigger_points_addr <= 0 or cmdline.tb_trigger_points_addr % 8:
+                raise ValueError(f"--tb_trigger_points_addr 0x{cmdline.tb_trigger_points_addr:x}: must be a non-zero, doubleword-aligned address")
+            featmgr.tb_trigger_points_addr_override = cmdline.tb_trigger_points_addr
+        if cmdline.tb_trigger_points_stride is not None:
+            stride = cmdline.tb_trigger_points_stride
+            if stride < TRIGGER_POINTS_BLOCK_BYTES or stride & (stride - 1):
+                raise ValueError(f"--tb_trigger_points_stride 0x{stride:x}: must be a power of two of at least one block (0x{TRIGGER_POINTS_BLOCK_BYTES:x} bytes)")
+            featmgr.tb_trigger_points_stride = stride
+        if not any(value > 0 for value in tb_points.values()) and (cmdline.tb_trigger_points_addr is not None or cmdline.tb_trigger_points_stride is not None):
+            log.warning("--tb_trigger_points_addr / --tb_trigger_points_stride have no effect without --tb_trigger_pcs / _loads / _stores")
+        if any(value > 0 for value in tb_points.values()):
+            # A provided trigger point fires in the middle of arbitrary code: the trap must not clobber t0/t1
+            featmgr.save_restore_gprs = True
+        if cmdline.set_trigger_expect_all_fired:
+            featmgr.set_trigger_expect_all_fired = True
+            if not cmdline.set_trigger:
+                log.warning("--set_trigger_expect_all_fired has no effect without --set_trigger N (N > 0)")
+        if cmdline.set_trigger is not None:
+            if cmdline.set_trigger < 0:
+                raise ValueError(f"--set_trigger {cmdline.set_trigger} must not be negative")
+            featmgr.set_trigger = cmdline.set_trigger
+            if featmgr.set_trigger > 0:
+                # Injected triggers fire in the middle of arbitrary code: the trap must not clobber t0/t1
+                featmgr.save_restore_gprs = True
+
         if cmdline.rand_mem_inject_icount_pct is not None:
             featmgr.rand_mem_inject_icount_pct = cmdline.rand_mem_inject_icount_pct
         if cmdline.rand_mem_icount_density is not None:
@@ -125,6 +170,8 @@ class CliAdapter(Adapter):
             featmgr.setup_pmp = cmdline.setup_pmp
         if cmdline.pmp_catchall is not None:
             featmgr.pmp_catchall = cmdline.pmp_catchall
+        if cmdline.debug_blocks_policy is not None:
+            featmgr.debug_blocks_policy = cmdline.debug_blocks_policy
         if cmdline.needs_pma is not None:
             featmgr.needs_pma = cmdline.needs_pma
         if cmdline.num_pmas is not None:
@@ -145,6 +192,10 @@ class CliAdapter(Adapter):
             if not 0 <= cmdline.pma_carveout_mask_pct <= 100:
                 raise ValueError(f"--pma_carveout_mask_pct must be 0-100, got {cmdline.pma_carveout_mask_pct}")
             featmgr.pma_carveout_mask_pct = cmdline.pma_carveout_mask_pct
+        if cmdline.pte_in_pma_pct is not None:
+            if not 0 <= cmdline.pte_in_pma_pct <= 100:
+                raise ValueError(f"--pte_in_pma_pct must be 0-100, got {cmdline.pte_in_pma_pct}")
+            featmgr.pte_in_pma_pct = cmdline.pte_in_pma_pct
         if cmdline.pma_indirect_access_pct is not None:
             if not 0 <= cmdline.pma_indirect_access_pct <= 100:
                 raise ValueError(f"--pma_indirect_access_pct must be 0-100, got {cmdline.pma_indirect_access_pct}")
@@ -168,15 +219,10 @@ class CliAdapter(Adapter):
             featmgr.shift_pma_on_load = cmdline.shift_pma_on_load
             if featmgr.shift_pma_on_load:
                 featmgr.needs_pma = True  # the loader must run setup_pma to perform the move
-        # Tri-state overrides: None leaves whatever the cpuconfig set (this adapter runs after with_cpu_json)
         if cmdline.legacy_pma is not None:
             featmgr.legacy_pma = cmdline.legacy_pma
         if cmdline.legacy_pbmt is not None:
             featmgr.legacy_pbmt = cmdline.legacy_pbmt
-        # Latched unconditionally so an in-process rerun on a different target cannot inherit the previous one
-        set_legacy_pma(featmgr.legacy_pma)
-        set_legacy_pbmt(featmgr.legacy_pbmt)
-        set_allow_amos_in_pma_ncio(featmgr.allow_amos_in_pma_ncio)
         if featmgr.enable_pma_randomization:
             featmgr.needs_pma = True
 
@@ -362,6 +408,9 @@ class CliAdapter(Adapter):
                 supported_priv_modes.add(RV.RiscvPrivileges.USER)
             featmgr.supported_priv_modes = supported_priv_modes
 
+        if cmdline.test_arch:
+            builder.arch = to_candidate(RV.RiscvBaseArch(cmdline.test_arch))
+
         if cmdline.test_priv_mode:
             builder.priv_mode = to_candidate(RV.RiscvPrivileges[cmdline.test_priv_mode.upper()])
             # if self.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
@@ -376,6 +425,11 @@ class CliAdapter(Adapter):
         elif cmdline.test_secure_mode in ["random", "any"]:
             # Use weighted approach for 20% chance of secure mode
             builder.secure_mode = Candidate.with_weights([(RV.RiscvSecureModes.SECURE, 0.2), (RV.RiscvSecureModes.NON_SECURE, 0.8)])
+
+        if cmdline.swid_init == "random":
+            builder.swid_init = Candidate(RV.RiscvSwid.SWID0, RV.RiscvSwid.SWID1)
+        elif cmdline.swid_init is not None:
+            builder.swid_init = to_candidate(RV.RiscvSwid(int(cmdline.swid_init)))
 
         # Machine mode only allows PAGING_DISABLE and takes priority over paging/paging_g mode from commandline
         if cmdline.fe_tb:

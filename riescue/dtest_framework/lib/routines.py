@@ -5,7 +5,7 @@
 Assembly code routine helper functions that are used in multiple places, such as both OS and test macros.
 """
 
-from typing import Optional
+from typing import Optional, Union
 
 import riescue.lib.enums as RV
 
@@ -116,7 +116,7 @@ class Routines:
         swap_val_reg: str,
         work_reg_1: str,
         work_reg_2: str,
-        num_cpus,
+        num_cpus: Union[int, str],
         end_test_label: str,
         max_tries: int,
         use_zawrs: bool,
@@ -416,12 +416,21 @@ class Routines:
                 ld t0, (t1)
 
                 # Generate new seed
+                .if XLEN == 64
                 slli t1, t0, 21
                 xor t0, t0, t1
                 srli t1, t0, 35
                 xor t0, t0, t1
                 slli t1, t0, 4
                 xor t0, t0, t1
+                .else
+                slli t1, t0, 13
+                xor t0, t0, t1
+                srli t1, t0, 17
+                xor t0, t0, t1
+                slli t1, t0, 5
+                xor t0, t0, t1
+                .endif
 
                 # Store updated seed element for this hart
                 mv t1, {seed_addr_reg}

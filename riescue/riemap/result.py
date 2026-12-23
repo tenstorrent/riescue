@@ -18,7 +18,7 @@ never reaches into ``PageMap`` / ``PTTable`` internals -- it goes through this o
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import riescue.lib.enums as RV
 from riescue.lib import common
@@ -26,7 +26,8 @@ from riescue.lib import common
 if TYPE_CHECKING:
     from riescue.riemap.pagetables import PTAttrs, PTTable
     from riescue.riemap.page_map import PageMap
-    from riescue.riemap.request import MemoryRegion, Page, Space
+    from riescue.riemap.domains import PlacedRegion
+    from riescue.riemap.request import AttrDomain, MemoryRegion, Page, Space
 
 
 class EntryAttrs:
@@ -157,6 +158,9 @@ class PageMeta:
     gstage_vs_leaf_pagesize: Optional[RV.RiscvPageSizes] = None
     gstage_vs_nonleaf_pagesize: Optional[RV.RiscvPageSizes] = None
     gstage_node_pagesizes: Dict[int, RV.RiscvPageSizes] = field(default_factory=dict)
+    #: For a VS page under a g-stage: ``{pointer level: GPA of the frame it targets}`` along
+    #: the page's own walk (:meth:`SpaceResult.pointer_frame_bases`). ``None`` when not recorded.
+    vs_frame_gpas: Optional[Dict[int, int]] = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +211,10 @@ class SpaceResult:
             attrs=dict(identity.attrs),
             pinned_frame_bases=dict(identity.pinned_frame_bases),
         )
+
+    def gstage_identity_pagesize(self, gpa: int) -> RV.RiscvPageSizes:
+        """``gstage_identity(gpa).pagesize`` without copying the identity's attrs."""
+        return self._page_map.emitted_gstage_identities[gpa].pagesize
 
     def gstage_identities(self) -> Iterator[GStageIdentityView]:
         """Yield synthesized identities in GPA order."""
@@ -304,6 +312,20 @@ class SpaceResult:
             translated = (leaf_base & ~offset_mask) | (addr & offset_mask)
         return steps, translated
 
+    def pointer_frame_bases(self, steps: List[WalkStep]) -> Dict[int, int]:
+        """``{step.level: frame base}`` for every pointer step of a :meth:`walk`.
+
+        A frame's base is the next step's PTE address with the frame's own span masked off:
+        ``1 << index-field width`` slots of the mode's PTE stride."""
+        mode = self._page_map.paging_mode
+        stride = RV.RiscvPagingModes.pt_entry_size(mode=mode)
+        bases: Dict[int, int] = {}
+        for step, child in zip(steps, steps[1:]):
+            hi, lo = RV.RiscvPagingModes.index_bits(mode, child.level)
+            span = (1 << (hi - lo + 1)) * stride
+            bases[step.level] = child.pte_addr & ~(span - 1)
+        return bases
+
     def _walk(self, table: "Optional[PTTable]", entry_size: int, seen: set) -> Iterator[TableView]:
         if table is None or table.leaf or table.base_addr in seen:
             return
@@ -335,6 +357,8 @@ class AllocationResult:
         linear_intervals: Optional[List[Tuple[int, int]]] = None,
         page_addrs: "Optional[Dict[Page, Tuple[int, int]]]" = None,
         page_metas: "Optional[Dict[Page, PageMeta]]" = None,
+        spans: "Optional[Dict[Page, Tuple[int, int]]]" = None,
+        domain_regions: "Sequence[PlacedRegion]" = (),
     ):
         self._spaces = spaces
         self._region_bases = region_bases
@@ -343,6 +367,13 @@ class AllocationResult:
         self._linear_intervals = list(linear_intervals or [])
         self._page_addrs = dict(page_addrs or {})
         self._page_metas = dict(page_metas or {})
+        self._spans = dict(spans or {})
+        self._domain_regions = tuple(domain_regions)
+        self._member_regions: "Dict[Tuple[Any, AttrDomain], PlacedRegion]" = {}
+        for placed in self._domain_regions:
+            for member in placed.members:
+                for domain in placed.labels:
+                    self._member_regions.setdefault((member, domain), placed)
 
     def space(self, space: "Space") -> SpaceResult:
         """The read-back for ``space``. Raises when that space has no page table.
@@ -365,8 +396,25 @@ class AllocationResult:
     def region_base(self, region: "MemoryRegion") -> int:
         return self._region_bases[region]
 
+    def domain_regions(self, domain: "AttrDomain") -> "Tuple[PlacedRegion, ...]":
+        """The regions of ``domain`` that serve a :class:`~riescue.riemap.request.Need`, in
+        creation order: the hosts that served one and the regions RieMap created."""
+        return tuple(placed for placed in self._domain_regions if domain in placed.labels)
+
+    def domain_region(self, member: Any, domain: "AttrDomain") -> "Optional[PlacedRegion]":
+        """The region serving ``member``'s need in ``domain``.
+
+        ``member`` is the page, the :class:`~riescue.riemap.request.PTNode` or the
+        ``(space, g-level or None)`` of a root frame that declared the need. None for a
+        ``join`` need that found no region, and for a member without a need there.
+        """
+        return self._member_regions.get((member, domain))
+
     def address(self, page: "Page") -> int:
-        """Return the allocated address for any declared page."""
+        """Return the allocated address for any declared page.
+
+        A physical address of STEE secure memory carries bit 55; a VA or GPA never does.
+        """
         return self._addresses[page]
 
     def physical_intervals(self) -> List[Tuple[int, int]]:
@@ -381,8 +429,16 @@ class AllocationResult:
         return list(self._linear_intervals)
 
     def address_of(self, page: "Page") -> Tuple[int, int]:
-        """Return ``(va, pa)`` for a page."""
+        """Return ``(va, pa)`` for a page; ``pa`` carries bit 55 when it is secure memory (see :meth:`address`)."""
         return self._page_addrs[page]
 
     def page_meta(self, page: "Page") -> PageMeta:
         return self._page_metas[page]
+
+    def span_of(self, page: "Page") -> Optional[Tuple[int, int]]:
+        """``(start, size)`` of the addressed span in ``page``'s own address domain.
+
+        Set for a page that declares :attr:`~riescue.riemap.request.Page.span` and for every
+        source page in its mapping chain (at the same offset from each base); None otherwise.
+        """
+        return self._spans.get(page)

@@ -242,3 +242,60 @@ def choose_in_windows(
             return domain.nth(first + rank)
         rank -= count
     raise AssertionError(f"rank {rank} escaped {total} counted masked bases")  # pragma: no cover
+
+
+def _block_pieces(domain: MaskedBases, windows: Iterable[Tuple[int, int]], size: int, block: int):
+    """Legal bases in ``windows`` whose ``size``-byte span stays inside one ``block``-aligned block.
+
+    A base is a high part (bits >= ``block``) or-ed with a low part, and the masks constrain
+    each independently, so every piece is a product: highs in ``[h_lo, h_hi]`` times lows in
+    ``[l_lo, l_hi]``. Only a window's first and last block are partial.
+    """
+    high = MaskedBases(domain.and_mask & ~(block - 1), domain.or_mask & ~(block - 1))
+    low = MaskedBases(domain.and_mask & (block - 1), domain.or_mask & (block - 1))
+    top = block - size
+    pieces: List[Tuple[int, int, int, int, int]] = []
+    for window_start, window_end in windows:
+        first, last = window_start, window_end - size
+        if last < first:
+            continue
+        first_block, last_block = first & ~(block - 1), last & ~(block - 1)
+        if first_block == last_block:
+            ranges = [(first_block, first_block, first - first_block, min(last - first_block, top))]
+        else:
+            ranges = [(first_block, first_block, first - first_block, top), (first_block + block, last_block - 1, 0, top), (last_block, last_block, 0, min(last - last_block, top))]
+        for h_lo, h_hi, l_lo, l_hi in ranges:
+            if h_hi < h_lo or l_hi < l_lo:
+                continue
+            count = high.count_in(h_lo, h_hi) * low.count_in(l_lo, l_hi)
+            if count:
+                pieces.append((count, h_lo, h_hi, l_lo, l_hi))
+    return high, low, pieces
+
+
+def count_in_blocks(domain: MaskedBases, windows: Iterable[Tuple[int, int]], size: int, block: Optional[int]) -> int:
+    """How many legal bases :func:`choose_in_blocks` chooses among."""
+    if block is None:
+        return sum(domain.count_in(start, end - size) for start, end in windows)
+    return sum(piece[0] for piece in _block_pieces(domain, windows, size, block)[2])
+
+
+def choose_in_blocks(domain: MaskedBases, windows: Iterable[Tuple[int, int]], size: int, block: Optional[int], rng: RandNum) -> Optional[int]:
+    """Like :func:`choose_in_windows`, but the span must not cross a ``block``-aligned boundary (None: unbounded)."""
+    if size < 1:
+        raise ValueError(f"size must be positive, got {size}")
+    if block is None:
+        return choose_in_windows(domain, windows, size, rng)
+    if size > block:
+        return None
+    high, low, pieces = _block_pieces(domain, windows, size, block)
+    total = sum(piece[0] for piece in pieces)
+    if total == 0:
+        return None
+    rank = rng.randrange(0, total)
+    for count, h_lo, h_hi, l_lo, l_hi in pieces:
+        if rank < count:
+            lows = low.count_in(l_lo, l_hi)
+            return high.nth_in(h_lo, h_hi, rank // lows) | low.nth_in(l_lo, l_hi, rank % lows)
+        rank -= count
+    raise AssertionError(f"rank {rank} escaped {total} counted bases")  # pragma: no cover

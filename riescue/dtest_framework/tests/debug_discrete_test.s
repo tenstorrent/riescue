@@ -9,7 +9,7 @@
 ;#test.class      debug
 ;#test.features   not_hooked_up_yet
 ;#test.tags       debug
-;#test.summary    Minimal test for ;#discrete_debug_test(): compile and content check only.
+;#test.summary    Minimal ;#debug_block(): compile and content check only (nothing halts the hart into the block).
 
 ;#random_data(name=data1, type=bits32, and_mask=0xfffffff0)
 ;#random_addr(name=lin1,  type=linear,   size=0x1000, and_mask=0xfffffffffffff000)
@@ -17,26 +17,20 @@
 ;#page_mapping(lin_name=lin1, phys_name=phys1, v=1, r=1, w=1, a=1, d=1, pagesize=['4kb'])
 
 .section .code_super_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_user_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code_machine_0, "ax"
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 
 test_setup:
-    li x31, 0xf0001001
-    ecall
-    li x31, 0xf0001002
-    ecall
-    li x31, 0xf0001003
-    ecall
+    OS_SWITCH_TO_MACHINE
+    OS_SWITCH_TO_SUPER
+    OS_SWITCH_TO_USER
     ;#test_passed()
 
 ;#discrete_test(test=main_test)
@@ -47,18 +41,9 @@ main_test:
 test_cleanup:
     ;#test_passed()
 
-;#discrete_debug_test()
-    # For this mechanism to work, we expect DCSR.prv to set to machine mode using the backdoor write before reset.
-    # The code is in this test is called when the hart enters debug mode. So, the initial entering of hart also
-    # needs coordination with the testbench.
-
-    # Riescue will add prologue code here which will set DCSR.prv to test_priv (DCSR only writable in debug mode)
-    # This is handled automatically
-
-    # DEBUG_ROM_BODY_MARKER, add your debug mode code here
+;#debug_block(name=legacy_body)
+    # Runs in debug mode from the debug ROM once an external halt request lands the hart in the ROM
+    # entry vector. Every GPR is saved by the ROM prologue and restored by ;#dret.
     nop
     addi x0, x0, 0
-
-    # Use following directive ;#dret to restore DPC and return from debug mode
-    #Riescue will expand this directive to restore DPC and return from debug mode
 ;#dret

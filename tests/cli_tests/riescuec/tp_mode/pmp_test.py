@@ -30,6 +30,8 @@ class PmpTest(BaseRiescueCTest):
                 "machine",
                 "--whisper_config_json",
                 "dtest_framework/lib/whisper_pmp_config.json",
+                "--cpuconfig",
+                "dtest_framework/lib/config_pmp_m_mode.json",
             ],
         )
 
@@ -45,6 +47,8 @@ class PmpTest(BaseRiescueCTest):
                 "--setup_pmp",
                 "--whisper_config_json",
                 "dtest_framework/lib/whisper_pmp_config.json",
+                "--cpuconfig",
+                "dtest_framework/lib/config_pmp.json",
             ],
         )
 
@@ -64,6 +68,8 @@ class PmpTest(BaseRiescueCTest):
                 "--setup_pmp",
                 "--whisper_config_json",
                 "dtest_framework/lib/whisper_pmp_config.json",
+                "--cpuconfig",
+                "dtest_framework/lib/config_pmp.json",
             ],
         )
 

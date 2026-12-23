@@ -109,10 +109,19 @@ Configuration
 - ``csr_init_mask``: List of CSRs to initialize with mask (format: ``csr=mask=value``)
 - ``counter_event_path``: Path to event file for enabling performance counters
 - ``needs_pma``: Setup PMA regions (see `PMA Setup`_ below)
-- ``num_pmas``: Number of implemented PMA CSR entries (2-64, default 64); must match the ISS config
 - ``enable_pma_randomization``: Also program randomized decoy PMA regions (implies ``needs_pma``)
-- ``user_programmable_pmacfg``: Leave the first N PMA entries untouched for the test to program at runtime
-- ``setup_pmp``: Setup PMP regions
+- ``pma_entries``: The core's programmable PMA entries: from ``Conf.get_pma_entries``; else none when a memory-map range carries a ``pma`` key; else the built-in Tenstorrent ones
+- ``num_pmas``: Number of implemented ``pmacfg`` entries (2-64, default 64), read by the built-in Tenstorrent entries; must match the ISS config
+- ``user_programmable_pmacfg``: Leave the first N ``pmacfg`` entries for the test to program at runtime, read by the built-in Tenstorrent entries
+- ``setup_pmp``: Setup PMP regions (default on; cpu config ``test_generation.num_pmp_entries: 0`` for a target without PMP)
+- ``num_pmp_entries``: Number of writable PMP entries on the target core (0-64, default 64), from cpu config ``test_generation``. A core that implements more entries than it can write (the rest read-only zero) gives the writable count. The loader programs only entries below this count, with its catchalls at the top two; the simulator config must implement the same entries
+- ``pmp_granule``: The target core's PMP grain in bytes, 2^(G+2) (power of two >= 4, default 4), from cpu config ``test_generation``; the smallest requested PMP region.
+  The loader encodes every entry as NAPOT, except a 4-byte region at a 4-byte grain, which is NA4; it never uses TOR. A core with a grain above 4 bytes therefore gets NAPOT entries only (NA4 does not exist at G >= 1).
+  The simulator config's grain must match; riescued warns when a requested region is finer than it
+- ``pmp_catchall``: a second RWX catchall PMP entry at ``num_pmp_entries - 2`` (default on). The last entry, ``num_pmp_entries - 1``, is always an RWX catchall over all memory.
+  Requested (``pmp_*``) entries are always programmed, from entry 0. Memory-map PMP entries are programmed only with secure ranges or custom ranges:
+  in secure mode they follow the requested entries (the layout secure test plans address by index); otherwise they pack directly under the catchalls,
+  so the entries in between are left to tests and outrank them.
 - ``secure_mode``: Enable secure mode
 - ``env``: Test environment (TEST_ENV_VIRTUALIZED or standard)
 - ``senvcfg``: Value to write to senvcfg
@@ -128,27 +137,22 @@ Configuration
 PMA Setup
 ----------
 
-When ``needs_pma`` is set, ``loader__initialize_runtime`` includes a ``loader__setup_pma`` block
-that programs one PMA CSR entry per defined region, in machine mode, before any test code runs.
+When ``needs_pma`` is set, ``loader__initialize_runtime`` includes the PMA programming code, which
+runs in machine mode before any test code.
 
-Each PMA entry is a ``pmacfg``/``pmamask`` register pair. The first 16 entries are direct CSRs
-(``pmacfg`` at ``0x7E0 + i``, ``pmamask`` at ``0x7F0 + i``); entries 16 and above are accessed
-indirectly by writing ``miselect = 0x8000000000000000 | entry`` and then accessing ``mireg``
-(``pmacfg``) and ``mireg2`` (``pmamask``). Writing an entry's ``pmacfg`` resets its mask, so the
-``pmamask`` write is always emitted after the ``pmacfg`` write.
+The loader chooses which region goes in which entry and leaves the programming to the core:
+it calls the ``boot_code`` of the core's ``PmaEntries`` once with the chosen entries and emits the
+assembly that returns. Regions take the entries RiescueD may set, best priority first (ascending
+index order, or descending on a core where the highest index wins):
 
-Entry layout, from index 0 (highest match priority) upward:
+1. Requested regions (``pma_*`` requests and fixed windows), smallest first
+2. Randomized decoy regions, when ``enable_pma_randomization`` is set; they are truncated to the
+   entries that remain
+3. Memory-map regions, when the core's memory map is programmed and not hardwired; on a
+   hardwired map, only the cpuconfig's ``mmap.pma.regions``
 
-1. ``user_programmable_pmacfg`` untouched entries reserved for the test's own runtime programming
-2. Named test regions (from ``;#pma_hint`` and ``in_pma`` directives), then randomized decoy
-   regions when ``enable_pma_randomization`` is set, then memory-map regions
-3. Invalidated (zeroed) entries up to the catch-alls, when randomization is set
-4. Two catch-all entries at ``num_pmas - 2`` / ``num_pmas - 1``: an IO/noncacheable region
-   covering 0-2GB and a cacheable-coherent RWX region covering all of memory, matching the
-   boot reset values of ``pmacfg14``/``pmacfg15``
+A fixed slice a request claimed is passed with its own slot index.
 
-With randomization on, the catch-alls are written *first* (the boot entries 14/15 still provide
-default coverage at that point, so no access ever lacks a matching entry), then the stale boot
-entries are invalidated at the end.
+Requested and memory-map regions that do not fit in the entries are an error.
 
 See :doc:`/user_guides/pma` for a full guide to PMA configuration and randomization.

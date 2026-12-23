@@ -20,10 +20,15 @@ Additional ``Space`` fields:
 - ``secure_pt_probability`` (0--100): chance each *auto-allocated* page-table node
   frame is drawn from secure memory. Allocator policy only; not PTE-bit policy.
   Pass ``0`` when not in secure mode.
+- ``secure_root_pt_probability`` (0--100): the same chance for the builder-declared
+  root frame (satp / hgatp, or a VS root's HPA backing). A root pinned by
+  ``root_frame`` or confined by ``root_within`` is never drawn secure.
 - ``priv_mode``: privilege the space is entered at; selects the default leaf U
   bit. Does not randomize leaf PTE bits -- set those on ``Mapping.pt_nodes``.
 - ``root_frame`` (optional ``Page``): pins this space's root register/table
   (satp / vsatp / hgatp). See :ref:`riemap-root-frames` below.
+- ``root_within`` / ``root_g_within``: placement domains for the builder's own
+  root frame. See :ref:`riemap-within` below.
 
 Undeclared PTE bits are left unset by RieMap; declared bits are written as given.
 Free addresses and ``secure_pt_probability`` still depend on the builder RNG seed.
@@ -60,6 +65,11 @@ metadata. If a consumer marks a linked page secure, apply that qualifier to the
 family's allocation root before declaring the relation. The root's qualifier
 selects the memory pool and sets the secure bit on every mapping that targets the
 family.
+
+In the result, every physical address of secure memory carries bit 55: a page's
+``address``, the PA of ``address_of``, page-table frame backings and roots. It is the
+address an access must issue, mapped or not. A VA or GPA never carries it; the leaf PTE
+translating it supplies the bit.
 
 Mappings
 --------
@@ -100,6 +110,40 @@ no associated payload type. A caller that associates payload with a region
 map keyed by object identity, and reads the payload back next to
 :meth:`~riescue.riemap.result.AllocationResult.region_base`.
 
+.. _riemap-within:
+
+Placement domains (``within``)
+------------------------------
+
+``within=(R1, R2, ...)`` says an address must lie in ``R1 ∪ R2 ∪ ...``. Each
+region is an ordinary ``MemoryRegion``, fixed or floating (a floating one must
+also be added with ``add_region``); RieMap never interprets it. ``within`` is a
+hard constraint that composes with masks, ``bits``, pagesize alignment and
+pagesize variants, and ``()`` (the default) is unconstrained. Like region mode,
+a ``within`` draw ignores the exclusion set.
+
+- ``AddrSpec.within``: a free-draw page's own address. Exclusive with
+  ``exact``, ``relation`` and ``region``.
+- ``PTNode.within`` (``page=None`` or a ``PTGPage``): the auto-allocated frame
+  at that level of the mapping's walk; for a VS frame, its host-physical
+  backing (the GPA is unconstrained). A pinned frame declares ``within`` on its
+  own ``AddrSpec`` instead.
+- ``PTNode.within`` inside ``PTGPage.pt_nodes[g]``: the g-stage frame at
+  g-level ``g`` translating that VS frame's GPA.
+- ``Space.root_within``: the builder-declared root frame (a VS root's HPA).
+  An hgatp root keeps its 2 MiB geometry, so its region must hold an aligned
+  2 MiB block.
+- ``Space.root_g_within`` (VS only): ``{g: regions}`` for the g-stage frames
+  translating the VS root's GPA. The g-stage root itself is the G space's
+  ``root_within``.
+
+Every mapping sharing a page-table frame must declare the same ``within``,
+compared as a set of regions with ``()`` its own value, so a constrained frame
+never serves an unconstrained walk. Coloring places mappings that disagree in
+different nodes up front; when it cannot (exact or derived addresses forced into
+one node), the solve fails with a constraint error naming the node. Frames with
+``within`` are never drawn from secure memory.
+
 .. _riemap-excluded-regions:
 
 Excluding windows from automatic allocation
@@ -133,15 +177,29 @@ Hard constraints and choices
 
 A scalar declaration is a hard constraint. For the few policy values where several
 answers are acceptable, a caller can instead pass a
-:class:`~riescue.riemap.request.Choice`: ``preferred`` is the deterministic first
-choice and ``alternatives`` is the complete ordered set of fallbacks. Every option is
-legal; RieMap may select an alternative to preserve sharing or find a feasible global
-topology, but never chooses a value outside the declared domain. If several
-declarations describe one shared node, their domains must have a common value.
+:class:`~riescue.riemap.request.Choice`: ``preferred`` and ``alternatives`` together
+are the legal domain, and ``preferred`` is the caller's first choice. RieMap may select
+an alternative to preserve sharing or find a feasible global layout, but never chooses
+a value outside the declared domain. If several declarations describe one shared node,
+their domains must have a common value; the common value preferred by the most
+declarations wins, with ties broken by the first declaration's option order.
 
-``Choice`` resolves to one concrete value first; allocation and coverage
-constraints on that value remain hard. For example, a g-stage frame may request
-a 1 GiB identity leaf but permit smaller coverage when that geometry conflicts:
+How far RieMap moves off that winner depends on the field:
+
+- ``PTNode.attrs`` values and ``PTNode.choice`` resolve once, to the winner.
+- ``PTGPage.pagesize`` is searched, per generated frame. When the search reaches a
+  frame, it orders the pagesizes from the declarations of the sharers placed so far:
+  their winner first, then the remaining legal pagesizes **largest first** (not in
+  ``alternatives`` order), backtracking into them when a frame cannot be placed or its
+  placement leads to a conflict. If that fails, a last-resort attempt starts every such
+  frame at its smallest legal pagesize. Legality is hard for every sharer: a mapping
+  that reaches the node later must allow the chosen pagesize, or its placement is a
+  conflict. Preference is soft: a later sharer's preferred value never changes a
+  decided frame. See :ref:`riemap-placement-search`.
+
+Each candidate value is concrete; allocation and coverage constraints on it remain
+hard. For example, a g-stage frame may request a 1 GiB identity leaf but permit
+smaller coverage when that geometry conflicts:
 
 .. code-block:: python
 
@@ -330,6 +388,56 @@ moved, so two exact VAs that demand different children at one fixed index raise.
 Compatible attributes and child pins share a non-leaf PTE by default. Conflicting
 attributes or pinned children produce separate nodes. A page's reservation covers the
 page, not the subtree beneath a forced attribute. There is no separate sharing API.
+
+.. _riemap-placement-search:
+
+Placement search
+----------------
+
+:meth:`~riescue.riemap.builder.PageTableBuilder.build` places everything in one
+backtracking search, run as a transaction on a copy of the address pools: a failed
+build publishes no reservations and no addresses.
+
+The search first places pins, exact-rooted relation chains, and regions. It then places
+the remaining declared pages and the page-table frames they need from one ready queue,
+most constrained first, so frames interleave with pages:
+
+- As soon as both pages of a mapping are placed, its walk joins the page-table
+  topology. Each intermediate node it is the first walk to reach becomes a frame
+  decision, unless a ``PTNode`` pins its frame. The decision's variants are the node's
+  legal g-stage pagesizes (see :ref:`riemap-choice-model`).
+- A placed VS frame adds the G-stage mapping of its GPA, whose own nodes become
+  further decisions.
+- When a later placement suppresses every mapping through a node, its decision is
+  retracted. A frame already placed keeps its reservation until the build commits.
+  A frame's G-stage identity that a covering frame identity suppressed comes back
+  when that covering identity is itself suppressed.
+- Every required translation (each VS frame's GPA) must still be covered: at once
+  when an explicit leaf translates the GPA elsewhere, otherwise once everything is
+  placed. The frames and the mappings that suppressed their translation are blamed
+  like any other conflict.
+
+Sharers of one frame that disagree -- on identity, on a common legal pagesize, on a
+pinned frame, on a pinned g-stage leaf table, or on a slot in a full one -- are
+conflicts the search backs out of by moving a page, not immediate errors. A frame
+that cannot be placed also blames the pages whose placement created it; the search
+redraws such a page only where it would not create a node needing a new frame. A VS frame with no G-stage
+translation declaration cannot be fixed by moving anything and fails the build.
+
+When a placement fails every variant, the search traces the reservations that blocked
+it back to the decisions that made them and jumps back to the deepest such decision
+rather than the most recent one. A placement made greedily, without a choice point,
+has restart checkpoints instead: when such a decision is blamed, the search restarts
+from the latest checkpoint before it with that decision moved to its next variant.
+Decisions are keyed by page or by page-table node, so what a restart learns carries
+over. After a bounded number of restarts, or when a restart can learn nothing new, one
+last attempt from that checkpoint starts every frame at its smallest legal pagesize.
+The search runs on an explicit stack, so its depth is not limited by Python's
+recursion limit. Exhausting the backtrack budget raises
+:class:`~riescue.riemap.errors.PlanningExhausted`, as does a frame that cannot be
+placed. A failure that nothing revisable can fix is reported as a
+:class:`~riescue.riemap.errors.RieMapError` naming the declarations that contradict
+each other; see :ref:`riemap-when-placement-fails`.
 
 Reading back a build
 --------------------

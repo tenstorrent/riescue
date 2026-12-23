@@ -75,6 +75,43 @@ class TestFeatureDiscovery(unittest.TestCase):
         for feature in enabled_features:
             self.assertIn(feature, march_string)
 
+    def test_get_compiler_march_string_exact(self):
+        """Disabled and non-march features are dropped; zicsr and zifencei are always present"""
+        features = {
+            "rv64": {"enabled": True},
+            "i": {"enabled": True},
+            "m": {"enabled": True},
+            "c": {"enabled": True},
+            "h": {"enabled": True},
+            "v": {"enabled": True},
+            "s": {"enabled": True},
+            "u": {"enabled": True},
+            "zbb": {"enabled": True},
+            "zba": {"enabled": True},
+            "zbc": {"enabled": False},
+            "sstc": {"enabled": True},
+            "sv39": {"enabled": True},
+            "ss1p13": {"enabled": True},
+            "zvzip": {"enabled": True},
+            "debug": True,
+        }
+        fd = FeatureDiscovery.from_dict({"features": features})
+        self.assertEqual(fd.get_compiler_march_string(), "rv64imcvh_zba_zbb_zicsr_zifencei_sstc")
+
+    def test_get_compiler_march_string_rv32(self):
+        """rv32 cpuconfigs produce an rv32 base"""
+        features = {"rv32": {"enabled": True}, "rv64": {"enabled": False}, "i": {"enabled": True}, "a": {"enabled": True}}
+        fd = FeatureDiscovery.from_dict({"features": features})
+        self.assertEqual(fd.get_compiler_march_string(), "rv32ia_zicsr_zifencei")
+
+    def test_isa_strings_require_base_isa(self):
+        """A cpuconfig without a features block (or without 'i') can't produce an ISA string"""
+        fd = FeatureDiscovery.from_dict({"mmap": {}})
+        with self.assertRaises(ValueError):
+            fd.get_compiler_march_string()
+        with self.assertRaises(ValueError):
+            fd.get_spike_isa_string()
+
     def test_is_feature_enabled(self):
         """Test checking if features are enabled"""
         fd = FeatureDiscovery.from_config(self.config_path)

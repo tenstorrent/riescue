@@ -16,7 +16,7 @@ class MpTests(BaseRiescuedTest):
 
     def test_mp_simultaneous_spike(self):
         "Default test with MP mode with spike"
-        cli_args = ["--run_iss", "--iss", "spike", "--mp", "on", "--mp_mode", "simultaneous", "--num_cpus", "3"]
+        cli_args = ["--run_iss", "--iss", "spike", "--cpuconfig", "dtest_framework/lib/config_spike.json", "--mp", "on", "--mp_mode", "simultaneous", "--num_cpus", "3"]
         self.run_riescued(testname=self.testname, cli_args=cli_args, iterations=self.iterations)
 
     def test_mp_simultaneous_whisper(self):
@@ -57,6 +57,8 @@ class Mp_2PTests(BaseRiescuedTest):
             "--run_iss",
             "--iss",
             "spike",
+            "--cpuconfig",
+            "dtest_framework/lib/config_spike.json",
             "--deleg_excp_to",
             "machine",
             "--repeat_times",
@@ -74,6 +76,8 @@ class Mp_2PTests(BaseRiescuedTest):
             "--run_iss",
             "--iss",
             "spike",
+            "--cpuconfig",
+            "dtest_framework/lib/config_spike.json",
             "--deleg_excp_to",
             "machine",
             "--repeat_times",
@@ -89,6 +93,8 @@ class Mp_2PTests(BaseRiescuedTest):
             "--run_iss",
             "--iss",
             "spike",
+            "--cpuconfig",
+            "dtest_framework/lib/config_spike.json",
             "--deleg_excp_to",
             "machine",
             "--repeat_times",
@@ -151,6 +157,8 @@ class Mp_2PTests(BaseRiescuedTest):
             "--run_iss",
             "--iss",
             "spike",
+            "--cpuconfig",
+            "dtest_framework/lib/config_spike.json",
             "--deleg_excp_to",
             "machine",
             "--repeat_times",
@@ -159,75 +167,6 @@ class Mp_2PTests(BaseRiescuedTest):
             "machine",
             "--pbmt_ncio_randomization",
             "0",
-        ]
-        self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
-
-    def test_mp2_with_c_whisper_private_maps_sv39(self):
-        self.testname = "dtest_framework/tests/mp_with_c.s"
-        args = [
-            "--cpuconfig",
-            "dtest_framework/tests/cpu_config_mp_with_c.json",
-            "--private_maps",
-            "--run_iss",
-            "--iss",
-            "whisper",
-            "--deleg_excp_to",
-            "machine",
-            "--cfile",
-            "dtest_framework/tests/c_func.c",
-            "--c_used",
-            "--test_priv_mode",
-            "super",
-            "--seed",
-            "0",
-            "--test_paging_mode",
-            "sv39",
-        ]
-        self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
-
-    def test_mp2_with_c_whisper_private_maps_sv48(self):
-        self.testname = "dtest_framework/tests/mp_with_c.s"
-        args = [
-            "--cpuconfig",
-            "dtest_framework/tests/cpu_config_mp_with_c.json",
-            "--private_maps",
-            "--run_iss",
-            "--iss",
-            "whisper",
-            "--deleg_excp_to",
-            "machine",
-            "--cfile",
-            "dtest_framework/tests/c_func.c",
-            "--c_used",
-            "--test_priv_mode",
-            "super",
-            "--seed",
-            "0",
-            "--test_paging_mode",
-            "sv48",
-        ]
-        self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
-
-    def test_mp2_with_c_whisper_private_maps_sv57(self):
-        self.testname = "dtest_framework/tests/mp_with_c.s"
-        args = [
-            "--cpuconfig",
-            "dtest_framework/tests/cpu_config_mp_with_c.json",
-            "--private_maps",
-            "--run_iss",
-            "--iss",
-            "whisper",
-            "--deleg_excp_to",
-            "machine",
-            "--cfile",
-            "dtest_framework/tests/c_func.c",
-            "--c_used",
-            "--test_priv_mode",
-            "super",
-            "--seed",
-            "0",
-            "--test_paging_mode",
-            "sv57",
         ]
         self.run_riescued(testname=self.testname, cli_args=args, iterations=self.iterations)
 

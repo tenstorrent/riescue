@@ -180,7 +180,6 @@ class TestConfigAdapter(Adapter):
 
     def setup_paging_mode(self, paging_header: str) -> Candidate[RV.RiscvPagingModes]:
         # TODO: Check project_cfg before adding if the mode is supported
-        # TODO: SV32 is only supported in RV32 Arch
         entries: list[RV.RiscvPagingModes] = []
         if "disable" in paging_header:
             entries.append(RV.RiscvPagingModes.DISABLE)
@@ -194,7 +193,7 @@ class TestConfigAdapter(Adapter):
             entries.append(RV.RiscvPagingModes.SV57)
         if "any" in paging_header:
             entries.append(RV.RiscvPagingModes.DISABLE)
-            # entries.append(RV.RiscvPagingModes.SV32)
+            entries.append(RV.RiscvPagingModes.SV32)
             entries.append(RV.RiscvPagingModes.SV39)
             entries.append(RV.RiscvPagingModes.SV48)
             entries.append(RV.RiscvPagingModes.SV57)

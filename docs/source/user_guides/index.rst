@@ -28,4 +28,5 @@ If you're new to RiESCUE, start with the installation guide at :doc:`/tutorials/
    modifying_end_of_test
    rvcp_print_messages
    selfcheck
+   linking_objects
    ctk/vector_test_kit

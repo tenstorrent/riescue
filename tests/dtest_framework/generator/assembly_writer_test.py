@@ -127,15 +127,14 @@ class WeaveDiscreteTestHooksTest(unittest.TestCase):
         # No PRE bleeds into setup/cleanup (which have no ;#discrete_test directive).
         self.assertEqual(result.count(self.PRE + "\n"), 2)
 
-    def test_discrete_debug_test_is_not_wrapped(self):
+    def test_debug_block_is_not_wrapped(self):
         section = [
-            ";#discrete_debug_test",
-            "debug_body:",
+            ";#debug_block(name=body)",
             "    nop",
-            "    ;#test_passed()",
+            ";#dret",
         ]
         result = self._weave(section=section)
-        self.assertEqual(result, section, ";#discrete_debug_test must be left untouched")
+        self.assertEqual(result, section, ";#debug_block must be left untouched")
 
     def test_only_pre_registered(self):
         result = self._weave(post="")
@@ -265,6 +264,294 @@ class ExtensionControlSyscallTest(unittest.TestCase):
         self.assertIn("os_fn_f0001004", code)
         self.assertIn("syscalls__ext_ctrl_0:", code)
         self.assertIn("syscalls__ext_ctrl_1:", code)
+
+
+class InitMemoryZeroTest(unittest.TestCase):
+    def test_zero_variant_emits_nobits_and_noload(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from riescue.dtest_framework.parser import ParsedRandomAddress
+        from riescue.dtest_framework.page_maps import declare_page_maps
+        from riescue.dtest_framework.pool import Pool, SectionInfo
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.featmgr = FeatMgr()
+        writer.pool = Pool()
+        for page_map in declare_page_maps(writer.featmgr, {}, ()):
+            writer.pool.add_page_map(page_map)
+        writer.pool.add_parsed_init_mem_addr("shared", zero=True)
+        writer.pool.add_parsed_init_mem_addr("rodata", zero=False)
+        writer.pool.resolve_canonical_lin_name = lambda name, _map: name  # type: ignore[method-assign]
+        writer.pool.parsed_page_mapping_exists = lambda *_args: False  # type: ignore[method-assign]
+        writer.pool.prefix_hex_lin_name = writer.prefix_hex_lin_name  # type: ignore[attr-defined]
+        writer.pool.get_parsed_page_mapping = MagicMock()
+        writer.pool.add_parsed_addr(ParsedRandomAddress(name="shared", type=RV.AddressType.LINEAR, size=0x3000))
+        text = "\n".join(
+            [
+                ";#init_memory.zero @shared",
+                ";#init_memory @rodata",
+                "    .dword 1",
+            ]
+        )
+        out = "\n".join(writer.find_and_replace_assembly(text))
+        self.assertIn('.section .shared, "aw", @nobits\n    .org 0x3000\n', out)
+        self.assertIn('.section .rodata, "aw"', out)
+        self.assertNotIn('.section .rodata, "aw", @nobits', out)
+
+        writer.pool.sections = {
+            "shared": SectionInfo(vma=0x1000, lma=0x2000, bss=True),
+            "rodata": SectionInfo(vma=0x2000, lma=0x3000, bss=False),
+            "code": SectionInfo(vma=0x0, lma=0x0, bss=False),
+        }
+        writer.code_offset = 0
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.ld"
+            writer.create_linker_script(path)
+            script = path.read_text()
+        self.assertIn(".shared (NOLOAD) :", script)
+        # No ". = size" in the stanza: ld.lld reads it as absolute, not section-relative.
+        self.assertIn("{ *(.shared) }", script)
+        self.assertIn("{ *(.rodata) }", script)
+        self.assertNotIn(".rodata (NOLOAD) :", script)
+        self.assertIn(".rodata :", script)
+        # BSS and PROGBITS must not share a PT_LOAD even if they are 4 KiB apart.
+        self.assertIn(":seg0", script)
+        self.assertIn(":seg1", script)
+        self.assertIn(":seg2", script)
+
+    def test_zero_section_without_random_addr_is_rejected(self):
+        from riescue.dtest_framework.pool import Pool
+
+        with self.assertRaisesRegex(ValueError, "needs a ;#random_addr"):
+            Pool().init_mem_zero_size("shared")
+
+
+class PageMapRootCsrEquatesTest(unittest.TestCase):
+    def _equates(self, env, paging_g=RV.RiscvPagingModes.SV48, paging=RV.RiscvPagingModes.SV39):
+        from riescue.dtest_framework.page_maps import declare_page_maps
+        from riescue.dtest_framework.parser import ParsedPageMap
+        from riescue.dtest_framework.pool import Pool
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.featmgr = FeatMgr()
+        writer.featmgr.env = env
+        writer.featmgr.paging_mode = paging
+        writer.featmgr.paging_g_mode = paging_g
+        writer.pool = Pool()
+        parsed = {"g1": ParsedPageMap(name="g1", stage="g"), "vs1": ParsedPageMap(name="vs1", gstage="g1")}
+        if env != RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
+            parsed = {"vs1": ParsedPageMap(name="vs1")}
+        for i, page_map in enumerate(declare_page_maps(writer.featmgr, parsed, ())):
+            page_map.sptbr = 0x8000_0000 + i * 0x1000
+            writer.pool.add_page_map(page_map)
+        return "\n".join(writer._generate_page_map_satp_equates())
+
+    def test_virtualized(self):
+        out = self._equates(RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
+        self.assertNotIn("map_os_satp", out)
+        self.assertRegex(out, r"\.equ map_os_vsatp\s+, 0x8000000000080000")
+        self.assertRegex(out, r"\.equ map_hyp_hgatp\s+, 0x9000000000080001")
+        self.assertRegex(out, r"\.equ g1_hgatp\s+, 0x9000000000080002")
+        self.assertRegex(out, r"\.equ vs1_vsatp\s+, 0x8000000000080003")
+        self.assertRegex(out, r"\.equ map_os_hgatp\s+, 0x9000000000080001")
+        self.assertRegex(out, r"\.equ vs1_hgatp\s+, 0x9000000000080002")
+        self.assertRegex(out, r"\.equ map_hs_satp\s+, 0x8000000000080004")
+        self.assertNotIn("map_hyp_satp", out)
+        self.assertNotIn("map_hs_vsatp", out)
+
+    def test_virtualized_bare_gstage_hgatp_is_bare(self):
+        out = self._equates(RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED, paging_g=RV.RiscvPagingModes.DISABLE)
+        self.assertRegex(out, r"\.equ map_os_hgatp\s+, 0x0000000000000000")
+
+    def test_virtualized_bare_vs_still_has_hgatp(self):
+        out = self._equates(RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED, paging=RV.RiscvPagingModes.DISABLE)
+        self.assertRegex(out, r"\.equ map_os_vsatp\s+, 0x0000000000000000")
+        self.assertRegex(out, r"\.equ map_os_hgatp\s+, 0x9000000000080001")
+        self.assertRegex(out, r"\.equ vs1_vsatp\s+, 0x0000000000000000")
+        self.assertRegex(out, r"\.equ vs1_hgatp\s+, 0x9000000000080002")
+
+    def test_bare_metal(self):
+        out = self._equates(RV.RiscvTestEnv.TEST_ENV_BARE_METAL, paging_g=RV.RiscvPagingModes.DISABLE)
+        self.assertIn("map_os_satp", out)
+        self.assertNotIn("map_hs", out)
+        self.assertNotIn("_vsatp", out)
+        self.assertNotIn("_hgatp", out)
+
+
+class SectionAddressEquatesTest(unittest.TestCase):
+    def test_gpa_only_for_sections_that_carry_one(self):
+        from riescue.dtest_framework.pool import Pool, SectionInfo
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.pool = Pool()
+        writer.pool.sections = {
+            "code": SectionInfo(vma=0x1000, lma=0x8000_1000, gpa=0x7000_1000),
+            "runtime": SectionInfo(vma=0x8000_0000, lma=0x8000_0000),
+            "__pagetable_map_os_0": SectionInfo(vma=0x9000_0000, lma=0x9000_0000, gpa=0x9000_0000),
+        }
+        out = "\n".join(writer._generate_section_address_equates())
+        self.assertRegex(out, r"\.equ code_pa\s+, 0x0000000080001000")
+        self.assertRegex(out, r"\.equ code_gpa\s+, 0x0000000070001000")
+        self.assertRegex(out, r"\.equ runtime_pa\s+, 0x0000000080000000")
+        self.assertNotIn("runtime_gpa", out)
+        self.assertNotIn("__pagetable", out)
+
+
+class FindAndReplaceOrdinaryLineSkipTest(unittest.TestCase):
+    def test_reloc_lines_pass_through_and_directives_still_expand(self):
+        from riescue.dtest_framework.pool import Pool
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.featmgr = FeatMgr()
+        writer.pool = Pool()
+        writer.runtime = MagicMock()
+        writer.runtime.test_passed.return_value = ["li x0, 0"]
+        writer.runtime.test_failed.return_value = ["li x0, 1"]
+        text = "\n".join(
+            [
+                "    .reloc 8, R_RISCV_64, foo",
+                '.section .code, "ax"',
+                "    nop",
+                "    ;#test_passed()",
+                "    .reloc 16, R_RISCV_64, bar",
+            ]
+        )
+        out = writer.find_and_replace_assembly(text)
+        joined = "\n".join(out)
+        self.assertIn("    .reloc 8, R_RISCV_64, foo", out)
+        self.assertIn("    .reloc 16, R_RISCV_64, bar", out)
+        self.assertIn('.section .code, "ax"', out)
+        self.assertIn("li x0, 0", joined)
+
+
+class CsrRwDirectFallbackTest(unittest.TestCase):
+    """``;#csr_rw`` on a CSR the csr_manager does not model (e.g. a custom CSR)
+    falls back to a direct ``csr<op> <csr>, t2``. In M-mode nothing else loads t2, so the fallback has to load
+    the integer ``value=`` itself; otherwise the CSR gets whatever t2 held."""
+
+    def _writer(self):
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.featmgr = FeatMgr()
+        writer.pool = MagicMock()
+        writer.pool.get_parsed_csr_access.return_value = MagicMock(priv_mode="machine", hypervisor=False, csr_id=0xBD0)
+        csr_manager = MagicMock()
+        csr_manager.lookup_csr_by_address.return_value = None  # not modeled
+        writer.runtime = MagicMock()
+        writer.runtime.modules.get.return_value = MagicMock(csr_manager=csr_manager)
+        return writer
+
+    def test_write_loads_the_value_before_the_csr_write(self):
+        out = self._writer()._expand_csr_rw(";#csr_rw(0xbd0, write, value=0x400000000, force_machine=true)")
+        self.assertIn("li t2, 17179869184", out)
+        self.assertIn("csrw 0xbd0, t2", out)
+        self.assertLess(out.index("li t2, 17179869184"), out.index("csrw 0xbd0, t2"))
+
+    def test_set_and_clear_load_the_value(self):
+        writer = self._writer()
+        self.assertIn("li t2, 3", writer._expand_csr_rw(";#csr_rw(0xbd0, set, value=0x3)"))
+        self.assertIn("li t2, 4", writer._expand_csr_rw(";#csr_rw(0xbd0, clear, value=0x4)"))
+
+    def test_write_without_value_keeps_t2(self):
+        out = self._writer()._expand_csr_rw(";#csr_rw(0xbd0, write)")
+        self.assertNotIn("li t2", out)
+        self.assertIn("csrw 0xbd0, t2", out)
+
+
+class SplitRasmSectionsTest(unittest.TestCase):
+    def test_splits_at_first_code_section_without_scanning_the_rest(self):
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        with NamedTemporaryFile("w", suffix=".rasm", delete=False) as handle:
+            handle.write(';#test.author name=x\n.section .code, "ax"\n    nop\n.section .code_super_0, "ax"\n')
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        header, test = writer.split_rasm_sections(path)
+        self.assertTrue(header[0].startswith(";#test.author"))
+        self.assertTrue(test[0].startswith(".section .code,"))
+
+    def test_repeated_code_sections_split_at_the_first_one(self):
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        with NamedTemporaryFile("w", suffix=".rasm", delete=False) as handle:
+            handle.write('.section .a\n.section .code, "ax"\n.section .b\n.section .code, "ax"\n')
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        header, test = writer.split_rasm_sections(path)
+        self.assertEqual([line.strip() for line in header], [".section .a"])
+        self.assertEqual(len(test), 3)
+
+    def test_code_super_0_before_code_wins(self):
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        with NamedTemporaryFile("w", suffix=".rasm", delete=False) as handle:
+            handle.write('.section .code_super_0, "ax"\n    nop\n.section .code, "ax"\n')
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        header, test = writer.split_rasm_sections(path)
+        self.assertEqual(header, [])
+        self.assertTrue(test[0].startswith(".section .code_super_0"))
+
+    def test_code_user_0_before_code_wins(self):
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        with NamedTemporaryFile("w", suffix=".rasm", delete=False) as handle:
+            handle.write(';#test.author name=x\n.section .code_user_0, "ax"\n    nop\n.section .code, "ax"\n')
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        header, test = writer.split_rasm_sections(path)
+        self.assertEqual(len(header), 1)
+        self.assertTrue(test[0].startswith(".section .code_user_0"))
+
+
+class FindAndReplaceParseControlTest(unittest.TestCase):
+    """``;#parse_off`` spans reach the output verbatim, with no rewriting attempted."""
+
+    def _writer(self):
+        from riescue.dtest_framework.pool import Pool
+
+        writer = AssemblyWriter.__new__(AssemblyWriter)
+        writer.featmgr = FeatMgr()
+        writer.pool = Pool()
+        runtime = MagicMock()
+        writer.runtime = runtime
+        return writer, runtime
+
+    def test_span_is_copied_through_untouched(self):
+        writer, runtime = self._writer()
+        text = "\n".join(
+            [
+                ";#parse_off",
+                "    ;#test_passed()",
+                "    .zero 80",
+                ";#parse_on",
+            ]
+        )
+        self.assertEqual(writer.find_and_replace_assembly(text), text.splitlines())
+        runtime.test_passed.assert_not_called()
+
+    def test_directives_outside_the_span_still_expand(self):
+        writer, runtime = self._writer()
+        runtime.test_passed.return_value = ["li x0, 0"]
+        text = "\n".join([";#parse_off", "    .zero 80", ";#parse_on", "    ;#test_passed()"])
+        joined = "\n".join(writer.find_and_replace_assembly(text))
+        self.assertIn("    .zero 80", joined)
+        self.assertIn("li x0, 0", joined)
+
+    def test_unmatched_parse_control_is_rejected(self):
+        writer, runtime = self._writer()
+        with self.assertRaisesRegex(ValueError, "no matching ;#parse_on"):
+            writer.find_and_replace_assembly(";#parse_off\n    nop")
+        with self.assertRaisesRegex(ValueError, ";#parse_on without ;#parse_off"):
+            writer.find_and_replace_assembly(";#parse_on")
 
 
 if __name__ == "__main__":

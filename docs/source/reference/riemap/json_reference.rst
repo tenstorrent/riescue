@@ -60,7 +60,8 @@ An array of physical memory regions (at least one required). Each entry is eithe
 Addresses may be hex strings or integers. Each region must have ``low < high``,
 non-negative bounds, **4 KiB-aligned** endpoints, and addresses within a 56-bit
 physical space. Secure regions back page-table node placement when
-``secure_pt_probability`` is set, and back pages carrying the ``secure`` attribute.
+``secure_pt_probability`` is set, root-frame placement when
+``secure_root_pt_probability`` is set, and pages carrying the ``secure`` attribute.
 (The frontend draws physical addresses with a 52-bit width; secure output PAs may
 have bit 55 set.)
 
@@ -96,6 +97,9 @@ required). Each space has the following fields:
    * - ``secure_pt_probability``
      - ``0``
      - Integer 0--100. Probability that page-table nodes are placed in secure memory. Requires a ``secure`` mmap region.
+   * - ``secure_root_pt_probability``
+     - ``0``
+     - Integer 0--100. Probability that the root frame (satp / hgatp root, or the HPA backing a vsatp root under a G-stage) is placed in secure memory; the root address then carries bit 55. A vsatp GPA never carries bit 55. Separate from ``secure_pt_probability`` because a secure root faults the whole space once secure accesses are disabled. Requires a ``secure`` mmap region.
    * - ``pages``
      - (required)
      - Array of page specifications (at least one; see below).

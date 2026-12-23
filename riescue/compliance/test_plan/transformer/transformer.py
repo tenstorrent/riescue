@@ -5,8 +5,8 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 from coretp import Instruction, TestEnv, InstructionCatalog
-from coretp.isa import Label, Register, RISCV_REGISTERS
-from coretp.rv_enums import PrivilegeMode
+from coretp.isa import Label, Register, RISCV_REGISTERS, RvArch
+from coretp.rv_enums import PrivilegeMode, Xlen
 
 from riescue.compliance.test_plan.types import DiscreteTest, TextSegment, DataSegment, GlobalFunction, DataPage, TestCase, MachineCodeSegment, SupervisorCodeSegment, TextBlock
 from riescue.lib.rand import RandNum
@@ -27,6 +27,24 @@ from riescue.compliance.test_plan.actions.interrupt import AssertInterruptAction
 from riescue.dtest_framework.config import FeatMgr
 
 log = logging.getLogger(__name__)
+
+# InstructionCatalog filters ~1k instructions through an Extension bit-mask per
+# construction; a tp_mode matrix rebuilds one Transformer per seed and the filter
+# alone was ~0.3 s. Catalogs are immutable after __init__, so share by ISA.
+_catalog_cache: dict[tuple[Xlen, frozenset[str]], InstructionCatalog] = {}
+
+
+def instruction_catalog(featmgr: FeatMgr) -> InstructionCatalog:
+    """
+    Catalog of instructions from the cpuconfig's enabled features.
+    """
+    xlen = Xlen.XLEN32 if featmgr.xlen == RV.Xlen.XLEN32 else Xlen.XLEN64
+    extensions = frozenset(featmgr.cpu_config.features.list_enabled_features())
+    catalog = _catalog_cache.get((xlen, extensions))
+    if catalog is None:
+        catalog = InstructionCatalog(RvArch.from_extensions(xlen, extensions))
+        _catalog_cache[(xlen, extensions)] = catalog
+    return catalog
 
 
 @dataclass
@@ -49,12 +67,7 @@ class Transformer:
     :param rng: :class:`RandNum` object to use for randomization.
     """
 
-    # InstructionCatalog(isa) filters ~1k instructions through an Extension bit-mask
-    # per construction; a tp_mode matrix rebuilds one Transformer per seed and the
-    # filter alone was ~0.3 s. Catalogs are immutable after __init__, so share by ISA.
-    _catalog_cache: dict[str, InstructionCatalog] = {}
-
-    def __init__(self, rng: RandNum, mem_reg: MemoryRegistry, featmgr: FeatMgr, isa: str = "rv64i_zicsr"):
+    def __init__(self, rng: RandNum, mem_reg: MemoryRegistry, featmgr: FeatMgr):
         self.rng = rng
         self.mem_reg = mem_reg  # Memory Registry exists for life of Transformer
         self.featmgr = featmgr  # FeatMgr needed for feature discovery
@@ -64,11 +77,7 @@ class Transformer:
         self.legalizer = Legalizer()  # Legalizes Instructions
         self.allocator = Allocator()  # Allocates Instructions into Subroutines
         self.test_harness = TestHarness()  # Adds test harness code
-        catalog = Transformer._catalog_cache.get(isa)
-        if catalog is None:
-            catalog = InstructionCatalog(isa)
-            Transformer._catalog_cache[isa] = catalog
-        self.catalog = catalog
+        self.catalog = instruction_catalog(featmgr)
 
     def transform_tests(self, tests: list[DiscreteTest], env: TestEnv) -> tuple[TextSegment, DataSegment]:
         """
@@ -127,9 +136,9 @@ class Transformer:
             test_blocks.append(test_block)
 
         # Generate privilege mode jump tables
-        machine_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.M, 0xF0001001)
-        supervisor_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.S, 0xF0001002)
-        user_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.U, 0xF0001003)
+        machine_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.M)
+        supervisor_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.S)
+        user_code_segment = self._generate_privilege_code_jump_table(ctx, PrivilegeMode.U)
 
         text_segment = TextSegment(blocks=test_blocks)  # Test code
 
@@ -161,7 +170,6 @@ class Transformer:
         self,
         ctx: LoweringContext,
         mode: PrivilegeMode,
-        syscall_num: int,
     ) -> Optional[TestCase]:
         """
         Generate a jump table for privilege mode code blocks.
@@ -186,13 +194,11 @@ class Transformer:
             j end_{mode}_code
 
         end_{mode}_code:
-            li x31, 0xf0001004
-            ecall
+            OS_RETURN_TO_TEST_MODE
         ```
 
         :param ctx: LoweringContext for transformation
         :param mode: Privilege mode for the code blocks
-        :param syscall_num: The syscall number used to invoke this mode
         :return: TestCase containing the jump table, or None if no code blocks
         """
         block_indices = set(ctx.privilege_block_instructions[mode].keys())
@@ -241,8 +247,7 @@ class Transformer:
 
         # End label - return to test mode via syscall
         lines.append(f"{end_label}:")
-        lines.append("    li x31, 0xf0001004")
-        lines.append("    ecall")
+        lines.append("    OS_RETURN_TO_TEST_MODE")
 
         # Create TestCase from text
         return TestCase.from_text(lines)

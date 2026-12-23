@@ -129,6 +129,24 @@ class TestAllocationResult(unittest.TestCase):
         self.assertTrue(result.space(gpa_space).is_gstage)
         self.assertFalse(result.space(va_space).is_gstage)
 
+    def test_gstage_identity_pagesize_matches_view(self):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        gpa_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        va_space = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, gpa_space)
+        p = b.add_page(Page(space=va_space, addr=AddrSpec(exact=0x2000)))
+        pa = b.add_page(Page(space=b.phys, addr=AddrSpec(exact=0x80030000)))
+        g = b.add_page(Page(space=gpa_space, addr=AddrSpec(relation=SameAs(pa))))
+        nodes = {**_leaf_nodes(), 0: PTNode(page=PTGPage(identity=True)), 1: PTNode(page=PTGPage(pagesize=RV.RiscvPageSizes.S2MB, identity=True))}
+        b.add_mapping(Mapping(src=p, dst=g, pt_nodes=nodes))
+        b.add_mapping(Mapping(src=g, dst=pa, pt_nodes=_leaf_nodes()))
+        g_result = b.build().space(gpa_space)
+        views = list(g_result.gstage_identities())
+        self.assertTrue(views)
+        for view in views:
+            self.assertEqual(g_result.gstage_identity_pagesize(view.gpa), view.pagesize)
+        with self.assertRaises(KeyError):
+            g_result.gstage_identity_pagesize(0xDEAD000)
+
     def test_pte_entries_cover_every_table_pte(self):
         b, s1, _pages = _single(n=3)
         result = b.build()

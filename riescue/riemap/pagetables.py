@@ -9,10 +9,8 @@ from typing import TYPE_CHECKING, Iterable, Optional
 
 import riescue.lib.common as common
 import riescue.lib.enums as RV
-import riescue.lib.raw_attributes as raw_attributes
-from riescue.lib.rand import RandNum
 from riescue.riemap.config import PagingParams
-from riescue.riemap.attributes import PTE_BASES, pt_attrs_schema
+from riescue.riemap.attributes import PageAttrs, pt_attrs_schema
 from riescue.riemap.addrgen import AddrGen
 from riescue.riemap import resolve
 from riescue.riemap.errors import ConstraintConflict, FailureKind, FailureParticipant, FailurePhase, FailureSite
@@ -60,10 +58,51 @@ def gstage_nonleaf_geometry(page: "Page", g_mode: RV.RiscvPagingModes, pt_level:
     )
 
 
+def _pack_pte_bits(v, r, w, x, u, g, a, d, rsw, reserved, pbmt, n) -> int:
+    """Pack PTE attribute bits (everything but the PPN): flags as ``bool``, fields masked."""
+    return (
+        (1 if v else 0)
+        | (2 if r else 0)
+        | (4 if w else 0)
+        | (8 if x else 0)
+        | (0x10 if u else 0)
+        | (0x20 if g else 0)
+        | (0x40 if a else 0)
+        | (0x80 if d else 0)
+        | ((rsw & 0x3) << 8)
+        | ((reserved & 0x7F) << 54)
+        | ((pbmt & 0x3) << 61)
+        | ((1 << 63) if n else 0)
+    )
+
+
 @functools.lru_cache(maxsize=None)
-def _level_attr_names(level: int) -> "tuple[tuple[str, str], ...]":
-    """``(attr, attr_level{level})`` pairs a :class:`PTAttrs` at ``level`` copies down."""
-    return tuple((attr, f"{attr}_level{level}") for attr in PTE_BASES)
+def _level_defaults(level: int) -> "tuple[Optional[int], ...]":
+    """Schema defaults of ``{attr}_level{level}`` in :func:`_pack_pte_bits` argument order."""
+    order = ("v", "r", "w", "x", "u", "g", "a", "d", "rsw", "reserved", "pbmt", "n")
+    return tuple(PTAttrs.base_attrs[f"{attr}_level{level}"] for attr in order)
+
+
+def packed_level_attrs(page_attrs: PageAttrs, level: int) -> int:
+    """``PTAttrs(level=level, page=...).get_value()`` straight from a page's attrs."""
+    b = page_attrs.level[level]
+    dv, dr, dw, dx, du, dg, da, dd, drsw, dreserved, dpbmt, dn = _level_defaults(level)
+    v, r, w, x, u, g, a, d = b.v, b.r, b.w, b.x, b.u, b.g, b.a, b.d
+    rsw, reserved, pbmt, n = b.rsw, b.reserved, b.pbmt, b.n
+    return _pack_pte_bits(
+        dv if v is None else v,
+        dr if r is None else r,
+        dw if w is None else w,
+        dx if x is None else x,
+        du if u is None else u,
+        dg if g is None else g,
+        da if a is None else a,
+        dd if d is None else d,
+        drsw if rsw is None else rsw,
+        dreserved if reserved is None else reserved,
+        dpbmt if pbmt is None else pbmt,
+        dn if n is None else n,
+    )
 
 
 class PTTable:
@@ -129,85 +168,87 @@ class PTTable:
         return self.table.values()
 
 
-class PTAttrs(raw_attributes.RawAttributes):
-    """
-    Model pagetable attributes for a given page
+class PTAttrs:
+    """One PTE's own fields, resolved from its declaring page at ``level``.
 
-    Only the PTE's own fields are materialized. The complete schema is the
-    ``{attr} x level x glevel`` cross product, while one PTE reads only a
-    small subset. :meth:`__getattr__` resolves other schema keys from the
-    declaring page on demand using page-value-then-schema-default precedence.
+    Fields missing from the page's level record take the schema default. Only the
+    fields in :attr:`own_attrs` exist; writing any of them drops the cached packing.
     """
 
     base_attrs: dict[str, Optional[int]] = pt_attrs_schema()
     # The PTE's own fields: everything in the schema that is not a per-level declaration.
     own_attrs: dict[str, Optional[int]] = {key: value for key, value in base_attrs.items() if "level" not in key}
 
-    def __init__(self, rng: RandNum, featmgr: PagingParams, level: int, page: "Optional[Page]" = None, leaf: bool = False):
-        page_attrs = page.attrs if page is not None else {}
+    v: int
+    r: int
+    w: int
+    x: int
+    u: int
+    g: int
+    a: int
+    d: int
+    rsw: int
+    reserved: int
+    pbmt: int
+    n: int
+    secure: Optional[int]
+
+    def __init__(self, level: int, page: "Optional[Page]" = None):
         values = self.__dict__
-        # Set before anything can miss on an attribute lookup: __getattr__ reads it.
-        values["_page_attrs"] = page_attrs
-        # What ``RawAttributes.__init__`` published for ``get``/``set``/``set_*`` validation.
-        raw_attributes.RawAttributes.valid_attrs = PTAttrs.base_attrs
         values.update(PTAttrs.own_attrs)
-        self.featmgr: PagingParams = featmgr
-        self.leaf: bool = leaf
 
-        for attr_name in PTAttrs.own_attrs:
-            value = page_attrs.get(attr_name)
-            # None means that the schema default remains in effect.
-            if value is not None:
-                values[attr_name] = value
+        # None means that the schema default remains in effect.
+        dv, dr, dw, dx, du, dg, da, dd, drsw, dreserved, dpbmt, dn = _level_defaults(level)
+        if page is None:
+            v = r = w = x = u = g = a = d = rsw = reserved = pbmt = n = None
+        else:
+            page_attrs = page.attrs
+            secure = page_attrs.secure
+            if secure is not None:
+                values["secure"] = secure
+            b = page_attrs.level[level]
+            v, r, w, x, u, g, a, d = b.v, b.r, b.w, b.x, b.u, b.g, b.a, b.d
+            rsw, reserved, pbmt, n = b.rsw, b.reserved, b.pbmt, b.n
+        values["v"] = dv if v is None else v
+        values["r"] = dr if r is None else r
+        values["w"] = dw if w is None else w
+        values["x"] = dx if x is None else x
+        values["u"] = du if u is None else u
+        values["g"] = dg if g is None else g
+        values["a"] = da if a is None else a
+        values["d"] = dd if d is None else d
+        values["rsw"] = drsw if rsw is None else rsw
+        values["reserved"] = dreserved if reserved is None else reserved
+        values["pbmt"] = dpbmt if pbmt is None else pbmt
+        values["n"] = dn if n is None else n
 
-        # Resolve each PTE field from its level-specific declaration. A/D and
-        # PBMT policy is established by the declaring layer; table construction
-        # remains deterministic.
-        defaults = PTAttrs.base_attrs
-        for attr, level_attr in _level_attr_names(level):
-            value = page_attrs.get(level_attr)
-            values[attr] = defaults[level_attr] if value is None else value
-
-    def __getattr__(self, name):
-        """Resolve a per-level schema key that ``__init__`` did not materialize."""
-        if name in PTAttrs.base_attrs:
-            value = self.__dict__["_page_attrs"].get(name)
-            return PTAttrs.base_attrs[name] if value is None else value
-        return super().__getattr__(name)
-
-    def __str__(self) -> str:
-        return ", ".join(f"{attr}={int(self.get(attr))}" for attr in PTAttrs.own_attrs)
+    def __setattr__(self, name, value) -> None:
+        if name not in PTAttrs.own_attrs:
+            raise AttributeError(f"{type(self).__name__} has no field {name}")
+        values = self.__dict__
+        values[name] = value
+        values.pop("_packed", None)
 
     def get_value(self) -> int:
-        value = 0
-        if TYPE_CHECKING:
-            assert isinstance(self.rsw, int)
-            assert isinstance(self.reserved, int)
-            assert isinstance(self.pbmt, int)
-            assert isinstance(self.n, int)
-            assert isinstance(self.v, int)
-            assert isinstance(self.r, int)
-            assert isinstance(self.w, int)
-            assert isinstance(self.x, int)
-            assert isinstance(self.u, int)
-            assert isinstance(self.g, int)
-            assert isinstance(self.a, int)
-            assert isinstance(self.d, int)
-
-        value |= common.set_bitn(original=value, bit=0, value=bool(self.v))
-        value |= common.set_bitn(original=value, bit=1, value=bool(self.r))
-        value |= common.set_bitn(original=value, bit=2, value=bool(self.w))
-        value |= common.set_bitn(original=value, bit=3, value=bool(self.x))
-        value |= common.set_bitn(original=value, bit=4, value=bool(self.u))
-        value |= common.set_bitn(original=value, bit=5, value=bool(self.g))
-        value |= common.set_bitn(original=value, bit=6, value=bool(self.a))
-        value |= common.set_bitn(original=value, bit=7, value=bool(self.d))
-        value |= common.set_bits(original_value=value, bit_hi=9, bit_lo=8, value=self.rsw)
-        value |= common.set_bits(original_value=value, bit_hi=60, bit_lo=54, value=self.reserved)
-        value |= common.set_bits(original_value=value, bit_hi=62, bit_lo=61, value=self.pbmt)
-        value |= common.set_bitn(original=value, bit=63, value=bool(self.n))
-
-        return value
+        values = self.__dict__
+        packed = values.get("_packed")
+        if packed is None:
+            packed = _pack_pte_bits(
+                values["v"],
+                values["r"],
+                values["w"],
+                values["x"],
+                values["u"],
+                values["g"],
+                values["a"],
+                values["d"],
+                values["rsw"],
+                values["reserved"],
+                values["pbmt"],
+                values["n"],
+            )
+            values["_packed"] = packed
+        return packed
 
 
 class PTEntry:
@@ -239,14 +280,8 @@ class PTEntry:
     def get_base_addr(self) -> int:
         return self.target_addr
 
-    def get_pt_attrs(self) -> PTAttrs:
-        return self.pt_attr
-
     def get_value(self) -> int:
-        log.debug(f"PTEntry: get_value: {self.target_addr:x}, " f"{self.pt_attr.get_value():x}")
-        val = ((self.target_addr >> 12) << 10) | self.pt_attr.get_value()
-
-        return val
+        return ((self.target_addr >> 12) << 10) | self.pt_attr.get_value()
 
 
 class Pagetables:
@@ -267,7 +302,7 @@ class Pagetables:
     def set_level(self) -> None:
         self.max_levels = self.page_map.max_levels
 
-    def create_pagetables(self, rng: RandNum) -> None:
+    def create_pagetables(self) -> None:
         """
         For a given linear address and physical address, create pagetables
         for a page in given page_map
@@ -287,13 +322,13 @@ class Pagetables:
         for _ in range(self.max_levels - 1):
             if current_level == self.page.pt_leaf_level or basetable is None:
                 break
-            basetable = self._create_pt_non_leaf(rng, pt_level=current_level, base_table=basetable)
+            basetable = self._create_pt_non_leaf(pt_level=current_level, base_table=basetable)
             current_level -= 1
 
         # Create the leaf entry
         # basrtable can be None if we had an overlap with another address with different pagesize
         if basetable is not None:
-            self._create_pt_leaf(rng, base_table=basetable, pt_level=current_level)
+            self._create_pt_leaf(base_table=basetable, pt_level=current_level)
 
     def _pte_conflict(
         self,
@@ -332,14 +367,11 @@ class Pagetables:
             hints=hints,
         )
 
-    def _create_pt_non_leaf(self, rng: RandNum, pt_level: int, base_table: PTTable) -> Optional[PTTable]:
+    def _create_pt_non_leaf(self, pt_level: int, base_table: PTTable) -> Optional[PTTable]:
         """
         Create the non-leaf pt_entry
           - no-leaf entry is marked with XWR=3'b000 in the entry
         """
-        # Since we are creating non-leaf entry, clear X/W/R bits
-        pt_attr = PTAttrs(rng=rng, featmgr=self.featmgr, level=pt_level, page=self.page)
-
         # Locate the slot for this walk level.
         index = self.calc_index_from_va(level=pt_level)
 
@@ -383,7 +415,7 @@ class Pagetables:
                         context={"existing_target": pt_entry.get_base_addr(), "new_target": self.page.phys_addr},
                         hints=("Split or remove the coarse leaf, or move the finer mapping outside its span.",),
                     )
-                intended_leaf = PTAttrs(rng=rng, featmgr=self.featmgr, level=pt_level, page=self.page, leaf=True)
+                intended_leaf = PTAttrs(level=pt_level, page=self.page)
                 if pt_entry.pt_attr.get_value() != intended_leaf.get_value():
                     raise self._pte_conflict(
                         f"page-table leaf/deeper conflict at index 0x{index:x} in frame 0x{base_table.base_addr:x} "
@@ -401,12 +433,14 @@ class Pagetables:
                     )
                 return None
             intended_child = pinned_base if pinned_base is not None else pt_entry.get_base_addr()
+            # Most walks restate an existing pointer: compare packed bits without a PTAttrs.
+            new_attr = packed_level_attrs(self.page.attrs, pt_level)
             if pt_entry.get_base_addr() != intended_child:
                 raise self._pte_conflict(
                     f"page-table non-leaf slot conflict at index 0x{index:x} in frame 0x{base_table.base_addr:x} "
                     f"(level {pt_level}, page 0x{self.page.lin_addr:x}->0x{self.page.phys_addr:x}): "
                     f"existing (base 0x{pt_entry.get_base_addr():x}, attr 0x{pt_entry.pt_attr.get_value():x}) "
-                    f"vs new (base 0x{intended_child:x}, attr 0x{pt_attr.get_value():x})",
+                    f"vs new (base 0x{intended_child:x}, attr 0x{new_attr:x})",
                     kind=FailureKind.PTE_SLOT,
                     summary="One non-leaf PTE is pinned to two different child-table frames.",
                     reason="Mappings sharing this slot must follow the same child table, but their required frame bases differ.",
@@ -417,11 +451,10 @@ class Pagetables:
                     hints=("Use the same pinned frame for both mappings, or move one mapping to a different parent slot.",),
                 )
             existing_attr = pt_entry.pt_attr.get_value()
-            new_attr = pt_attr.get_value()
             if existing_attr != new_attr:
                 default_attr = _DEFAULT_POINTER_PTE_VALUE
                 if existing_attr == default_attr:
-                    pt_entry.pt_attr = pt_attr
+                    pt_entry.pt_attr = PTAttrs(level=pt_level, page=self.page)
                 elif new_attr != default_attr:
                     raise self._pte_conflict(
                         f"page-table non-leaf slot conflict at index 0x{index:x} in frame 0x{base_table.base_addr:x} "
@@ -490,7 +523,7 @@ class Pagetables:
 
             pt_entry = PTEntry(
                 basetable=next_basetable,
-                pt_attr=pt_attr,
+                pt_attr=PTAttrs(level=pt_level, page=self.page),
                 level=pt_level,
                 target_addr=input_addr,
             )
@@ -522,13 +555,13 @@ class Pagetables:
         # STEE alias bit is a property of the frame, not the span geometry.
         return (translated & ~_SECURE_ALIAS_BIT) == (phys_addr & ~_SECURE_ALIAS_BIT)
 
-    def _create_pt_leaf(self, rng: RandNum, base_table: PTTable, pt_level: int) -> None:
+    def _create_pt_leaf(self, base_table: PTTable, pt_level: int) -> None:
         """
         Create the leaf pt_entry
         """
         # PBMT policy is supplied through the page's ``pbmt`` and
         # ``pbmt_level*`` attributes, keeping table construction deterministic.
-        pt_attr = PTAttrs(rng=rng, featmgr=self.featmgr, level=pt_level, page=self.page, leaf=True)
+        pt_attr = PTAttrs(level=pt_level, page=self.page)
 
         index = self.calc_index_from_va(level=pt_level)
 
@@ -544,13 +577,14 @@ class Pagetables:
             # Auto-set N unless the page resolved n=0. The base ``n`` key is the authoritative
             # answer (``_install_pt_node_attrs`` writes the resolved 0/1 for every 64 KiB
             # mapping); a missing key means no mapping declared one.
-            if self.page.attrs.get("n") is None or self.page.attrs.get("n") == 1:
-                pt_attr.n = 1  # type: ignore[attr-defined]
+            n = self.page.attrs.page.n
+            if n is None or n == 1:
+                pt_attr.n = 1
 
             # 16 contiguous PTEs starting at the 16-entry aligned boundary; the block is the
             # packing unit -- an occupied slot must match (idempotent) or it is a conflict.
             base_index = index & ~0xF
-            napot = bool(pt_attr.n)  # type: ignore[attr-defined]
+            napot = bool(pt_attr.n)
             # With N=1 every PTE in the block is identical and carries the NAPOT encoding
             # PPN[3:0] = 0x8 (bits [15:12]); the hardware substitutes VPN[3:0] for those bits
             # at translation time. With N=0 there is no Svnapot: the encoding would be read as
@@ -562,9 +596,9 @@ class Pagetables:
             for i in range(16):
                 napot_index = base_index + i
                 entry_phys = napot_base if napot else napot_base + (i << 12)
-                napot_leaf_basetable = PTTable(base_addr=entry_phys, leaf=True)
-                napot_pt_attr = PTAttrs(rng=rng, featmgr=self.featmgr, level=pt_level, page=self.page, leaf=True)
-                napot_pt_attr.n = pt_attr.n  # type: ignore[attr-defined]
+                napot_leaf_basetable = PTTable(base_addr=entry_phys)
+                napot_pt_attr = PTAttrs(level=pt_level, page=self.page)
+                napot_pt_attr.n = pt_attr.n
                 napot_entry = PTEntry(basetable=napot_leaf_basetable, pt_attr=napot_pt_attr, level=pt_level)
                 napot_entry.leaf = True
                 if base_table.entry_exists(napot_index):
@@ -572,11 +606,11 @@ class Pagetables:
                 else:
                     base_table.insert_entry(entry=napot_entry, index=napot_index)
 
-            log.debug(f"insert 64KB leaf entries base_index {base_index:x} at level {pt_level} into {base_table.base_addr:x}, N={pt_attr.n}")  # type: ignore[attr-defined]
+            log.debug("insert 64KB leaf entries base_index %x at level %d into %x, N=%s", base_index, pt_level, base_table.base_addr, pt_attr.n)
             assert napot_entry is not None
             pt_entry = napot_entry
         else:
-            leaf_basetable = PTTable(base_addr=phys_addr, leaf=True)
+            leaf_basetable = PTTable(base_addr=phys_addr)
             pt_entry = PTEntry(basetable=leaf_basetable, pt_attr=pt_attr, level=pt_level)
             # Also mark the pt_entry as leaf, so we can error out if any other address tried to use this as non-leaf
             pt_entry.leaf = True
@@ -584,7 +618,7 @@ class Pagetables:
                 pt_entry = self._pack_leaf(base_table, index, pt_entry, phys_addr, pt_level)
             else:
                 base_table.insert_entry(entry=pt_entry, index=index)
-            log.debug(f"insert leaf entry {pt_entry.get_base_addr():x} at index {index*8:x} at level {pt_level} into {base_table.base_addr:x}")
+            log.debug("insert leaf entry %x at index %x at level %d into %x", pt_entry.get_base_addr(), index * 8, pt_level, base_table.base_addr)
 
     def _pack_leaf(self, base_table: PTTable, index: int, candidate: "PTEntry", phys_addr: int, pt_level: int) -> "PTEntry":
         """Pack a leaf PTE into an already-occupied slot: reuse the existing entry when it
@@ -640,11 +674,6 @@ class Pagetables:
         level) pair only ever needs one identity leaf per target) lives in the
         target ``PageMap.add_raw_pt_page``, keyed on the resolved address.
         """
-        # A non-identity G-stage space is populated with explicit requests; do not
-        # synthesize identity mappings for it.
-        if not self.page_map.emit_gstage_identity:
-            return
-
         if base_addr is None or backing_addr is None:
             raise ValueError("GPA or physical backing is None for g-stage frame emission")
 

@@ -4724,6 +4724,384 @@
                }
           }
      },
+     "pmpcfg4": {
+          "name": "pmpcfg4",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3A4",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp23cfg": {
+                    "fields-name": "pmp23cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp22cfg": {
+                    "fields-name": "pmp22cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp21cfg": {
+                    "fields-name": "pmp21cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp20cfg": {
+                    "fields-name": "pmp20cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp19cfg": {
+                    "fields-name": "pmp19cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp18cfg": {
+                    "fields-name": "pmp18cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp17cfg": {
+                    "fields-name": "pmp17cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp16cfg": {
+                    "fields-name": "pmp16cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpcfg6": {
+          "name": "pmpcfg6",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3A6",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp31cfg": {
+                    "fields-name": "pmp31cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp30cfg": {
+                    "fields-name": "pmp30cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp29cfg": {
+                    "fields-name": "pmp29cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp28cfg": {
+                    "fields-name": "pmp28cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp27cfg": {
+                    "fields-name": "pmp27cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp26cfg": {
+                    "fields-name": "pmp26cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp25cfg": {
+                    "fields-name": "pmp25cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp24cfg": {
+                    "fields-name": "pmp24cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpcfg8": {
+          "name": "pmpcfg8",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3A8",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp39cfg": {
+                    "fields-name": "pmp39cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp38cfg": {
+                    "fields-name": "pmp38cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp37cfg": {
+                    "fields-name": "pmp37cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp36cfg": {
+                    "fields-name": "pmp36cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp35cfg": {
+                    "fields-name": "pmp35cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp34cfg": {
+                    "fields-name": "pmp34cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp33cfg": {
+                    "fields-name": "pmp33cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp32cfg": {
+                    "fields-name": "pmp32cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpcfg10": {
+          "name": "pmpcfg10",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3AA",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp47cfg": {
+                    "fields-name": "pmp47cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp46cfg": {
+                    "fields-name": "pmp46cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp45cfg": {
+                    "fields-name": "pmp45cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp44cfg": {
+                    "fields-name": "pmp44cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp43cfg": {
+                    "fields-name": "pmp43cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp42cfg": {
+                    "fields-name": "pmp42cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp41cfg": {
+                    "fields-name": "pmp41cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp40cfg": {
+                    "fields-name": "pmp40cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpcfg12": {
+          "name": "pmpcfg12",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3AC",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp55cfg": {
+                    "fields-name": "pmp55cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp54cfg": {
+                    "fields-name": "pmp54cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp53cfg": {
+                    "fields-name": "pmp53cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp52cfg": {
+                    "fields-name": "pmp52cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp51cfg": {
+                    "fields-name": "pmp51cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp50cfg": {
+                    "fields-name": "pmp50cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp49cfg": {
+                    "fields-name": "pmp49cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp48cfg": {
+                    "fields-name": "pmp48cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpcfg14": {
+          "name": "pmpcfg14",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3AE",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "pmp63cfg": {
+                    "fields-name": "pmp63cfg",
+                    "fields-width": 8,
+                    "fields-range": "63:56",
+                    "reset value": 0.0
+               },
+               "pmp62cfg": {
+                    "fields-name": "pmp62cfg",
+                    "fields-width": 8,
+                    "fields-range": "55:48",
+                    "reset value": 0.0
+               },
+               "pmp61cfg": {
+                    "fields-name": "pmp61cfg",
+                    "fields-width": 8,
+                    "fields-range": "47:40",
+                    "reset value": 0.0
+               },
+               "pmp60cfg": {
+                    "fields-name": "pmp60cfg",
+                    "fields-width": 8,
+                    "fields-range": "39:32",
+                    "reset value": 0.0
+               },
+               "pmp59cfg": {
+                    "fields-name": "pmp59cfg",
+                    "fields-width": 8,
+                    "fields-range": "31:24",
+                    "reset value": 0.0
+               },
+               "pmp58cfg": {
+                    "fields-name": "pmp58cfg",
+                    "fields-width": 8,
+                    "fields-range": "23:16",
+                    "reset value": 0.0
+               },
+               "pmp57cfg": {
+                    "fields-name": "pmp57cfg",
+                    "fields-width": 8,
+                    "fields-range": "15:8",
+                    "reset value": 0.0
+               },
+               "pmp56cfg": {
+                    "fields-name": "pmp56cfg",
+                    "fields-width": 8,
+                    "fields-range": "7:0",
+                    "reset value": 0.0
+               }
+          }
+     },
      "pmpaddr0": {
           "name": "pmpaddr0",
           "visibility": "External",
@@ -5045,6 +5423,1014 @@
           "type": "ISA",
           "Sub Category": "I_Ext",
           "address": "3BF",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr16": {
+          "name": "pmpaddr16",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C0",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr17": {
+          "name": "pmpaddr17",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C1",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr18": {
+          "name": "pmpaddr18",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C2",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr19": {
+          "name": "pmpaddr19",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C3",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr20": {
+          "name": "pmpaddr20",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C4",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr21": {
+          "name": "pmpaddr21",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C5",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr22": {
+          "name": "pmpaddr22",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C6",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr23": {
+          "name": "pmpaddr23",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C7",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr24": {
+          "name": "pmpaddr24",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C8",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr25": {
+          "name": "pmpaddr25",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3C9",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr26": {
+          "name": "pmpaddr26",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CA",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr27": {
+          "name": "pmpaddr27",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CB",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr28": {
+          "name": "pmpaddr28",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CC",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr29": {
+          "name": "pmpaddr29",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CD",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr30": {
+          "name": "pmpaddr30",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CE",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr31": {
+          "name": "pmpaddr31",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3CF",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr32": {
+          "name": "pmpaddr32",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D0",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr33": {
+          "name": "pmpaddr33",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D1",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr34": {
+          "name": "pmpaddr34",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D2",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr35": {
+          "name": "pmpaddr35",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D3",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr36": {
+          "name": "pmpaddr36",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D4",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr37": {
+          "name": "pmpaddr37",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D5",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr38": {
+          "name": "pmpaddr38",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D6",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr39": {
+          "name": "pmpaddr39",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D7",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr40": {
+          "name": "pmpaddr40",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D8",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr41": {
+          "name": "pmpaddr41",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3D9",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr42": {
+          "name": "pmpaddr42",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DA",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr43": {
+          "name": "pmpaddr43",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DB",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr44": {
+          "name": "pmpaddr44",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DC",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr45": {
+          "name": "pmpaddr45",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DD",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr46": {
+          "name": "pmpaddr46",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DE",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr47": {
+          "name": "pmpaddr47",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3DF",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr48": {
+          "name": "pmpaddr48",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E0",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr49": {
+          "name": "pmpaddr49",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E1",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr50": {
+          "name": "pmpaddr50",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E2",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr51": {
+          "name": "pmpaddr51",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E3",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr52": {
+          "name": "pmpaddr52",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E4",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr53": {
+          "name": "pmpaddr53",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E5",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr54": {
+          "name": "pmpaddr54",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E6",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr55": {
+          "name": "pmpaddr55",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E7",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr56": {
+          "name": "pmpaddr56",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E8",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr57": {
+          "name": "pmpaddr57",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3E9",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr58": {
+          "name": "pmpaddr58",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3EA",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr59": {
+          "name": "pmpaddr59",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3EB",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr60": {
+          "name": "pmpaddr60",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3EC",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr61": {
+          "name": "pmpaddr61",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3ED",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr62": {
+          "name": "pmpaddr62",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3EE",
+          "size": 64.0,
+          "software-type": "WARL",
+          "software-read": "R",
+          "software-write": "W",
+          "Accessibility": "Machine",
+          "ISS_Support": "No",
+          "sub-fields": {
+               "address": {
+                    "fields-name": "address",
+                    "fields-width": 54,
+                    "fields-range": "53:0",
+                    "reset value": 0.0
+               }
+          }
+     },
+     "pmpaddr63": {
+          "name": "pmpaddr63",
+          "visibility": "External",
+          "type": "ISA",
+          "Sub Category": "I_Ext",
+          "address": "3EF",
           "size": 64.0,
           "software-type": "WARL",
           "software-read": "R",

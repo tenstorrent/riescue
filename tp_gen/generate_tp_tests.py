@@ -71,9 +71,9 @@ class Environment:
 
     def run_dir(self, feature: str, seed: int, testsuite_dir: Path) -> Path:
         """
-        Every seed gets its own directory. RiescueD writes rvmodel_macros.h and
-        riescue_aplic_mmr.h into the run dir under fixed, non-seed-prefixed
-        names, so two seeds sharing a directory race on those two files.
+        Every seed gets its own directory. RiescueD writes rvmodel_macros.h into
+        the run dir under a fixed, non-seed-prefixed name, so two seeds sharing a
+        directory race on that file.
         """
         feature_dir = testsuite_dir / feature
         privilege = PRIVILEGE_NAMES[self.privilege]

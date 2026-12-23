@@ -2,9 +2,9 @@ RieMap User Guide
 =================
 
 This guide covers the :class:`~riescue.riemap.builder.PageTableBuilder` Python API:
-single- and two-stage translations, aliasing, page attributes, and address
-constraints. For the underlying concepts see :doc:`/reference/riemap/model`; for a
-first example see the :doc:`tutorial </tutorials/riemap/index>`.
+single- and two-stage translations, aliasing, page attributes, address constraints,
+and failure reports. For the underlying concepts see :doc:`/reference/riemap/model`;
+for a first example see the :doc:`tutorial </tutorials/riemap/index>`.
 
 Typical build sequence:
 
@@ -292,14 +292,19 @@ preferred. A scalar is always a hard requirement.
        identity=True,
    )
 
-RieMap tries the preferred value first and may use an alternative when required by
-sharing, address pressure, or topology. It resolves the choice before computing the
-frame's translated coverage; that resolved coverage is then a hard correctness
-constraint. An empty ``alternatives`` tuple is legal but equivalent to a hard scalar.
+RieMap tries the preferred value first. When the frame cannot be placed at that size,
+or the placement leads to a conflict elsewhere, the search backtracks to the other
+legal pagesizes, largest first (here 2 MiB, then 4 KiB), and as a last
+resort retries with every such frame at its smallest legal pagesize. The preference is
+read from the mappings sharing the frame when the search places it; a mapping that
+joins the frame afterwards must allow the chosen size but cannot change it. Each
+candidate's translated coverage is a hard correctness constraint while that candidate
+is tried. An empty ``alternatives`` tuple is legal but equivalent to a hard scalar.
 
 Choices can also be used for choice-valued ``PTNode.attrs``. Use
 ``PTNode.choice=Choice(...)`` when attributes are correlated and must switch as one
-whole-node variant rather than field by field. See
+whole-node variant rather than field by field. Attribute choices are not searched: they
+resolve once, to the value the most sharers of the node prefer. See
 :ref:`Hard constraints and choices <riemap-choice-model>` for the model contract.
 
 .. _riemap-pt-nodes:
@@ -467,6 +472,112 @@ with :meth:`~riescue.riemap.result.AllocationResult.region_base`.
    addr = result.address(probe)
    assert base <= addr < base + region.size
 
+Spans and needs-regions
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``Page.span`` (:class:`~riescue.riemap.request.Span`) names the bytes inside a page a
+consumer addresses: ``size`` bytes at an ``offset`` that is a multiple of ``align``,
+drawn by RieMap once the page is placed unless pinned. ``and_mask`` / ``or_mask``
+constrain the span's start address like an ``AddrSpec``'s. The span stays inside the bytes
+the page backs (``reserve_size``, else its pagesize). The same offset carries to every
+source page of the page's mapping chain, so it stays inside the smallest leaf on the way;
+:meth:`~riescue.riemap.result.AllocationResult.span_of` reports ``(start, size)`` for each.
+
+``Page.needs`` maps an :class:`~riescue.riemap.request.AttrDomain` (compared by identity; one
+per kind of region, e.g. one for PMA and one for PMP) to a
+:class:`~riescue.riemap.request.MemoryRegion` the span must lie in. Needs
+apply to physical pages (the HPA of a two-stage chain) and are not added to the builder.
+A floating needs-region is NAPOT (``align == size``, a power of two) and either contains
+the page (``size >= max(pagesize, reserve_size)``) or lies inside it, so a 64 B region can
+sit inside a 2 MiB page and a 4 KiB page inside a 64 KiB region. A fixed needs-region
+may straddle the page. Regions of one domain stay disjoint; regions of different domains
+nest. No other page or page-table frame lands in a floating needs-region. Contradictions
+(a span larger than a region, fixed regions leaving no room, a region that contains one
+member and lies inside another, or one that would nest inside a larger needs-region of its
+pages while it also has ``region`` / ``within`` members) fail instead of resizing anything.
+The search only keeps a page base that leaves its span and interior regions a placement.
+Floating needs-regions that contain their pages are placed before the search, so when a solve
+with any floating needs-region fails, the builder reruns the whole allocation on fresh draws
+(up to 8 attempts in total) before raising. Failures name the needs-region, its domain and the
+region it clashes with; name a domain in them with ``error.add_labels({domain: "..."})``.
+
+.. code-block:: python
+
+   PMA, PMP = AttrDomain(), AttrDomain()
+   pma = MemoryRegion(size=0x1000, align=0x1000)
+   pmp = MemoryRegion(size=0x40, align=0x40)
+   pa = builder.add_page(Page(space=builder.phys, pagesize=RV.RiscvPageSizes.S2MB,
+                              span=Span(size=0x40, align=0x40), needs={PMA: pma, PMP: pmp}))
+   result = builder.build()
+   start, size = result.span_of(pa)
+   assert result.region_base(pmp) <= start and start + size <= result.region_base(pmp) + 0x40
+
+.. _riemap-attribute-domains:
+
+Attribute domains
+~~~~~~~~~~~~~~~~~
+
+An :class:`~riescue.riemap.request.AttrDomain` with a
+:class:`~riescue.riemap.labels.LabelSpace` lets a page or page-table frame say what it needs
+and leaves the region to RieMap. A :class:`~riescue.riemap.request.Need` carries a cube (the
+labels it accepts); the domain says which labels a new region may take (``legal``, most
+preferred first), how many regions may be created (``budget``), the smallest size of one
+(``min_region``) and the regions that already exist (``hosts``). Labels are opaque to RieMap.
+
+.. code-block:: python
+
+   from riescue.riemap.labels import AttrField, LabelSpace
+   from riescue.riemap.request import AttrDomain, Host, Need
+
+   space = LabelSpace((AttrField("kind", ("ram", "device")), AttrField("write", (False, True), ordered=True)))
+   ram_ro = space.label({"kind": "ram", "write": False})
+   rom = Host(region=MemoryRegion(size=0x10000, base=0x8000_0000), label=ram_ro)
+   attrs = AttrDomain(space=space, legal=(space.label({"kind": "ram", "write": True}), ram_ro), budget=4, hosts=(rom,))
+
+   read_only = Need(space.cube({"write": [False]}), share="ro")
+   page = builder.add_page(Page(space=builder.phys, needs={attrs: read_only}))
+   leaf = PTNode(attrs=leaf_attrs, needs={attrs: Need(space.cube({"kind": ["ram"]}), size=0x1000, share="tables")})
+
+   plan = builder.resolve_domains()          # which region serves each need; nothing is placed
+   result = builder.build()
+   placed = result.domain_region(page, attrs)  # base, size, labels, created, host, members
+
+:meth:`~riescue.riemap.builder.PageTableBuilder.resolve_domains` binds members in declaration
+order (pages, page-table frames, root frames, then ``join`` needs), each to the first of:
+
+1. **A host**: the first one, in the order offered, whose label satisfies the cube, whose
+   ``option`` equals the need's, that is large enough and has room left, that ends inside
+   the member's address width and, for a page-table frame, lies in DRAM. A host with
+   ``label=None`` is settable: the first need it serves fixes its label to the first legal one
+   the cube admits.
+   Hosts may overlap. A page served by a host stays out of every other labelled host that
+   overlaps it without covering it (``PlannedRegion.shadows``), and out of the builder's
+   ``excluded_regions``, except one that covers the host itself.
+2. **A region created earlier** for an equal ``(cube, option, share)`` by a member with the same
+   address qualifiers and of the same kind (page or page-table frame). A ``share`` of ``None``
+   never shares.
+3. **A new region**, labelled with the first legal label that satisfies the cube and counted
+   against the budget.
+
+Otherwise :class:`~riescue.riemap.domains.DomainConflict` names the member, the domain and
+the reason (:class:`~riescue.riemap.domains.NeedFailure`): the cube leaves a field no value, no
+legal label has the requested field, or no region is left to create.
+
+A member that needs several domains at once gets one region labelled in each and counted
+against each budget; it does not use hosts. A need with an ``exact_size`` gets a region of
+exactly that size (rounded up to a power of two and to ``min_region``) that nothing shares; a
+page with one gets a region per domain and its ``span`` lies in each, as with needs-regions
+above. A ``join`` need creates nothing: it rides in a region another need created, picked at
+random among those whose labels satisfy its cubes, and is dropped when there is none.
+
+A created region is a power of two, aligned to its size, at least ``min_region`` and large
+enough for every member (each counted as the larger of its bytes and its alignment), plus one
+spare frame per frame size when it holds page-table frames. Its address qualifiers are those
+of its member pages. The plan and the result list every region that serves a need, with the
+members bound to it: pages, the :class:`~riescue.riemap.request.PTNode` of a frame, and
+``(space, g-level or None)`` for a root declared with ``Space.root_needs`` /
+``root_g_needs``.
+
 Excluding windows from automatic allocation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -535,3 +646,110 @@ Reading back a build
 print or log something human-readable, keep a ``dict`` mapping each ``Page``/``Space``
 to a label as you build it, and look names up by the same object you pass to
 ``AllocationResult``.
+
+.. _riemap-when-placement-fails:
+
+When placement fails
+--------------------
+
+An expected failure raises a :class:`~riescue.riemap.errors.RieMapError` subclass:
+:class:`~riescue.riemap.errors.ConstraintConflict` for declarations that cannot all
+hold (``TopologyConflict`` for page-table topology), :class:`~riescue.riemap.errors.AllocationConflict` and
+:class:`~riescue.riemap.errors.AddressSpaceExhausted` for placement failures, and
+:class:`~riescue.riemap.errors.PlanningExhausted` when the page-table frames cannot be
+placed or the search runs out of backtracks. The error carries structured fields, so
+callers need not parse its text:
+
+- ``kind`` (a :class:`~riescue.riemap.errors.FailureKind`) and ``phase`` (a
+  :class:`~riescue.riemap.errors.FailurePhase`) classify the failure.
+- ``summary`` and ``reason`` state what failed and why.
+- ``participants`` are the declarations involved, each a
+  :class:`~riescue.riemap.errors.FailureParticipant` with a role and a description.
+- ``site`` locates the conflict (space, level, slot, frame, address, or span);
+  ``context`` and ``hints`` add facts and possible fixes.
+- ``explanation`` is the search's
+  :class:`~riescue.riemap.conflict.ConflictExplanation` when the failure came from a
+  search conflict.
+
+:meth:`~riescue.riemap.errors.RieMapError.format_diagnostic` renders all of this as a
+report; ``str(error)`` is the short error message followed by that report, and the
+``riemap`` CLI prints the report to stderr.
+
+Naming declarations
+~~~~~~~~~~~~~~~~~~~
+
+Declarations carry no names, so a report names them by shape ("unnamed 4KB page in
+single-stage SV39 space") until the caller attaches its own names with
+:meth:`~riescue.riemap.errors.RieMapError.add_labels`, keyed by the same objects
+passed to the builder. Here two exact pins overlap:
+
+.. code-block:: python
+
+   from riescue.riemap.errors import RieMapError
+
+   builder = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+   va_space = builder.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+   leaf = {"v": 1, "r": 1, "w": 1, "a": 1, "d": 1}
+
+   big = builder.add_page(Page(space=va_space, pagesize=RV.RiscvPageSizes.S2MB, addr=AddrSpec(exact=0x40000000)))
+   small = builder.add_page(Page(space=va_space, addr=AddrSpec(exact=0x40001000)))  # inside big
+   for page in (big, small):
+       backing = builder.add_page(Page(space=builder.phys, pagesize=page.pagesize))
+       builder.add_mapping(Mapping(src=page, dst=backing, pt_nodes={LEAF: PTNode(attrs=leaf)}))
+
+   try:
+       builder.build()
+   except RieMapError as error:
+       error.add_labels({big: "big_page", small: "small_page"})
+       print(error.format_diagnostic())
+
+.. code-block:: text
+
+   RieMap failure [allocation.claim_overlap]
+     Phase: allocation
+     Summary: A page pinned to an exact address conflicts with another reservation or violates its geometry.
+     Why: small_page and big_page are pinned to exact addresses and both claim [0x40001000, 0x40002000); a pinned span cannot move, so they cannot all hold.
+     Site: span=[0x40001000, 0x40002000)
+     Participants:
+       - cannot be placed: small_page — needs 4 KiB of linear address space, 4 KiB-aligned, pinned exact 0x40001000, within 39-bit addresses
+       - pins: big_page — pinned exact 0x40000000; holds [0x40000000, 0x40200000) (linear coverage claim); refuses to share: its share key big_page differs; fixed: pinned
+     Context:
+       address: 0x40001000
+       required_size: 0x1000
+       pagesize: S4KB
+       claims: address span 0x1000, coverage span 0x1000
+       collision: The requested coverage span [0x40001000, 0x40002000) overlaps an existing coverage span [0x40000000, 0x40200000).
+     Possible fixes:
+       - Remove or move the pin on big_page.
+       - Remove or move the pin on small_page.
+       - Move one exact address or shrink the overlapping reservation.
+       - Check that the address satisfies the page-size alignment and declared address width.
+
+The frames the builder allocates are named after the mappings whose walk reaches them,
+for example "page-table frame for va_0 at VS level 1", using the caller's labels;
+:func:`~riescue.riemap.errors.frame_label` builds these names. RiescueD and the JSON
+frontend attach their own labels before re-raising, so their reports use directive
+and config names.
+
+Reading a report
+~~~~~~~~~~~~~~~~
+
+For a search conflict, the participants are the declaration that cannot be placed,
+the declarations its address follows from ("implied by"), and each declaration whose
+reservation blocks it, with the claim it holds and the chain of reasons that fixed it
+there. A blocker's role says how movable it is: ``pins`` (an exact or pinned address),
+``fixed region``, ``reserved span``, ``occupies the only candidates``, or ``blocks
+candidates``. When the failing placement had several variants, such as a page-table
+frame with a pagesize ``Choice``, ``options tried`` lists each one and why it failed,
+and ``capacity`` counts what was needed against what was free. An excerpt from a build
+whose VS frames all demand 1 GiB g-stage pages in a DRAM layout with only two 1 GiB
+windows:
+
+.. code-block:: text
+
+     Why: page-table frame for va_1 at VS level 2 cannot be placed because the address space runs out of room: 4 frames need 1 GiB-aligned windows, 2 available in [0x0, 0x8000000000).
+     ...
+     Context:
+       options tried:
+         - option 1 (1 GiB pages): no free base satisfies its constraints; blocked by page-table frame for va_0 at VS level 2 [0x80000000, 0x80001000), page-table frame for va_0 at VS level 1 [0xc0000000, 0xc0001000)
+       capacity: 4 frames need 1 GiB-aligned windows, 2 available in [0x0, 0x8000000000)

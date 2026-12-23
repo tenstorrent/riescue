@@ -4,7 +4,9 @@
 # pyright: strict
 
 from __future__ import annotations
+import functools
 from enum import Enum, auto, IntEnum
+from typing import Optional
 
 import riescue.lib.common as common
 
@@ -566,6 +568,16 @@ class RiscvPagingModes(MyEnum):
         return pagesizes
 
     @classmethod
+    def pickable_pagesizes(cls, mode: RiscvPagingModes, napot_supported: bool = False) -> tuple[RiscvPageSizes, ...]:
+        """:meth:`supported_pagesizes` as a shared tuple, with 4KB standing in when paging is off."""
+        return _pickable_pagesizes(mode, napot_supported)
+
+    @classmethod
+    def named_pagesize(cls, mode: RiscvPagingModes, name: str, napot_supported: bool = False) -> Optional[RiscvPageSizes]:
+        """The first :meth:`pickable_pagesizes` entry whose ``<size>page`` name contains ``name``, or None."""
+        return _named_pagesize(mode, name, napot_supported)
+
+    @classmethod
     def next_pt_level_pagesize(cls, mode: RiscvPagingModes, pagesize: RiscvPageSizes) -> RiscvPageSizes:
         """
         Return the next larger page table level pagesize for the given mode, skipping
@@ -582,6 +594,15 @@ class RiscvPagingModes(MyEnum):
         while next_idx < len(all_pagesizes) and all_pagesizes[next_idx] == RiscvPageSizes.S64KB:
             next_idx += 1
         return all_pagesizes[min(next_idx, len(all_pagesizes) - 1)]
+
+    @classmethod
+    def supported_for_xlen(cls, mode: RiscvPagingModes, xlen: Xlen) -> bool:
+        """
+        Sv32 is the only RV32 paging mode and is RV32-only
+        """
+        if mode == RiscvPagingModes.DISABLE:
+            return True
+        return (mode == RiscvPagingModes.SV32) == (xlen == Xlen.XLEN32)
 
     @classmethod
     def linear_addr_bits(cls, mode: RiscvPagingModes, gstage: bool = False) -> int:
@@ -664,6 +685,17 @@ class RiscvSecureModes(MyEnum):
             return cls.NON_SECURE
         else:
             raise ValueError(f"secure_mode: {secure_mode} is unrecognized")
+
+
+class RiscvSwid(MyEnum):
+    """
+    STEE secure world id, ``matp.SWID`` (CSR 0x7c7, bit 0). The value is the CSR field value.
+
+    SWID only tags TLB entries; it does not gate PA[55] accesses (PMP does).
+    """
+
+    SWID0 = 0
+    SWID1 = 1
 
 
 class RiscvMPEnablement(MyEnum):
@@ -753,9 +785,25 @@ class HookPoint(MyEnum):
     PRE_PASS = "pre_pass"  #: Insert code before the test is marked as passed.
     POST_PASS = "post_pass"  #: Insert code after the test is marked as passed.
     PRE_HALT = "pre_halt"  #: Insert code before the test is halted.
+    #: Multiprocessor only: insert code that every hart runs at end of test, before it counts itself as ended. The hart
+    #: that writes tohost waits for all harts to pass this point, so the code retires on every hart before the test ends.
+    PRE_MP_DONE = "pre_mp_done"
 
     # Discrete test hooks
     #: Insert code at the start of each discrete test, immediately after its label. Runs on entry to every discrete test.
     PRE_DISCRETE_TEST = "pre_discrete_test"
     #: Insert code before every ``;#test_passed()`` inside a discrete test. Runs on each pass path.
     POST_DISCRETE_TEST = "post_discrete_test"
+
+
+@functools.lru_cache(maxsize=None)
+def _pickable_pagesizes(mode: RiscvPagingModes, napot_supported: bool) -> tuple[RiscvPageSizes, ...]:
+    return tuple(RiscvPagingModes.supported_pagesizes(mode, napot_supported=napot_supported) or [RiscvPageSizes.S4KB])
+
+
+@functools.lru_cache(maxsize=None)
+def _named_pagesize(mode: RiscvPagingModes, name: str, napot_supported: bool) -> Optional[RiscvPageSizes]:
+    for pagesize in _pickable_pagesizes(mode, napot_supported):
+        if name in f"{str(pagesize).lower()}page":
+            return pagesize
+    return None

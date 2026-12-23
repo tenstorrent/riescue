@@ -21,11 +21,11 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import riescue.lib.enums as RV
 from riescue.lib import common
-from riescue.riemap.attributes import PTE_BASES, PTE_LEVELS
+from riescue.riemap.attributes import PTE_BASES, PTE_LEVELS, PageAttrWrite, compile_writes
 from riescue.riemap.config import PagingParams
 from riescue.riemap.request import Choice, LEAF, PTGPage, PTNode
 
@@ -140,6 +140,16 @@ def make_canonical_va(addr: int, paging_mode: RV.RiscvPagingModes) -> int:
         return addr_bits
 
 
+#: Widest address a PTE PPN encodes (44 bits of 4 KiB frames).
+PTE_ADDRESS_BITS = 56
+
+
+def gpa_draw_bits(g_mode: RV.RiscvPagingModes) -> int:
+    """Width of a GPA drawn under ``g_mode``: the G-stage input width, capped at what a VS PTE
+    PPN can encode (sv57x4 GPAs are wider)."""
+    return min(RV.RiscvPagingModes.linear_addr_bits(g_mode, gstage=True), PTE_ADDRESS_BITS)
+
+
 def make_canonical_gpa(addr: int, paging_mode: RV.RiscvPagingModes) -> int:
     """
     Make a guest physical address canonical by zero-extending it.
@@ -238,33 +248,50 @@ def filter_size_attribute(size_spec: AttributeSpec, paging_mode: RV.RiscvPagingM
     return filtered
 
 
-def setup_uwrx_bit(
-    attr: str,
-    attrs: Dict[str, Any],
+# The g-stage U/R/W/X/A/D bases :func:`uwrx_bit_writes` seeds.
+UWRX_BASES = ("u", "r", "w", "x", "a", "d")
+
+
+@functools.lru_cache(maxsize=1024)
+def _uwrx_plan(
     paging_mode: RV.RiscvPagingModes,
     paging_g_mode: RV.RiscvPagingModes,
     final_pagesize: RV.RiscvPageSizes,
     gstage_vs_leaf_final_pagesize: RV.RiscvPageSizes,
     gstage_vs_nonleaf_final_pagesize: RV.RiscvPageSizes,
-) -> None:
-    """
-    Setup initial state of U/R/W/X/A/D bits for g-stage page table entries.
-
-    This sets level-specific attributes like u_level{vs}_glevel{g} based on
-    the page sizes chosen for leaf and non-leaf g-stage translations.
-    """
-    for key, bit_val in _uwrx_bit_writes(
-        attr,
-        paging_mode,
-        paging_g_mode,
-        final_pagesize,
-        gstage_vs_leaf_final_pagesize,
-        gstage_vs_nonleaf_final_pagesize,
-    ):
-        attrs[key] = bit_val
+) -> "tuple[Dict[str, int], Tuple[PageAttrWrite, ...]]":
+    """:func:`uwrx_bit_writes` and its :func:`compile_writes` form for one geometry."""
+    writes: Dict[str, int] = {}
+    for attr in UWRX_BASES:
+        writes.update(_uwrx_bit_writes(attr, paging_mode, paging_g_mode, final_pagesize, gstage_vs_leaf_final_pagesize, gstage_vs_nonleaf_final_pagesize))
+    return writes, compile_writes(writes.items())
 
 
-@functools.lru_cache(maxsize=None)
+def uwrx_bit_writes(
+    paging_mode: RV.RiscvPagingModes,
+    paging_g_mode: RV.RiscvPagingModes,
+    final_pagesize: RV.RiscvPageSizes,
+    gstage_vs_leaf_final_pagesize: RV.RiscvPageSizes,
+    gstage_vs_nonleaf_final_pagesize: RV.RiscvPageSizes,
+) -> Dict[str, int]:
+    """The initial g-stage U/R/W/X/A/D level bits for one geometry, in :data:`UWRX_BASES` order.
+
+    Sets ``{base}_level{vs}_glevel{g}`` keys from the page sizes chosen for leaf and
+    non-leaf g-stage translations. The returned dict is shared across callers; do not mutate it."""
+    return _uwrx_plan(paging_mode, paging_g_mode, final_pagesize, gstage_vs_leaf_final_pagesize, gstage_vs_nonleaf_final_pagesize)[0]
+
+
+def uwrx_page_writes(
+    paging_mode: RV.RiscvPagingModes,
+    paging_g_mode: RV.RiscvPagingModes,
+    final_pagesize: RV.RiscvPageSizes,
+    gstage_vs_leaf_final_pagesize: RV.RiscvPageSizes,
+    gstage_vs_nonleaf_final_pagesize: RV.RiscvPageSizes,
+) -> "Tuple[PageAttrWrite, ...]":
+    """:func:`uwrx_bit_writes` compiled for a walker page's :meth:`PageAttrs.apply`."""
+    return _uwrx_plan(paging_mode, paging_g_mode, final_pagesize, gstage_vs_leaf_final_pagesize, gstage_vs_nonleaf_final_pagesize)[1]
+
+
 def _uwrx_bit_writes(
     attr: str,
     paging_mode: RV.RiscvPagingModes,
@@ -273,12 +300,7 @@ def _uwrx_bit_writes(
     gstage_vs_leaf_final_pagesize: RV.RiscvPageSizes,
     gstage_vs_nonleaf_final_pagesize: RV.RiscvPageSizes,
 ) -> "tuple[tuple[str, int], ...]":
-    """The ``(key, value)`` pairs :func:`setup_uwrx_bit` writes for one geometry.
-
-    A mid-size two-stage test calls ``setup_uwrx_bit`` tens of thousands of times with
-    only a handful of distinct geometries; caching the key strings and values avoids
-    rebuilding them (and the level math) on every call.
-    """
+    """The ``(key, value)`` pairs :func:`uwrx_bit_writes` seeds for one base."""
     writes: list[tuple[str, int]] = []
     map_vs_max_levels = RV.RiscvPagingModes.max_levels(paging_mode)
     map_max_levels = RV.RiscvPagingModes.max_levels(paging_g_mode)
@@ -313,8 +335,8 @@ def _uwrx_bit_writes(
 # ----------------------------------------------------------------------------
 # G-stage leaf/non-leaf attribute forcing
 #
-# These mirror riescue-d's generator (riescue/dtest_framework/generator/
-# generator.py: randomize_gstage_pt_attrs / pt_attrs_helper). They translate
+# The single implementation, used by RiescueD's request builder and the JSON
+# frontend. They translate
 # the user-facing "{attr}_{leaf|nonleaf}_g{leaf|nonleaf}" shorthand into the
 # concrete "{attr}_level{vs}_glevel{g}" (or "{attr}_level{n}") attributes that
 # the page table builder consumes. Sibling isolation for a forced PTE is now the
@@ -380,25 +402,45 @@ def gstage_leaf_attrs_for(
 
     A g-stage leaf is always user-reachable, so its U/R/W/X/A/D default to 1: this
     seeds those per-level ``{base}_level{vs}_glevel{g}`` defaults with
-    :func:`setup_uwrx_bit`, overlays the VS mapping's g-level forcing (a forced key
+    :func:`uwrx_bit_writes`, overlays the VS mapping's g-level forcing (a forced key
     overrides the default), and remaps the vs-leaf-level keys onto the g-stage leaf's
     own levels via :func:`gstage_leaf_pte_attrs`. Both the builder's
     :meth:`~riescue.riemap.builder.PageTableBuilder.add_two_stage_mapping` and RiescueD's
     translator derive the explicit leaf through here, so the two cannot drift. Calling
     :func:`gstage_leaf_pte_attrs` on unseeded VS attrs instead yields a U=0 leaf, which
     faults every guest access (g-stage sees all accesses as user)."""
-    seeded: Dict[str, Any] = {}
     gstage_leaf_final = gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB
     gstage_nonleaf_final = gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB
-    for attr in ["u", "r", "w", "x", "a", "d"]:
-        setup_uwrx_bit(attr, seeded, vs_paging_mode, gstage_mode, vs_pagesize, gstage_leaf_final, gstage_nonleaf_final)
-    for base in LEVEL_TYPES:
-        for v_level in LEVELS:
-            for g_level in LEVELS:
-                key = f"{base}_level{v_level}_glevel{g_level}"
-                if key in vs_attrs:
-                    seeded[key] = vs_attrs[key]
-    return gstage_leaf_pte_attrs(seeded, vs_pagesize, gstage_mode, secure=secure)
+    plan = _gstage_leaf_plan(vs_paging_mode, gstage_mode, vs_pagesize, gstage_leaf_final, gstage_nonleaf_final)
+    attrs: Dict[str, Any] = {"x": 1}
+    if secure:
+        attrs["secure"] = 1
+    for src, out_key, default in plan:
+        val = vs_attrs[src] if src in vs_attrs else default
+        if val is not None:
+            attrs[out_key] = val
+    return attrs
+
+
+@functools.lru_cache(maxsize=1024)
+def _gstage_leaf_plan(
+    vs_paging_mode: RV.RiscvPagingModes,
+    gstage_mode: RV.RiscvPagingModes,
+    vs_pagesize: RV.RiscvPageSizes,
+    gstage_leaf_final: RV.RiscvPageSizes,
+    gstage_nonleaf_final: RV.RiscvPageSizes,
+) -> "tuple[tuple[str, str, Any], ...]":
+    """``(vs key, g-stage leaf key, seeded default)`` per PTE the :func:`gstage_leaf_attrs_for`
+    leaf can carry, in :func:`gstage_leaf_pte_attrs` order."""
+    seeded = uwrx_bit_writes(vs_paging_mode, gstage_mode, vs_pagesize, gstage_leaf_final, gstage_nonleaf_final)
+    vs_leaf_level = RV.RiscvPageSizes.pt_leaf_level(vs_pagesize)
+    g_max = RV.RiscvPagingModes.max_levels(gstage_mode)
+    plan = []
+    for base in PTE_BASES:
+        for level in range(g_max):
+            src = f"{base}_level{vs_leaf_level}_glevel{level}"
+            plan.append((src, f"{base}_level{level}", seeded.get(src)))
+    return tuple(plan)
 
 
 def _size_to_mask(size: int) -> int:
@@ -524,20 +566,53 @@ def _attr_insignificant_value(base_attr: str, priv_mode: RV.RiscvPrivileges) -> 
     return insignificant_value
 
 
-def _pt_attrs_helper(
+def pt_attrs(
     attr: str,
     attrs: Dict[str, Any],
     paging_mode: RV.RiscvPagingModes,
     final_pagesize: RV.RiscvPageSizes,
     priv_mode: RV.RiscvPrivileges,
 ) -> None:
-    """Single-stage attribute forcing, mirroring generator.py: pt_attrs_helper.
+    """Single-stage attribute forcing for one base ``attr``.
 
     Translates ``{attr}`` and ``{attr}_nonleaf`` into the concrete ``{attr}_level{n}``
     key, selecting the leaf level (or the lowest available non-leaf level). Operates on
     the ``attrs`` dict in place; no address reservation is derived -- attribute-based coloring
     now isolates conflicting siblings.
     """
+    defaults, leaf_key, insignificant_value, nonleaf_key, nonleaf_target = _pt_attr_plan(attr, paging_mode, final_pagesize, priv_mode)
+    for key, val in defaults:
+        attrs[key] = val
+
+    # A specified base value maps onto the leaf level for the current pagesize.
+    attr_value = attrs.get(attr)
+    if attr_value is not None and attr_value != insignificant_value:
+        attrs[leaf_key] = attr_value
+        return
+
+    # A specified non-leaf value maps onto the lowest available non-leaf level.
+    nonleaf_value = attrs.get(nonleaf_key)
+    if nonleaf_value is not None and nonleaf_value != insignificant_value:
+        # A pagesize whose leaf IS the root level has no level above it, so the
+        # selector names no PTE. Reporting it beats the old fallback, which wrote the
+        # force onto a level below the leaf -- a PTE the walk never reads.
+        if nonleaf_target is None:
+            raise ValueError(
+                f"'{attr}_nonleaf' selects a non-leaf level, but a {final_pagesize.name} leaf under "
+                f"{RV.RiscvPagingModes.enum_to_str(paging_mode).lower()} is the root level and has no non-leaf level above it"
+            )
+        attrs[nonleaf_target] = nonleaf_value
+
+
+@functools.lru_cache(maxsize=1024)
+def _pt_attr_plan(
+    attr: str,
+    paging_mode: RV.RiscvPagingModes,
+    final_pagesize: RV.RiscvPageSizes,
+    priv_mode: RV.RiscvPrivileges,
+) -> "tuple[tuple[tuple[str, int], ...], str, int, str, Optional[str]]":
+    """Geometry-only part of :func:`pt_attrs`: ``(default writes, leaf key,
+    insignificant value, nonleaf key, nonleaf target key or None if the leaf is the root)``."""
     map_max_levels = RV.RiscvPagingModes.max_levels(paging_mode)
     pt_leaf_level = RV.RiscvPageSizes.pt_leaf_level(final_pagesize)
 
@@ -553,47 +628,13 @@ def _pt_attrs_helper(
             leaf_bit_val = 1
 
     # Default the per-level u/r/w/x/a/d bits (leaf gets leaf_bit_val, non-leaf 0)
-    if attr[0] in ["u", "r", "w", "x", "a", "d"]:
+    defaults: "list[tuple[str, int]]" = []
+    if attr[0] in UWRX_BASES:
         for level in range(pt_leaf_level, map_max_levels):
-            attrs[f"{attr}_level{level}"] = leaf_bit_val if level == pt_leaf_level else 0
+            defaults.append((f"{attr}_level{level}", leaf_bit_val if level == pt_leaf_level else 0))
 
-    # A specified base value maps onto the leaf level for the current pagesize.
-    attr_value = attrs.get(attr)
-    if attr_value is not None and attr_value != insignificant_value:
-        attrs[f"{attr}_level{pt_leaf_level}"] = attr_value
-        return
-
-    # A specified non-leaf value maps onto the lowest available non-leaf level.
-    nonleaf_value = attrs.get(f"{attr}_nonleaf")
-    if nonleaf_value is not None and nonleaf_value != insignificant_value:
-        # A pagesize whose leaf IS the root level has no level above it, so the
-        # selector names no PTE. Reporting it beats the old fallback, which wrote the
-        # force onto a level below the leaf -- a PTE the walk never reads.
-        if map_max_levels - pt_leaf_level <= 1:
-            raise ValueError(
-                f"'{attr}_nonleaf' selects a non-leaf level, but a {final_pagesize.name} leaf under "
-                f"{RV.RiscvPagingModes.enum_to_str(paging_mode).lower()} is the root level and has no non-leaf level above it"
-            )
-        attrs[f"{attr}_level{pt_leaf_level + 1}"] = nonleaf_value
-
-
-def pt_attrs(
-    attr: str,
-    attrs: Dict[str, Any],
-    paging_mode: RV.RiscvPagingModes,
-    final_pagesize: RV.RiscvPageSizes,
-    priv_mode: RV.RiscvPrivileges,
-) -> Dict[str, Any]:
-    """Single-stage attribute forcing that leaves the caller's dict untouched.
-
-    Public, explicitly-signatured wrapper over the in-place :func:`_pt_attrs_helper`:
-    translates ``{attr}`` and ``{attr}_nonleaf`` into the concrete ``{attr}_level{n}``
-    keys on a *copy* of ``attrs`` and returns the updated dict. Unlike
-    ``_pt_attrs_helper`` it does not mutate the input ``attrs``.
-    """
-    updated = dict(attrs)
-    _pt_attrs_helper(attr, updated, paging_mode, final_pagesize, priv_mode)
-    return updated
+    nonleaf_target = None if map_max_levels - pt_leaf_level <= 1 else f"{attr}_level{pt_leaf_level + 1}"
+    return (tuple(defaults), f"{attr}_level{pt_leaf_level}", insignificant_value, f"{attr}_nonleaf", nonleaf_target)
 
 
 def randomize_gstage_pt_attrs(
@@ -606,7 +647,7 @@ def randomize_gstage_pt_attrs(
     final_pagesize_gleaf: RV.RiscvPageSizes,
     final_pagesize_gnonleaf: RV.RiscvPageSizes,
 ) -> None:
-    """Two-stage attribute forcing, mirroring generator.py: randomize_gstage_pt_attrs.
+    """Two-stage attribute forcing: expand one G-stage shorthand attr into concrete PTE keys.
 
     Translates a shorthand attr name (one of the forms in GSTAGE_FORCING_ATTRS) into the
     concrete ``{base}_level{vs}_glevel{g}`` attribute (or, when VS-stage paging is disabled, a
@@ -642,10 +683,10 @@ def randomize_gstage_pt_attrs(
     if vs_kind == "nonleaf":
         if paging_mode_vs == RV.RiscvPagingModes.DISABLE:
             # VS-stage disabled: apply the forcing to the G-stage map directly.
-            # Call _pt_attrs_helper first for per-level defaults, then force the
-            # nonleaf level directly -- _pt_attrs_helper's insignificant-value
+            # Call pt_attrs first for per-level defaults, then force the
+            # nonleaf level directly -- pt_attrs's insignificant-value
             # guard would silently drop a force value equal to the default (e.g. a=1).
-            _pt_attrs_helper(
+            pt_attrs(
                 attr=base_attr,
                 attrs=attrs,
                 paging_mode=paging_mode_g,
@@ -734,21 +775,64 @@ def apply_gstage_leaf_nonleaf_attrs(
 ) -> None:
     """Translate all g-stage leaf/non-leaf shorthand attrs in ``attrs`` in place.
 
-    Mirrors the g-stage block of generator.py: randomize_pagetable_attributes. Materializes
-    each forcing shorthand into its concrete ``{base}_level{vs}_glevel{g}`` key -- the in-place
-    side effect is the whole point; nothing is returned.
+    Materializes each forcing shorthand into its concrete ``{base}_level{vs}_glevel{g}`` key --
+    the in-place side effect is the whole point; nothing is returned.
 
     The ``gstage_vs_*_pagesize`` arguments are geometry supplied by the caller
     on the destination ``Page`` and non-leaf ``PTGPage`` declarations. Here
     they only select the level on which each shorthand force applies. Per-node
     ``pagesize`` is the authority on g-stage geometry, and the builder's
     attribute-based coloring isolates incompatible siblings.
+
+    The writes are memoized on everything the expansion reads: the non-None shorthand,
+    plus the base and ``_nonleaf`` bits when VS-stage paging is off.
     """
     # Most pages carry none of the ~240 shorthand forms. Walk only names that
     # are present to keep the common no-op path inexpensive.
     present = GSTAGE_FORCING_ATTRS_SET.intersection(attrs)
     if not present:
         return
+    inputs = {key: attrs[key] for key in present if attrs[key] is not None}
+    if not inputs:
+        return
+    if paging_mode == RV.RiscvPagingModes.DISABLE:
+        for key in _BARE_VS_EXPANSION_INPUTS:
+            if key in attrs:
+                inputs[key] = attrs[key]
+    geometry = (paging_mode, paging_g_mode, final_pagesize_vs, gstage_vs_leaf_pagesize, gstage_vs_nonleaf_pagesize)
+    # Scalars only, keyed with their type so 1 and True stay distinct.
+    if not all(type(val) in _CACHEABLE_SCALARS for val in inputs.values()):
+        _expand_gstage_forcing(attrs, present, config.priv_mode, *geometry)
+        return
+    for key, val in _gstage_forcing_writes(geometry, config.priv_mode, frozenset((key, type(val), val) for key, val in inputs.items())):
+        attrs[key] = val
+
+
+# Keys the bare-VS expansion (:func:`pt_attrs`) reads besides the shorthand itself.
+_BARE_VS_EXPANSION_INPUTS = tuple(k for base in LEVEL_TYPES for k in (base, f"{base}_nonleaf"))
+_CACHEABLE_SCALARS = (bool, int, str, type(None))
+
+
+@functools.lru_cache(maxsize=1024)
+def _gstage_forcing_writes(geometry: tuple, priv_mode: RV.RiscvPrivileges, typed_inputs: "frozenset[tuple[str, type, Any]]") -> "Tuple[Tuple[str, Any], ...]":
+    """The writes :func:`_expand_gstage_forcing` makes over ``typed_inputs`` (``(key, type, value)``)."""
+    inputs = {key: val for key, _, val in typed_inputs}
+    scratch = dict(inputs)
+    _expand_gstage_forcing(scratch, frozenset(inputs), priv_mode, *geometry)
+    return tuple((key, val) for key, val in scratch.items() if key not in inputs or val is not inputs[key])
+
+
+def _expand_gstage_forcing(
+    attrs: Dict[str, Any],
+    present: "frozenset[str] | set[str]",
+    priv_mode: RV.RiscvPrivileges,
+    paging_mode: RV.RiscvPagingModes,
+    paging_g_mode: RV.RiscvPagingModes,
+    final_pagesize_vs: RV.RiscvPageSizes,
+    gstage_vs_leaf_pagesize: RV.RiscvPageSizes,
+    gstage_vs_nonleaf_pagesize: RV.RiscvPageSizes,
+) -> None:
+    """The uncached expansion of the ``present`` shorthand, in priority order."""
     for attr in GSTAGE_FORCING_ATTRS:
         if attr not in present or attrs.get(attr) is None:
             continue
@@ -757,7 +841,7 @@ def apply_gstage_leaf_nonleaf_attrs(
             attrs=attrs,
             paging_mode_g=paging_g_mode,
             paging_mode_vs=paging_mode,
-            priv_mode=config.priv_mode,
+            priv_mode=priv_mode,
             final_pagesize_vs=final_pagesize_vs,
             final_pagesize_gleaf=gstage_vs_leaf_pagesize,
             final_pagesize_gnonleaf=gstage_vs_nonleaf_pagesize,
@@ -778,6 +862,20 @@ _SINGLE_LEVEL_RE = re.compile(r"^([a-z]+)_level(\d+)$")  # w_level0, a_level2 (N
 _VS_GLEVEL_RE = re.compile(r"^([a-z]+)_level(\d+)_glevel(\d+)$")  # a_level0_glevel1
 
 
+@functools.lru_cache(maxsize=4096)
+def _single_level_key(key: str) -> Optional["tuple[str, int]"]:
+    """``(base, level)`` for a ``{base}_level{n}`` key, else None."""
+    m = _SINGLE_LEVEL_RE.match(key)
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+@functools.lru_cache(maxsize=4096)
+def _vs_glevel_key(key: str) -> Optional["tuple[str, int, int]"]:
+    """``(base, vs level, g level)`` for a ``{base}_level{vs}_glevel{g}`` key, else None."""
+    m = _VS_GLEVEL_RE.match(key)
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+
+
 def attrs_to_pt_node_levels(attrs: Dict[str, Any]) -> Dict[int, Dict[str, int]]:
     """Group source-stage ``{base}_level{n}`` keys into ``{level: {base: value}}``.
 
@@ -787,9 +885,13 @@ def attrs_to_pt_node_levels(attrs: Dict[str, Any]) -> Dict[int, Dict[str, int]]:
     """
     out: Dict[int, Dict[str, int]] = {}
     for key, val in attrs.items():
-        m = _SINGLE_LEVEL_RE.match(key)
-        if m:
-            out.setdefault(int(m.group(2)), {})[m.group(1)] = val
+        parsed = _single_level_key(key)
+        if parsed is not None:
+            level = parsed[1]
+            bits = out.get(level)
+            if bits is None:
+                bits = out[level] = {}
+            bits[parsed[0]] = val
     return out
 
 
@@ -838,11 +940,17 @@ def gstage_frame_pt_node_levels(attrs: Dict[str, Any], vs_level: int) -> Dict[in
     ``vs_level`` (that frame's own GPA -> HPA g-stage tree). Attaches to the frame
     Page's own ``Mapping.pt_nodes``.
     """
-    out: Dict[int, Dict[str, int]] = {}
+    return _gstage_frame_matrices(attrs).get(vs_level, {})
+
+
+def _gstage_frame_matrices(attrs: Dict[str, Any]) -> Dict[int, Dict[int, Dict[str, int]]]:
+    """:func:`gstage_frame_pt_node_levels` for every VS level at once, keyed by VS level."""
+    out: Dict[int, Dict[int, Dict[str, int]]] = {}
     for key, val in attrs.items():
-        m = _VS_GLEVEL_RE.match(key)
-        if m and int(m.group(2)) == vs_level:
-            out.setdefault(int(m.group(3)), {})[m.group(1)] = val
+        parsed = _vs_glevel_key(key)
+        if parsed is not None:
+            base, vs, g = parsed
+            out.setdefault(vs, {}).setdefault(g, {})[base] = val
     return out
 
 
@@ -895,8 +1003,8 @@ def pt_nodes_from_levels(levels: Dict[int, Dict[str, int]], leaf_level: int) -> 
     from the same regrouping -- one implementation, not a copy per consumer."""
     out: Dict[Any, PTNode] = {}
     for level, attrs in levels.items():
-        key = LEAF if level == leaf_level else level
-        out[key] = PTNode(attrs=dict(attrs))
+        # PTNode freezes a copy of ``attrs``.
+        out[LEAF if level == leaf_level else level] = PTNode(attrs=attrs)
     return out
 
 
@@ -931,8 +1039,9 @@ def attach_gstage_ptgpages(
     # Iterate every architectural VS level (5 covers sv32..sv57 and the VS-DISABLE bare-VS
     # case, where the force's vs index is nominal); an absent level yields an empty matrix.
     forced = set()
+    matrices = _gstage_frame_matrices(attrs)
     for vs in range(5):
-        matrix = gstage_frame_pt_node_levels(attrs, vs)
+        matrix = matrices.get(vs)
         if not matrix:
             continue
         # A bare G-stage source has no VS table frame at this level; its
@@ -961,8 +1070,8 @@ def attach_gstage_ptgpages(
             continue
         key = vs - 1
         existing = pt_nodes.get(key)
-        vs_attrs = dict(existing.attrs) if existing is not None else {}
-        g_nodes = {(LEAF if g_level == preferred_g_leaf and any(isinstance(value, Choice) for value in bits.values()) else g_level): PTNode(attrs=dict(bits)) for g_level, bits in matrix.items()}
+        vs_attrs = existing.attrs if existing is not None else {}
+        g_nodes = {(LEAF if g_level == preferred_g_leaf and any(isinstance(value, Choice) for value in bits.values()) else g_level): PTNode(attrs=bits) for g_level, bits in matrix.items()}
         pt_nodes[key] = PTNode(attrs=vs_attrs, page=PTGPage(pt_nodes=g_nodes, pagesize=size, identity=True))
         forced.add(key)
 
@@ -975,5 +1084,5 @@ def attach_gstage_ptgpages(
         existing = pt_nodes.get(vs)
         if existing is not None and existing.page is not None:
             continue  # the caller already placed a frame / PTGPage here; it defines the geometry
-        vs_attrs = dict(existing.attrs) if existing is not None else {}
+        vs_attrs = existing.attrs if existing is not None else {}
         pt_nodes[vs] = PTNode(attrs=vs_attrs, page=PTGPage(pagesize=size, identity=True))

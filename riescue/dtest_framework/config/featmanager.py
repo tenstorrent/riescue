@@ -10,9 +10,11 @@ from typing import TypeVar, Optional, Union, Callable, Any, List
 
 import riescue.lib.enums as RV
 from riescue.lib.feature_discovery import FeatureDiscovery
-from .cpu_config import CpuConfig
+from .cpu_config import AllocatedCodePages, AllocatedDataPages, CpuConfig
+from riescue.dtest_framework.lib.sdtrig import DEFAULT_TRIGGER_POINTS_STRIDE, SET_TRIGGER_DEFAULT_TYPES
 from riescue.riemap.memory import Memory
 from riescue.dtest_framework.trap_context import TrapContext, TrapHookable
+from riescue.dtest_framework.lib.pma.entries import PmaEntries
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +111,7 @@ class FeatMgr:
     env: RV.RiscvTestEnv = RV.RiscvTestEnv.TEST_ENV_BARE_METAL
     arch: RV.RiscvBaseArch = RV.RiscvBaseArch.ARCH_RV64I
     secure_mode: RV.RiscvSecureModes = RV.RiscvSecureModes.NON_SECURE
+    swid_init: RV.RiscvSwid = RV.RiscvSwid.SWID1  # matp.SWID the loader writes; only used in secure mode
 
     supported_priv_modes: set[RV.RiscvPrivileges] = field(default_factory=lambda: {RV.RiscvPrivileges.MACHINE, RV.RiscvPrivileges.SUPER, RV.RiscvPrivileges.USER})
 
@@ -126,6 +129,7 @@ class FeatMgr:
     io_imsic_vsfile_stride: Optional[int] = None
     eot_pass_value: int = 1
     eot_fail_value: int = 3
+    eot_private_halt: bool = False  # MP: each hart parks in its own I$-line-private halt loop
 
     # MP mode
     mp: RV.RiscvMPEnablement = RV.RiscvMPEnablement.MP_ON
@@ -137,12 +141,10 @@ class FeatMgr:
     # Generation options
     single_assembly_file: bool = False
     force_alignment: bool = False
-    c_used: bool = False
     more_os_pages: bool = False
-    small_bss: bool = False
-    big_bss: bool = False
+    allocated_code_pages: AllocatedCodePages = field(default_factory=AllocatedCodePages)
+    allocated_data_pages: AllocatedDataPages = field(default_factory=AllocatedDataPages)
     big_endian: bool = False
-    add_gcc_cstdlib_sections: bool = False
     addrgen_limit_indices: bool = False
     code_offset: Optional[int] = None  # unused?
     randomize_code_location: bool = False
@@ -150,8 +152,8 @@ class FeatMgr:
     map_imsic_pages: bool = False
     map_aclint_pages: bool = False
     repeat_times: int = 3
-    cfiles: Optional[list[Path]] = None
-    inc_path: Optional[list[Path]] = None
+    link_objs: list[Path] = field(default_factory=list)
+    link_libs: list[str] = field(default_factory=list)
     selfcheck: bool = False
     save_restore_gprs: bool = False
     log_test_execution: bool = False
@@ -193,6 +195,23 @@ class FeatMgr:
     rand_mem_breakpoint_pct: int = 0
     rand_mem_n_triggers: int = 1
     rand_mem_max_fires: int = 0
+    # --set_trigger N: arm exactly N triggers (no pct roll) drawn over set_trigger_types; execute
+    # breakpoints use the ;#rand_code_breakpoint_pool labels. 0 = off.
+    set_trigger: int = 0
+    set_trigger_types: tuple[str, ...] = SET_TRIGGER_DEFAULT_TYPES
+    # Testbench-provided trigger points (runtime/tb_trigger_points.py): how many PCs / load addresses /
+    # store addresses the loader reads from the trickbox block and arms single-shot triggers on.
+    tb_trigger_pcs: int = 0
+    tb_trigger_loads: int = 0
+    tb_trigger_stores: int = 0
+    tb_trigger_points_address: Optional[int] = None  # from cpuconfig mmap.io.trickbox
+    tb_trigger_points_addr_override: Optional[int] = None  # --tb_trigger_points_addr, wins over the cpuconfig
+    tb_trigger_points_stride: int = DEFAULT_TRIGGER_POINTS_STRIDE  # --tb_trigger_points_stride
+    # Address ranges of the runtime's own code and data, (start expression, size), recorded while the
+    # sections are allocated; trigger points inside them are not armed (runtime/tb_trigger_points.py)
+    runtime_address_ranges: list[tuple[str, int]] = field(default_factory=list)
+    # --set_trigger_expect_all_fired: the watchpoints and icount must fire too (the execute breakpoints always must)
+    set_trigger_expect_all_fired: bool = False
     # Inner gate rolled only when rand_mem_breakpoint_pct rolls true. When this in turn
     # rolls true, an icount trigger is armed on slot 8 with a freshly-randomized count
     # drawn from the (min, max) tuple carried by ``rand_mem_icount_density.value``.
@@ -210,27 +229,37 @@ class FeatMgr:
     supervisor_mode_jump_table_for_csr_rw: str = "csr_super_0"
 
     # PMA / PMP
-    setup_pmp: bool = False
-    pmp_catchall: bool = False  # Add PMP catchall entries (14/15) for S/U mode tests
+    setup_pmp: bool = True
+    pmp_catchall: bool = True  # Add a second RWX catchall PMP entry at num_pmp_entries-2 (num_pmp_entries-1 is always one)
+    num_pmp_entries: int = 64  # Writable PMP entries, lowest-numbered first (0-64); 0 forces setup_pmp off
+    pmp_granule: int = 4  # PMP grain in bytes, 2^(G+2); NA4 only when 4
     needs_pma: bool = False
     num_pmas: int = 64  # Implemented PMA CSR entries (mmap.pma.num_pmas or --num_pmas); first 16 direct, rest via miselect/mireg
     enable_pma_randomization: bool = False  # Program randomized decoy PMA regions (implies needs_pma)
-    pma_random_regions: int = 8  # Decoy region count when randomization is on (Voyager2 overrides via CLI)
+    pma_random_regions: int = 8  # Decoy region count when randomization is on (generators may override via CLI)
     pma_random_mask_pct: int = 25  # Percent of decoy regions that get a nonzero pmamask
     pma_carveout_mask_pct: int = 0  # Percent of named pma_* carve-outs that get a random pmamask
+    pte_in_pma_pct: int = 0  # Percent chance an un-keyed page-table frame is placed in an existing test PMA region
     pma_indirect_access_pct: int = -1  # Percent of entries 0-15 programmed indirectly; -1 = auto (50 if randomization on, else 0)
     user_programmable_pmacfg: int = 0  # Reserve pmacfg entries [0..N) for user runtime programming
     user_programmable_pmacfg_required: int = 0  # Floor from ;#test.user_programmable_pmacfg; resolved as a max() in build()
     shift_pma_on_load: int = 0  # Relocate the first N bootrom pmacfg/pmamask entries to just below the catchalls (mmap.pma.shift_pma_on_load)
-    legacy_pma: bool = False  # Pre-Babylon target: atomics only on cacheable main memory, pmacfg bit 8 carries routing
-    legacy_pbmt: bool = True  # Default on: PBMT=NC/IO revokes AMO and LR/SC on that page whatever the PMA grants
-    allow_amos_in_pma_ncio: bool = False  # NC/IO space may keep a non-AMONone pmacfg[6:5]; off, every such region is clamped
+    legacy_pma: bool = False  # with no conf supplying entries: the legacy Tenstorrent core's (conf tt_legacy)
+    legacy_pbmt: bool = True  # with no conf supplying entries: a PBMT NC/IO leaf removes atomics
+    allow_amos_in_pma_ncio: bool = False  # with no conf supplying entries: non-cacheable memory and I/O may carry atomics (conf tt_ncio_atomics)
+    pma_entries: Optional[PmaEntries] = None  # the core's programmable PMA entries: Conf.get_pma_entries, else the built-in
+    pma_entries_from_conf: bool = False  # a --conf file described the core's entries, so pma_* requests are programmed
 
-    # Debug mode (RISC-V Debug Spec Ch.4): ;#discrete_debug_test() and/or config
+    # Debug mode (RISC-V Debug Spec Ch.4): ;#debug_block() and/or config features.debug
     debug_mode: bool = False
-    # debug_rom_address: must be identity-mapped (VA=PA) so the ROM is reachable when the hart enters debug mode.
+    # Debug ROM: physical window from cpuconfig mmap.io.debug_rom (debug-mode fetches are untranslated)
     debug_rom_address: Optional[int] = None
     debug_rom_size: Optional[int] = None
+    debug_rom_vectors: Optional[dict[str, int]] = None  # vector offsets from mmap.io.debug_rom.vectors; None = default layout
+    # Physical window for the ROM's data (GPR save area, status words) from mmap.io.debug_rom.data; None = .os_data
+    debug_rom_data_address: Optional[int] = None
+    debug_rom_data_size: Optional[int] = None
+    debug_blocks_policy: str = "in_order"  # order the ROM dispatcher cycles through the ;#debug_block()s: in_order, random_order, pick_one
 
     # CSR Initialization
     # FIXME: This should probably be managed by it's own configuration class instead of being part of FeatMgr
@@ -310,6 +339,7 @@ class FeatMgr:
         presence["PRIV_MODE_USER"] = priv_mode == RV.RiscvPrivileges.USER
 
         presence["SECURE_MODE"] = bool(self.secure_mode)
+        presence["SWID_INIT"] = self.swid_init.value if self.secure_mode else 0
 
         env = self.env
         presence["ENV_BARE_METAL"] = env == RV.RiscvTestEnv.TEST_ENV_BARE_METAL
@@ -352,6 +382,13 @@ class FeatMgr:
 
         return presence
 
+    def pmp_programs_memory_map(self) -> bool:
+        """
+        Whether the loader programs PMP entries for the memory map. Without secure ranges or custom-permission
+        ranges, those entries grant nothing beyond the RWX catchall and would outrank entries tests program.
+        """
+        return bool(self.secure_mode) or bool(self.memory.custom_ranges)
+
     def mp_mode_on(self) -> bool:
         return self.mp == RV.RiscvMPEnablement.MP_ON
 
@@ -387,10 +424,10 @@ class FeatMgr:
         misa = 0
 
         # Base ISA
-        if self.cpu_config.features.is_feature_enabled("rv64"):
-            misa |= 1 << 62  # MXL = 2 for RV64
-        elif self.cpu_config.features.is_feature_enabled("rv32"):
+        if self.xlen == RV.Xlen.XLEN32:
             misa |= 1 << 30  # MXL = 1 for RV32
+        elif self.cpu_config.features.is_feature_enabled("rv64"):
+            misa |= 1 << 62  # MXL = 2 for RV64
 
         # Base extensions
         extension_bits = {"i": 8, "m": 12, "a": 0, "f": 5, "d": 3, "c": 2, "v": 21, "h": 7}  # I  # M  # A  # F  # D  # C  # V  # H
@@ -428,9 +465,25 @@ class FeatMgr:
                 clear |= 1 << bit
         return clear
 
+    @property
+    def xlen(self) -> RV.Xlen:
+        return RV.Xlen.XLEN32 if self.arch == RV.RiscvBaseArch.ARCH_RV32I else RV.Xlen.XLEN64
+
+    def uses_link_sections(self) -> bool:
+        """True when linked objects, archives, or libraries use ``.link_text``/``.link_data``."""
+        return bool(self.link_objs or self.link_libs)
+
     def get_compiler_march_string(self) -> str:
         """Generate a compiler march string from enabled features"""
-        return self.cpu_config.features.get_compiler_march_string()
+        return self.cpu_config.features.get_compiler_march_string(rv32=self.xlen == RV.Xlen.XLEN32)
+
+    def get_spike_isa_string(self) -> str:
+        """Spike --isa string from enabled features"""
+        return self.cpu_config.features.get_spike_isa_string(rv32=self.xlen == RV.Xlen.XLEN32)
+
+    def get_compiler_mabi_string(self) -> Optional[str]:
+        """ABI matching :meth:`get_compiler_march_string`, or ``None`` for the compiler default"""
+        return self.cpu_config.features.get_compiler_mabi_string(rv32=self.xlen == RV.Xlen.XLEN32)
 
     def register_default_handler(self, vec: int, label: str, assembly: TrapHookable) -> None:
         """
@@ -438,7 +491,7 @@ class FeatMgr:
 
         Replaces the framework's built-in handler for ``vec`` with a user-supplied label and
         assembly body for the **entire test**.  The handler is active for all discrete_tests
-        that do not install a per-segment handler via ``add_custom_intr_handler()``.
+        that do not install their own per-segment handler.
 
         The ``assembly`` callable receives a :class:`~riescue.dtest_framework.trap_context.TrapContext`
         at generation time, which carries the correct CSR names (``xcause``, ``xepc``, ``xret``,
@@ -468,7 +521,7 @@ class FeatMgr:
         The framework selects :data:`~riescue.dtest_framework.trap_context.MACHINE_CTX` or
         :data:`~riescue.dtest_framework.trap_context.SUPERVISOR_CTX` based on the ``mideleg``
         bit for ``vec``, so the same callable is correct regardless of
-        ``set_vector_delegation()`` / ``;#vector_delegation`` settings.
+        ``;#vector_delegation`` settings.
 
         Called from :meth:`riescue.dtest_framework.config.conf.Conf.add_hooks`.
 
@@ -565,3 +618,13 @@ class FeatMgr:
             return ""
         else:
             return "\n".join([hook(self) for hook in self.hooks[hook_point]])
+
+
+def gstage_active(featmgr: FeatMgr) -> bool:
+    "Virtualized with a G-stage on: GPAs are drawn apart from HPAs and the VS maps walk G maps."
+    return featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and featmgr.paging_g_mode != RV.RiscvPagingModes.DISABLE
+
+
+def bare_vs_over_gstage(featmgr: FeatMgr) -> bool:
+    "Virtualized with a bare VS-stage over an active G-stage: section VMAs are GPAs, LMAs are HPAs."
+    return gstage_active(featmgr) and featmgr.paging_mode == RV.RiscvPagingModes.DISABLE

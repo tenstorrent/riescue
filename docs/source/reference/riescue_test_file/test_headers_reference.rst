@@ -31,6 +31,12 @@ Specifies the RISC-V architecture width for the test.
     ;#test.arch       rv32        # 32-bit RISC-V only
     ;#test.arch       rv32 rv64   # Support both architectures
 
+``--test_arch rv32|rv64`` overrides this header from the command line.
+
+RV32 tests support machine, supervisor and user mode, Sv32 paging, virtualization (Sv32x4 G-stage),
+MP, selfcheck and PMP. Big-endian, secure mode (STEE) and PMA setup are rejected on RV32. Physical
+and virtual addresses are limited to 32 bits, so fixed addresses above 4 GiB fail to allocate.
+
 **;#test.priv** - Privilege Mode
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -98,10 +104,14 @@ Specifies virtual memory paging modes supported by the test.
 **Available Values:**
 
 - ``disable`` - No paging/virtual memory
+- ``sv32`` - 2-level page table (32-bit virtual addresses, RV32 only)
 - ``sv39`` - 3-level page table (39-bit virtual addresses)
 - ``sv48`` - 4-level page table (48-bit virtual addresses)
 - ``sv57`` - 5-level page table (57-bit virtual addresses)
 - ``any`` - Framework chooses randomly
+
+Modes the test arch does not support are dropped; generation fails if none remain
+(e.g. ``sv39`` on RV32 or ``sv32`` on RV64).
 
 **Examples:**
 
@@ -167,7 +177,7 @@ Configuring the ISS to actually present these ``mhartid`` values (e.g. Whisper's
     ;#test.hart_ids   0,7           # Two harts with mhartid 0 and 7
 
 The same set can be supplied on the command line with ``--hart_ids 0,2,4`` (available on
-RiescueD, RiescueC, Voyager2, and rieorder).
+RiescueD, RiescueC and rieorder).
 
 **;#test.user_programmable_pmacfg** - Reserved PMA Entries
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

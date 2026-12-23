@@ -5,8 +5,12 @@ import unittest
 from pathlib import Path
 
 import riescue.lib.enums as RV
+from riescue.dtest_framework.config import FeatMgr
+from riescue.dtest_framework.parser import ParsedCustomHandler
 from riescue.dtest_framework.pool import Pool
+from riescue.dtest_framework.runtime import Runtime
 from riescue.dtest_framework.runtime.trap_handler import InterruptHandler, TrapHandler
+from riescue.lib.rand import RandNum
 
 
 class InterruptHandlerTest(unittest.TestCase):
@@ -375,6 +379,28 @@ class XtinstTablesTest(unittest.TestCase):
         for opcode, kind in TrapHandler.XTINST_OPCODE_KIND.items():
             self.assertLess(kind, len(table), f"opcode 0x{opcode:02X} kind {kind} outside the table")
             self.assertNotEqual(kind, TrapHandler.XTINST_KIND_NONE, f"opcode 0x{opcode:02X} uses the reserved kind 0")
+
+
+class CustomHandlerMacrosTest(unittest.TestCase):
+    """CUSTOM_HANDLER_PROLOGUE/EPILOGUE address the handler pointer as the test body sees it."""
+
+    def pointer_equate(self, paging_mode, paging_g_mode=RV.RiscvPagingModes.SV39) -> str:
+        featmgr = FeatMgr(env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED, paging_mode=paging_mode, paging_g_mode=paging_g_mode)
+        pool = Pool()
+        pool.parsed_custom_handlers.append(ParsedCustomHandler(vector_num=1, label="my_handler"))
+        handler = Runtime(rng=RandNum(seed=1), pool=pool, featmgr=featmgr)._modules["trap_handler_m"]
+        assert isinstance(handler, TrapHandler)
+        line = next(line for line in handler._generate_custom_handler_macros().splitlines() if "li t0," in line)
+        return line.split(",")[1].strip()
+
+    def test_paged_vs_uses_va(self):
+        self.assertEqual(self.pointer_equate(RV.RiscvPagingModes.SV39), "intr_handler_ptr_1")
+
+    def test_bare_vs_uses_va(self):
+        self.assertEqual(self.pointer_equate(RV.RiscvPagingModes.DISABLE), "intr_handler_ptr_1")
+
+    def test_bare_vs_bare_g_uses_pa(self):
+        self.assertEqual(self.pointer_equate(RV.RiscvPagingModes.DISABLE, RV.RiscvPagingModes.DISABLE), "intr_handler_ptr_1_pa")
 
 
 if __name__ == "__main__":

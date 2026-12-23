@@ -176,7 +176,9 @@ load_hart_context:
         va_entries = "\n".join(f"    {var_type} {self._hart_context.context_name(hartid)}" for hartid in range(self.hart_count))
         code += f"""
     j load_hart_context_done
-    # table of hart context PA pointers
+    # table of hart context PA pointers; aligned so the loads above are naturally
+    # aligned (cores without misaligned-access support trap otherwise)
+.balign 8
 {self.hart_context_table_name}_pa:
 {pa_entries}
     # table of hart context VA pointers

@@ -43,12 +43,14 @@ Memory Map Components
 
 **DramRange Fields:**
 
-- ``permissions`` (optional) - PMP access permissions as a string. Values: ``"rwx"`` (read/write/execute, default), ``"rw"`` (read/write), ``"r"`` (read-only), ``"none"`` (no access).
+- PMP: a range gets an RWX PMP entry; restrictive PMP is requested per address with ``pmp_read`` / ``pmp_write`` / ``pmp_execute`` (and ``pmp_size``) on the physical ``;#random_addr`` (see the RiescueD directive reference).
 - ``cacheable`` (optional) - Whether the region is cacheable (boolean, default: ``false``). **Note:** the correct spelling is ``cacheable``, not ``cachable``.
 - ``secure`` (optional) - Marks the region as a Trusted Execution Environment (TEE) zone, matching Whisper's TEE implementation; TEE is not standard RISC-V, so this can be ignored unless targeting TEE (boolean, default: ``false``).
 - ``configurable`` (optional) - Whether the region can be split/reconfigured during test generation (boolean, default: ``false``).
 
 - ``tags`` (optional) - Free-form string labels for the region (list of strings, default: ``[]``). Also accepted on ``io`` and ``custom`` regions.
+- ``pma`` (optional) - The region's physical memory attributes, as a mapping of attribute name to value (see `PMA Attributes`_). Unwritten attributes take the default for the region's kind: a ``dram`` region is main memory (uncached and without atomics unless ``cacheable`` is ``true``), an ``io`` region is I/O. A ``custom`` region has attributes only when it carries this key. Also accepted on ``io`` and ``custom`` regions. When no ``--conf`` file supplies PMA entries, a ``pma`` key on any region marks the memory map as hardwired: the core then has no programmable entries.
+- ``alias_of`` (optional) - Name of another memory-map region whose storage this region shows at a second address (string). The named region must exist. No test address is generated in an alias. Also accepted on ``io`` and ``custom`` regions.
 - ``pma_randomization`` (optional) - Whether PMA randomization may touch the region (boolean, default: ``true``). ``dram`` only.
 
 These two keys are independent. ``tags`` makes a region *selectable*: a ``;#random_addr`` can name any
@@ -56,7 +58,7 @@ of its tags in ``custom_region=``, exactly as it can name the region itself. Rie
 meaning to a tag.
 
 ``pma_randomization: false`` makes a region a *fixed window*: it is split out of ``dram_ranges``, given
-default cacheable-RWX PMA attributes at high priority, excluded from decoy placement and mask stress,
+the cacheable main-memory PMA attributes (changed by its own ``pma`` key) at high priority, excluded from decoy placement and mask stress,
 kept out of the general DRAM pool, and published to the test as ``pma_<region name>_base`` / ``_size`` /
 ``_end`` equates.
 
@@ -75,69 +77,83 @@ Memory-mapped I/O regions and devices.
 
 **IoRange Fields:**
 
-- ``permissions`` (optional) - PMP access permissions as a string. Values: ``"rw"`` (read/write, default), ``"r"`` (read-only), ``"none"`` (no access).
 - ``test_access`` (optional) - Whether the I/O region is available for test access (boolean, default: ``false``).
+- ``allow_explicit_placement`` (optional) - Only with ``test_access: false``. The region stays out of random address draws but
+  ``;#random_addr(..., custom_region=<name or tag>)`` may place a page in it; it also gets a PMP entry
+  (boolean, default: ``false``).
 
 **Special I/O Devices:**
 
 - ``htif`` - Host-Target Interface, specifies the default end-of-test address (``tohost``)
-- ``debug_rom`` - Debug ROM region for RISC-V Debug support. Configured with ``address`` and ``size`` fields under ``mmap.io.debug_rom``. Required when the ``debug`` feature is enabled.
+- ``debug_rom`` - Debug ROM region for RISC-V Debug support, under ``mmap.io.debug_rom``: ``address`` (physical, debug-mode fetches are untranslated), ``size`` (default ``0x1000``) and optional ``vectors`` with the byte offsets ``whereto``, ``entry``, ``resume``, ``exception``, ``exit`` and ``code`` (defaults ``0x2f8`` / ``0x800`` / ``0x808`` / ``0x810`` / ``0x8cc`` / ``0x8d0``; the entry vector at ``+0x800`` and the ``dret`` at ``+0x8cc`` are rv_tester's default ``debug_entry_pc_offset`` / ``debug_exit_pc_offset``) and optional ``data`` (``address``, ``size``): a page-aligned physical window for the ROM's GPR save area and status words, which otherwise live in ``.os_data``. Required when the ``debug`` feature is enabled; see :ref:`debug_block_directive`.
 
 PMA Configuration
 -----------------
 
-Physical Memory Attributes (PMA) define hardware-enforced memory properties per region — whether a range of physical addresses behaves like normal cacheable RAM, uncached memory, or a memory-mapped device, and which kinds of accesses (reads, writes, fetches, atomics) it accepts. PMA configuration is specified under ``mmap.pma``.
+Physical Memory Attributes (PMA) say what each range of physical addresses supports: whether it is main memory or I/O, which accesses, widths and atomics it accepts, whether it is cached, whether it may hold page tables. The cpuconfig describes the fixed part: a ``pma`` key on each memory-map region (above) and the ``mmap.pma`` section below. Programmable entries are described in a ``--conf`` file. See :doc:`/user_guides/pma` for the whole picture.
 
-For a walkthrough of how PMAs work in RiescueD — including the runtime CSR programming and the ``--enable_pma_randomization`` feature — see :doc:`/user_guides/pma`.
+PMA Attributes
+^^^^^^^^^^^^^^
 
-**Top-Level PMA Fields:**
+A region's ``pma`` key and ``mmap.pma.regions[].attributes`` are mappings in one vocabulary. Booleans are JSON ``true`` / ``false``.
+
+- ``kind`` - ``"main"`` or ``"io"``. Writing a kind different from the region's own starts from that kind's defaults
+- ``read``, ``write``, ``execute`` - Access permissions (boolean)
+- ``widths`` - Supported access sizes in bytes, a list drawn from ``1``, ``2``, ``4``, ``8``, ``16``. One size is also settable alone as ``width1`` ... ``width16`` (boolean)
+- ``amo`` - Strongest AMO class supported: ``"none"``, ``"swap"``, ``"logical"``, ``"arithmetic"``, ``"casw"``, ``"casd"``, ``"casq"``
+- ``rsrv`` - LR/SC reservability: ``"none"``, ``"non_eventual"``, ``"eventual"``
+- ``cacheable``, ``coherent`` - Cacheability and coherence (boolean)
+- ``idempotent_read``, ``idempotent_write`` - Whether a read or a write has no side effect (boolean)
+- ``pt_read``, ``pt_write`` - Whether a page-table walk may read or update a PTE in the region (boolean)
+- ``channel`` - I/O channel: ``null``, ``0`` or ``1``
+- ``misaligned_load``, ``misaligned_store``, ``misaligned_amo``, ``misaligned_lrsc`` - What a misaligned access does: ``"ok"``, ``"misaligned_fault"`` or ``"access_fault"``
+- An attribute the core's ``--conf`` file declares, under its own name (for example ``"combining": true`` with the built-in Tenstorrent entries)
+
+Defaults: main memory is readable, writable and executable at every width, cacheable, coherent, idempotent, supports ``casq`` AMOs and ``eventual`` reservations, may hold page tables, and allows misaligned loads and stores. I/O is readable, writable and executable at every width, uncached, non-idempotent, without atomics or reservations, may not hold page tables, and takes an access fault on a misaligned load or store.
+
+**Memory-map example:**
+
+.. code-block:: json
+
+    "mmap": {
+        "dram": {
+            "dram": {"address": "0x8000_0000", "size": "0x4000_0000", "cacheable": true}
+        },
+        "io": {
+            "rom":         {"address": "0x1_0000",    "size": "0x1_0000",
+                            "pma": {"kind": "main", "read": false, "write": false, "amo": "none", "rsrv": "none"}},
+            "uart0":       {"address": "0x1000_0000", "size": "0x1000",
+                            "pma": {"widths": [4], "execute": false}},
+            "sram":        {"address": "0x2000_0000", "size": "0x10_0000",
+                            "pma": {"kind": "main", "pt_read": false, "pt_write": false}},
+            "sram_mirror": {"address": "0x3000_0000", "size": "0x10_0000", "alias_of": "sram",
+                            "pma": {"kind": "main", "pt_read": false, "pt_write": false}}
+        }
+    }
+
+``mmap.pma`` Fields
+^^^^^^^^^^^^^^^^^^^
+
+A key not listed here is an error, except one starting with ``_`` (a comment).
 
 - ``max_regions`` (optional) - Maximum number of PMA regions test generation may use (integer, 1-64, default: 64)
-- ``num_pmas`` (optional) - Number of PMA CSR entries implemented by the target (integer, 2-64, default: 64). The first 16 entries are direct CSRs; the rest are reached indirectly through ``miselect``/``mireg``/``mireg2``. **Must match the ISS (whisper) configuration** — changing this requires a matching whisper config. Can also be set with the ``--num_pmas`` CLI flag.
-- ``user_programmable_pmacfg`` (optional) - Reserve the first N ``pmacfg`` entries (indices ``0`` to ``N-1``) for the test's own runtime programming; the framework puts no region there (integer, default: 0). Because entry 0 has the highest match priority, a test can claim a reserved entry at runtime and override the attributes of any page. With ``--enable_pma_randomization`` the reserved entries are zeroed once at boot so a count above 14 cannot leave the ISS boot catch-alls at entries 14/15 shadowing every region below. Maximum value is ``max_regions - 2`` (the top two entries are always kept as catch-all regions).
-- ``legacy_pma`` (optional) - Pre-Babylon PMA target (bool, default: ``false``). When ``true``, AMO and LR/SC are legal only on cacheable main memory — ``io``/``ch0``/``ch1`` and noncacheable memory can never host one whatever ``pmacfg[6:5]`` says — and ``pmacfg`` bit 8 carries routing/coherency. When ``false``, ``pmacfg[6:5]`` alone decides atomicity in every region and bit 8 is reserved read-only-zero (so requesting a ``routing`` anywhere is an error). Pair it with the ISS: ``false`` expects ``babylon_pma`` in the whisper config. Overridden by ``--legacy_pma`` / ``--no_legacy_pma``.
-- ``allow_amos_in_pma_ncio`` (optional) - Let NC/IO space keep a non-AMONone ``pmacfg[6:5]`` (bool, default ``false``). Off, every region that is not cacheable main memory - noncacheable memory, ``io``, ``ch0``, ``ch1`` - is programmed with ``pmacfg[6:5] = 0b00``, so neither AMOs nor LR/SC work there whatever was requested; an explicit request is clamped with a warning, not rejected. This is the RiescueD-side mirror of whisper's ``allow_amo_in_non_cacheable_regions`` / ``allow_amo_in_io_regions``. It is a separate axis from ``legacy_pma``: either one alone keeps atomics out of NC/IO. Cpuconfig-only, with no CLI override.
-- ``legacy_pbmt`` (optional) - Svpbmt leaves revoke atomicity (bool, default: ``true``). When ``true`` - including when the key is absent - a page whose PTE carries ``pbmt=1`` (NC) or ``pbmt=2`` (IO) can host neither an AMO nor an LR/SC, whatever the underlying PMA grants. Set it ``false`` to let the PMA alone decide. Overridden by ``--legacy_pbmt`` / ``--no_legacy_pbmt``.
+- ``regions`` (optional) - Predefined PMA regions (see below)
+
+The remaining fields are read by the built-in Tenstorrent entries (see :ref:`pma-tenstorrent`):
+
+- ``num_pmas`` (optional) - Number of ``pmacfg`` entries implemented by the target (integer, 2-64, default: 64). **Must match the ISS (whisper) configuration.** Can also be set with the ``--num_pmas`` CLI flag.
+- ``user_programmable_pmacfg`` (optional) - Reserve the first N ``pmacfg`` entries (indices ``0`` to ``N-1``) for the test's own runtime programming; the framework puts no region there (integer, default: 0). Because entry 0 has the highest match priority, a test can claim a reserved entry at runtime and override the attributes of any page. With ``--enable_pma_randomization`` the reserved entries are zeroed once at boot. Maximum value is ``max_regions - 2`` (the top two entries are always kept as catch-all regions).
+- ``shift_pma_on_load`` (optional) - Copy the first N bootrom-programmed ``pmacfg`` / ``pmamask`` entries to the N entries just below the catch-alls before any other PMA write (integer, default: 0, at most ``(num_pmas - 2) / 2``). Can also be set with ``--shift_pma_on_load``.
 
 **regions** - Predefined PMA Regions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Explicit PMA regions with known attributes. Accepts either a dictionary keyed by region name or a list of objects with a ``name`` field. Each region has:
+Explicit PMA regions with known attributes, each programmed into an entry of the core. Accepts either a dictionary keyed by region name or a list of objects with a ``name`` field. Each region has:
 
 - ``base`` (optional) - Base address (hex string or integer). Auto-generated if not specified.
 - ``size`` (optional) - Region size in bytes (hex string or integer). Defaults to 16MB if not specified.
-- ``attributes`` - PMA attribute object (see below)
+- ``attributes`` - Mapping of attribute to value in the vocabulary above. Without a ``kind`` the region is main memory.
 - ``adjacent_to`` (optional) - Name of another region this should be adjacent to
-- ``auto_generate`` (optional) - If ``true``, generate automatically from hints (boolean, default: ``false``)
-
-**PMA Attributes:**
-
-- ``memory_type`` - Memory type: ``"memory"``, ``"io"``, ``"ch0"``, or ``"ch1"`` (default: ``"memory"``)
-- ``cacheability`` - Cache behavior for memory type: ``"cacheable"`` or ``"noncacheable"`` (default: ``"cacheable"``)
-- ``combining`` - Combining behavior for IO type: ``"combining"`` or ``"noncombining"`` (default: ``"noncombining"``)
-- ``read`` - Read permission (boolean, default: ``true``)
-- ``write`` - Write permission (boolean, default: ``true``)
-- ``execute`` - Execute permission (boolean, default: ``true``)
-- ``amo_type`` - AMO type (pmacfg bits 6:5): ``"none"``, ``"swap"``, ``"logical"``, or ``"arithmetic"`` (default: ``"arithmetic"``). Cacheable memory must use ``"arithmetic"``
-- ``routing`` - Coherency routing (pmacfg bit 8): ``"coherent"`` or ``"noncoherent"`` (default: ``"coherent"``). Only on a ``legacy_pma`` target; off one, bit 8 is reserved read-only-zero and requesting a routing is an error
-
-**hints** - PMA Generation Hints
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Hints ask the framework to auto-generate PMA regions with the requested attributes but framework-chosen addresses. Accepts either a dictionary keyed by hint name or a list of objects with a ``name`` field. Each hint has:
-
-- ``name`` - Unique hint name
-- ``combinations`` - List of PMA attribute combination dicts; one region is generated per combination. Each combination may contain ``memory_type``, ``cacheability`` (memory) or ``combining`` (io), ``rwx`` (a string like ``"rwx"`` or ``"rw"``), ``amo_type``, and ``routing``.
-- ``adjacent`` (optional) - Place the generated regions adjacent to each other (boolean, default: ``false``)
-- ``min_regions`` (optional) - Minimum number of regions to generate
-- ``max_regions`` (optional) - Maximum number of regions to generate
-- ``size`` (optional) - Size of generated PMA regions in bytes (hex string or integer)
-
-.. note::
-
-   In the cpu config JSON, hints must use the ``combinations`` form. The attribute-list style
-   (``memory_types=[...]``, ``rwx_combos=[...]``, etc.) is only supported by the ``;#pma_hint``
-   test-file directive — see :doc:`/reference/riescue_test_file/directives_reference`.
 
 **PMA Example:**
 
@@ -147,50 +163,32 @@ Hints ask the framework to auto-generate PMA regions with the requested attribut
         "max_regions": 15,
         "num_pmas": 16,
         "user_programmable_pmacfg": 0,
-        "legacy_pma": false,
-        "legacy_pbmt": true,
-        "allow_amos_in_pma_ncio": false,
         "regions": {
             "predefined_region1": {
                 "base": "0x90000000",
                 "size": "0x1000000",
                 "attributes": {
-                    "memory_type": "memory",
-                    "cacheability": "cacheable",
-                    "read": true,
-                    "write": true,
-                    "execute": true,
-                    "amo_type": "arithmetic",
-                    "routing": "coherent"
+                    "kind": "main",
+                    "cacheable": false,
+                    "amo": "none",
+                    "rsrv": "none"
                 }
-            }
-        },
-        "hints": {
-            "config_hint1": {
-                "combinations": [
-                    {"memory_type": "memory", "cacheability": "noncacheable", "rwx": "rw"}
-                ],
-                "size": 524288,
-                "adjacent": false
             }
         }
     }
-
-A complete working example ships at ``riescue/dtest_framework/tests/cpu_config_pma.json``.
 
 PMA CLI Flags
 ^^^^^^^^^^^^^^
 
 PMA behavior can also be controlled from the command line:
 
-- ``--needs_pma`` - Enable PMA support: the loader programs a PMA CSR entry for every defined region at boot
-- ``--num_pmas <N>`` - Number of implemented PMA CSR entries (2-64); overrides the cpu config value and requires a matching whisper config
-- ``--enable_pma_randomization`` - Program randomized *decoy* PMA regions with legal random ``pmacfg``/``pmamask`` values (implies ``--needs_pma``)
+- ``--needs_pma`` - Enable PMA setup: the loader runs the core's PMA programming code at boot. Implied by any ``pma_*`` directive key
+- ``--enable_pma_randomization`` - Program randomized *decoy* PMA regions with random legal attributes and masks (implies ``--needs_pma``)
 - ``--pma_random_regions <N>`` - Number of randomized decoy regions when randomization is enabled (default: 8)
-- ``--pma_random_mask_pct <P>`` - Percent (0-100) of decoy regions that get a nonzero ``pmamask`` (default: 25)
-- ``--pma_carveout_mask_pct <P>`` - Percent (0-100) of named test-defined PMA regions that get a random ``pmamask``; requires ``--enable_pma_randomization`` (default: 0)
-- ``--legacy_pma`` / ``--no_legacy_pma`` - Override ``mmap.pma.legacy_pma``: confine atomics to cacheable main memory and keep ``pmacfg`` bit 8 live, or not
-- ``--legacy_pbmt`` / ``--no_legacy_pbmt`` - Override ``mmap.pma.legacy_pbmt``: let a ``pbmt=1``/``pbmt=2`` leaf revoke AMO and LR/SC on that page, or not
+- ``--pma_random_mask_pct <P>`` - Percent (0-100) of decoy regions that get a nonzero address mask (default: 25)
+- ``--pma_carveout_mask_pct <P>`` - Percent (0-100) of requested PMA regions that get a random address mask; requires ``--enable_pma_randomization`` (default: 0)
+- ``--pte_in_pma_pct <P>`` - Percent (0-100) chance, per mapping and table level (each root once per address space), that a page table without a ``;#page_mapping`` ``pma_*`` key is placed in an existing walk-legal test PMA region (default: 0)
+- ``--num_pmas <N>``, ``--user_programmable_pmacfg <N>``, ``--shift_pma_on_load <N>``, ``--pma_indirect_access_pct <P>`` - Settings of the built-in Tenstorrent entries; see :ref:`pma-tenstorrent`
 
 See :doc:`/user_guides/pma` for what each of these means in practice.
 
@@ -290,6 +288,24 @@ The ``test_generation`` parameters above can also be set via CLI flags (e.g. ``-
 - ``--random_user_csr_list <csrs>`` - Comma-separated list of CSR names to include when in user/supervisor/machine mode (e.g., ``fcsr,time``)
 
 See :doc:`cli` for the complete list of all command-line flags.
+
+MMR Offsets
+-----------
+
+**mmrs** - Memory-Mapped Register Offsets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Optional map of MMR name to offset (hex string or integer). Offsets are relative to the device's base address - listed in cpuconfigs as ``mmr_base``, not absolute.
+
+RiescueD emits each entry as an ``MMR_<name>`` equate whose value is the absolute address: the ``mmr_base`` (or, if absent, ``trace_cfg``) range address plus the offset. No MMR equates are emitted when neither range exists.
+
+.. code-block:: json
+
+    "mmrs": {
+        "example_1": "0x80000",
+        "example_2": "0x1000"
+    }
+
 
 Complete Configuration Example
 ------------------------------

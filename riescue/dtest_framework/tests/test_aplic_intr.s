@@ -22,8 +22,8 @@ intr_seen:
     .int 0
 
 .balign 16, 0
-__c__stack_addr:
-    .dword __c__stack
+__stack_addr:
+    .dword __stack
 
 .section .code, "ax"
 
@@ -35,7 +35,7 @@ test01:
     la t0, intr_seen
     sw zero, 0(t0)
 
-    la sp, __c__stack_addr    # Setup the stack prior to calling the c function
+    la sp, __stack_addr    # Set up the test stack
     ld sp, 0(sp)
 
     li t0, MAPLIC_MMR_BASE_ADDR
@@ -80,8 +80,8 @@ test_interrupt_handler:
     sw t1, 0(t0)
     j trap_handler_m__trap_exit
 
-.section .bss
-.size __c__stack_low__, 4096
-__c__stack_low__:
+.data
+.size __stack_low__, 4096
+__stack_low__:
 .zero 4096
-__c__stack:
+__stack:

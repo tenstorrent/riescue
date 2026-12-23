@@ -9,7 +9,7 @@ import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.riemap.memory import Memory
 from riescue.riemap.builder import PageTableBuilder
-from riescue.riemap.request import AddrSpec, LEAF, Mapping, OffsetFrom, Page, PTNode, SameAs, Space
+from riescue.riemap.request import AddrSpec, LEAF, Mapping, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Stage
 from riescue.riemap.addrgen.address_space import AddressSpace
 from riescue.riemap.addrgen.types import AddressConstraint
 
@@ -45,15 +45,36 @@ class TestSecureTagging(unittest.TestCase):
         addr = result.address(page)
         self.assertTrue(addr & _SECURE_BIT, f"bare secure page address 0x{addr:x} missing bit 55")
 
+    def test_pinned_secure_frames_carry_bit55(self):
+        """A consumer-pinned single-stage frame drawn secure is tagged in the pointer to it
+        (satp for the root, the parent PTE below it) and where its bytes live."""
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        root = b.add_page(Page(space=b.phys, addr=AddrSpec(qualifiers={RV.AddressQualifiers.ADDRESS_SECURE})))
+        node = b.add_page(Page(space=b.phys, addr=AddrSpec(qualifiers={RV.AddressQualifiers.ADDRESS_SECURE})))
+        src = b.add_page(Page(space=va_space, addr=AddrSpec(exact=0x1000)))
+        dst = b.add_page(Page(space=b.phys))
+        b.add_mapping(Mapping(src=src, dst=dst, pt_nodes={**_leaf_nodes(), 2: PTNode(page=root), 1: PTNode(page=node)}))
+        result = b.build()
+        space_result = result.space(va_space)
+        root_addr = space_result.root_addr
+        self.assertTrue(root_addr & _SECURE_BIT, f"pinned secure root 0x{root_addr:x} missing bit 55")
+        steps, _ = space_result.walk(0x1000)
+        backings = {view.backing_addr for view in space_result.tables()}
+        for step in steps:
+            pinned = step.level > 0
+            self.assertEqual(bool(step.pte_addr & _SECURE_BIT), pinned, f"level-{step.level} PTE at 0x{step.pte_addr:x}")
+            self.assertEqual(step.pte_backing_addr, step.pte_addr)
+            self.assertIn(step.pte_addr & ~0xFFF, backings)
+
     def test_bare_nonsecure_page_has_no_bit55(self):
         b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
         page = b.add_page(Page(space=b.phys))
         result = b.build()
         self.assertFalse(result.address(page) & _SECURE_BIT)
 
-    def test_mapped_secure_leaf_pte_carries_bit55(self):
-        """A secure page reached through a leaf PTE gets bit 55 from the PTE PPN
-        (the address itself stays clean)."""
+    def test_mapped_secure_page_pa_carries_bit55(self):
+        """A mapped secure page's PA carries bit 55, the PA its leaf PTE translates to."""
         b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
         va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
         src = b.add_page(Page(space=va_space, addr=AddrSpec(exact=0x1000)))
@@ -64,7 +85,47 @@ class TestSecureTagging(unittest.TestCase):
         va, pa = result.address_of(src)
         _steps, translated = result.space(va_space).walk(va)
         self.assertTrue(translated & _SECURE_BIT, f"secure leaf PTE translated to 0x{translated:x} missing bit 55")
-        self.assertFalse(pa & _SECURE_BIT, "mapped secure page's own address should stay clean")
+        self.assertEqual(pa, translated)
+        self.assertEqual(result.address(dst), translated)
+
+    def test_mapped_nonsecure_page_pa_stays_clean(self):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        src = b.add_page(Page(space=va_space, addr=AddrSpec(exact=0x1000)))
+        dst = b.add_page(Page(space=b.phys))
+        b.add_mapping(Mapping(src=src, dst=dst, pt_nodes=_leaf_nodes()))
+        result = b.build()
+        va, pa = result.address_of(src)
+        self.assertFalse(pa & _SECURE_BIT)
+        self.assertEqual(result.space(va_space).walk(va)[1], pa)
+        self.assertEqual(result.address(dst), pa)
+
+    def test_two_stage_secure_page_hpa_carries_bit55_gpa_stays_clean(self):
+        """The G-stage leaf carries bit 55, so the HPA does and the GPA does not."""
+        memory = Memory.from_dict(
+            {
+                "dram": {
+                    "dram0": {"address": "0x80000000", "size": "0x40000000", "cacheable": True, "configurable": True},
+                    "dram_sec": {"address": "0x0", "size": "0x40000000", "cacheable": True, "configurable": True, "secure": True},
+                }
+            }
+        )
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        g_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.VS))
+        va = b.add_page(Page(space=vs_space, addr=AddrSpec(exact=0x2000)))
+        hpa = b.add_page(Page(space=b.phys, addr=AddrSpec(qualifiers={RV.AddressQualifiers.ADDRESS_SECURE})))
+        gpa = b.add_page(Page(space=g_space))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), 0: PTNode(page=PTGPage(identity=True)), 1: PTNode(page=PTGPage(identity=True))}))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes=_leaf_nodes(u=1)))
+        result = b.build()
+        gpa_addr = result.address(gpa)
+        self.assertFalse(gpa_addr & _SECURE_BIT)
+        self.assertEqual(result.address_of(va)[1], gpa_addr)
+        _steps, translated = result.space(g_space).walk(gpa_addr)
+        self.assertTrue(translated & _SECURE_BIT)
+        self.assertEqual(result.address(hpa), translated)
+        self.assertEqual(result.address_of(gpa)[1], translated)
 
     def test_same_as_follower_uses_secure_allocation_root(self):
         """A relational destination carries no duplicate qualifier. Its leaf derives the
@@ -83,10 +144,11 @@ class TestSecureTagging(unittest.TestCase):
         b.add_mapping(Mapping(src=src, dst=dst, pt_nodes=_leaf_nodes()))
 
         result = b.build()
-        va, _pa = result.address_of(src)
+        va, pa = result.address_of(src)
         _steps, translated = result.space(va_space).walk(va)
         self.assertTrue(translated & _SECURE_BIT)
-        self.assertEqual(result.address(dst) | _SECURE_BIT, result.address(root))
+        self.assertEqual(pa, translated)
+        self.assertEqual(result.address(dst), result.address(root))
 
     def test_transitive_same_as_uses_secure_allocation_root(self):
         b = PageTableBuilder(rng=RandNum(seed=2), memory=_memory())
@@ -163,6 +225,64 @@ class TestSecurePtProbability(unittest.TestCase):
         self.assertTrue(addrs, "expected at least one drawn page-table node frame")
         for addr in addrs:
             self.assertFalse(addr & _SECURE_BIT, f"PT frame 0x{addr:x} sets STEE bit 55 at probability 0")
+
+
+class TestSecureRootPtProbability(unittest.TestCase):
+    """``Space.secure_root_pt_probability`` draws the builder-declared root frame from secure
+    memory, independently of ``secure_pt_probability``."""
+
+    def _single(self, probability: int):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, secure_root_pt_probability=probability))
+        for _ in range(4):
+            src = b.add_page(Page(space=va_space))
+            dst = b.add_page(Page(space=b.phys))
+            b.add_mapping(Mapping(src=src, dst=dst, pt_nodes=_leaf_nodes()))
+        return b.build().space(va_space)
+
+    def test_full_probability_tags_satp_root_only(self):
+        space_result = self._single(100)
+        root = space_result.root_addr
+        self.assertTrue(root & _SECURE_BIT, f"satp root 0x{root:x} missing bit 55")
+        others = [view.addr for view in space_result.tables() if view.addr != root]
+        self.assertTrue(others)
+        for addr in others:
+            self.assertFalse(addr & _SECURE_BIT, f"non-root frame 0x{addr:x} tagged by the root knob")
+
+    def test_zero_probability_keeps_root_clean(self):
+        self.assertFalse(self._single(0).root_addr & _SECURE_BIT)
+
+    def test_two_stage_tags_hgatp_root_and_vs_root_backing(self):
+        # The hgatp root is drawn under the g-stage input width, so the secure region sits low.
+        memory = Memory.from_dict(
+            {
+                "dram": {
+                    "dram0": {"address": "0x80000000", "size": "0x40000000", "cacheable": True, "configurable": True},
+                    "dram_sec": {"address": "0x0", "size": "0x40000000", "cacheable": True, "configurable": True, "secure": True},
+                }
+            }
+        )
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        g_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G, secure_root_pt_probability=100))
+        vs_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.VS, secure_root_pt_probability=100))
+        va = b.add_page(Page(space=vs_space, addr=AddrSpec(exact=0x2000)))
+        pa = b.add_page(Page(space=b.phys))
+        gpa = b.add_page(Page(space=g_space, addr=AddrSpec(relation=SameAs(pa))))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), 0: PTNode(page=PTGPage(identity=True)), 1: PTNode(page=PTGPage(identity=True))}))
+        b.add_mapping(Mapping(src=gpa, dst=pa, pt_nodes=_leaf_nodes(u=1)))
+        result = b.build()
+        g_root = result.space(g_space).root_addr
+        vs_root = result.space(vs_space).root_addr
+        self.assertTrue(g_root & _SECURE_BIT, f"hgatp root 0x{g_root:x} missing bit 55")
+        # The vsatp GPA cannot carry bit 55; its G-stage translation does.
+        self.assertFalse(vs_root & _SECURE_BIT, f"vsatp root GPA 0x{vs_root:x} tagged")
+        _steps, backing = result.space(g_space).walk(vs_root)
+        self.assertEqual(backing, vs_root | _SECURE_BIT)
+
+    def test_probability_is_validated(self):
+        for bad in (-1, 101, True, "50"):
+            with self.assertRaises(ValueError):
+                Space(paging_mode=RV.RiscvPagingModes.SV39, secure_root_pt_probability=bad)
 
 
 class TestBit55ClusterExclusion(unittest.TestCase):

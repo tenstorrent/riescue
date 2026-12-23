@@ -59,8 +59,9 @@ class OpSys(AssemblyGenerator):
         self.super_csr_jump_table_flags = self.variable_manager.get_variable("super_csr_jump_table_flags")
         # [0]=VA, [1]=level, [2]=g_level (-1=no g-stage), [3]=g-stage GPA byte offset
         # (added to the intermediate GPA before the g-stage walk; used for Svnapot
-        # sub-page addressing when the NAPOT page is at the g-stage)
-        self.pte_access_flags = self.variable_manager.register_shared_variable("pte_access_flags", 0x0, element_count=4)
+        # sub-page addressing when the NAPOT page is at the g-stage), [4..7]=GPA->HPA walk scratch
+        # Hart-local: the caller fills it, then ecalls into the walker, so a shared copy races across harts.
+        self.pte_access_flags = self.variable_manager.register_hart_variable("pte_access_flags", 0x0, element_count=8)
 
         if self.mp_active:
             self.variable_manager.register_shared_variable("barrier_arrive_counter", 0x0)
@@ -76,10 +77,10 @@ class OpSys(AssemblyGenerator):
         # resolved at generation time when an enable is a shared join point
         # reachable from several configs (possibly of different trigger types)
         # via branches. Registered last so it does not perturb the offsets of the
-        # variables above, and only when sdtrig is in use.
+        # variables above, and only when sdtrig is in use. Hart-local: triggers are per-hart state.
         shadow_slots = self.pool.trigger_shadow_slot_count()
         if self.featmgr.is_feature_supported("sdtrig") and self.featmgr.is_feature_enabled("sdtrig") and shadow_slots > 0:
-            self.variable_manager.register_shared_variable("trigger_saved_tdata1", 0x0, element_count=shadow_slots)
+            self.variable_manager.register_hart_variable("trigger_saved_tdata1", 0x0, element_count=shadow_slots)
 
         # Runtime Pointers
         self.runtime_pointers: dict[str, str] = dict(OpSys.POINTERS)
@@ -115,6 +116,17 @@ class OpSys(AssemblyGenerator):
                 li t0, (1 << 17)    # Clear MPRV
                 csrrc x0, mstatus, t0
             """
+
+        disable_mie = ""
+        if self.featmgr.priv_mode == RV.RiscvPrivileges.MACHINE:
+            disable_mie = "\n".join(
+                [
+                    "csrrci t0, mstatus, (1 << 3)",
+                    "andi t0, t0, (1 << 3)",
+                    "slli t0, t0, 4",
+                    "csrs mstatus, t0",
+                ]
+            )
 
         # Generate RVCP pass call for enter_scheduler (syscall path)
         # Only print for discrete tests (skip test_setup and test_cleanup)
@@ -153,12 +165,14 @@ class OpSys(AssemblyGenerator):
             test_failed:
             test_passed:
             {clear_mprv}
+            {disable_mie}
             {self.variable_manager.enter_hart_context(scratch=self.scratch_reg)}
             {rvcp_pass_call}
             {selfcheck_code}
             j {self.scheduler_dispatch_label}
             os_end_test:
                 {clear_mprv}
+                {disable_mie}
                 {self.variable_manager.enter_hart_context(scratch=self.scratch_reg)}
                 li gp, 0x1
                 j eot__end_test
@@ -167,6 +181,7 @@ class OpSys(AssemblyGenerator):
             code += f"""
             test_passed:
                 {clear_mprv}
+                {disable_mie}
                 {self.variable_manager.enter_hart_context(scratch=self.scratch_reg)}
                 {rvcp_pass_call}
                 {selfcheck_code}
@@ -174,12 +189,14 @@ class OpSys(AssemblyGenerator):
 
             test_failed:
                 {clear_mprv}
+                {disable_mie}
                 {self.variable_manager.enter_hart_context(scratch=self.scratch_reg)}
                 li gp, 0x3
                 j eot__end_test
 
             os_end_test:
                 {clear_mprv}
+                {disable_mie}
                 {self.variable_manager.enter_hart_context(scratch=self.scratch_reg)}
                 li gp, 0x1
                 j eot__end_test
@@ -715,8 +732,7 @@ rvcp_newline_str_data: .asciz "\\n"
         # CSR Super Jump Table 1
         code += f"""
         {end_machine_label}:
-        li x31, 0xf0001004
-        ecall
+        OS_RETURN_TO_TEST_MODE
         """
 
         code += f"""
@@ -746,9 +762,7 @@ rvcp_newline_str_data: .asciz "\\n"
 
         code += f"""
         {end_super_label}:
-        # return to testmode
-        li x31, 0xf0001004
-        ecall
+        OS_RETURN_TO_TEST_MODE
         """
 
         return code

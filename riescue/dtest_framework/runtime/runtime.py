@@ -9,6 +9,7 @@ import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.dtest_framework.pool import Pool
 from riescue.dtest_framework.runtime.assembly_generator import AssemblyGenerator, RuntimeContext
+from riescue.dtest_framework.runtime.aia import Aia
 from riescue.dtest_framework.runtime.loader import Loader
 from riescue.dtest_framework.runtime.opsys import OpSys
 from riescue.dtest_framework.runtime.test_scheduler import TestScheduler
@@ -16,6 +17,7 @@ from riescue.dtest_framework.runtime.syscalls import SysCalls
 from riescue.dtest_framework.runtime.trap_handler import TrapHandler
 from riescue.dtest_framework.runtime.macros import Macros
 from riescue.dtest_framework.runtime.eot import Eot
+from riescue.dtest_framework.runtime.debug_rom import DebugRom
 from riescue.dtest_framework.runtime.selfcheck import Selfcheck
 
 from riescue.dtest_framework.runtime.test_execution_logger import TestExecutionLogger
@@ -47,7 +49,7 @@ class Runtime:
 
         self.variable_manager = VariableManager(
             data_section_name="hart_context",
-            xlen=RV.Xlen.XLEN64,
+            xlen=self.featmgr.xlen,
             hart_count=self.featmgr.num_cpus,
             amo_enabled=self.featmgr.feature.is_enabled("a"),
             hart_ids=self.featmgr.get_hart_ids(),
@@ -124,9 +126,6 @@ class Runtime:
         self.variable_manager.register_hart_variable("super_csr_jump_table_flags", 0x0)
 
         self.variable_manager.register_shared_variable("excp_ignored_count", 0x0)
-        self.variable_manager.register_shared_variable("machine_flags", 0x0)
-        self.variable_manager.register_shared_variable("user_flags", 0x0)
-        self.variable_manager.register_shared_variable("super_flags", 0x0)
         self.variable_manager.register_shared_variable("machine_area", 0x0)
         self.variable_manager.register_shared_variable("user_area", 0x0)
         self.variable_manager.register_shared_variable("super_area", 0x0)
@@ -152,31 +151,50 @@ class Runtime:
         # Save registered Runtime modules here
         self._modules: dict[str, AssemblyGenerator] = dict()  # name -> module_instance
 
+        # only need trap handling if not in linux mode.
+        # linux mode only needs macros, loader, os, and scheduler
+        trap_handlers: dict[str, TrapHandler] = dict()
+        if not self.featmgr.wysiwyg and not self.featmgr.linux_mode:
+            trap_handlers["trap_handler_m"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.MACHINE)
+            if RV.RiscvPrivileges.SUPER in self.featmgr.supported_priv_modes:
+                # Note, the non-hypervisor handler is the same as the virtualized handler
+                trap_handlers["trap_handler_s"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.SUPER, deleg_virtualized=True)
+                if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED:
+                    trap_handlers["trap_handler_hs"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.SUPER)
+
         self._modules["macros"] = Macros(ctx=ctx)
-        self._modules["loader"] = Loader(ctx=ctx)
+        aia = Aia(ctx=ctx, isr_tables=self._aia_isr_tables(trap_handlers)) if self.pool.aia.enabled else None
+        self._modules["loader"] = Loader(ctx=ctx, aia=aia)
+        if aia is not None:
+            self._modules["aia"] = aia
 
         # WYSIWYG mode only needs macros, loader, and equates
         if self.featmgr.wysiwyg:
             return
 
-        # only need trap handling if not in linux mode.
-        # linux mode only needs macros, loader, os, and scheduler
         if not self.featmgr.linux_mode:
             self._modules["syscalls"] = SysCalls(ctx=ctx, deleg_mode=RV.RiscvPrivileges.MACHINE)
-            self._modules["trap_handler_m"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.MACHINE)
-            if RV.RiscvPrivileges.SUPER in self.featmgr.supported_priv_modes:
-                # Note, the non-hypervisor handler is the same as the virtualized handler
-                self._modules["trap_handler_s"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.SUPER, deleg_virtualized=True)
-                if self.featmgr.env == RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED and not self.featmgr.wysiwyg:
-                    self._modules["trap_handler_hs"] = TrapHandler(ctx=ctx, deleg_mode=RV.RiscvPrivileges.SUPER)
+        self._modules.update(trap_handlers)
 
         self._modules["os"] = OpSys(ctx=ctx)
         self._modules["eot"] = Eot(ctx=ctx)
         self._modules["scheduler"] = TestScheduler(ctx=ctx)
+        # Fixed part of the debug ROM (vectors, prologue, epilogue, fail path); the ;#debug_block() bodies are
+        # appended to its section by the AssemblyWriter
+        if self.featmgr.debug_mode and self.pool.get_parsed_debug_blocks():
+            self._modules["debug_rom"] = DebugRom(ctx=ctx)
         if self.featmgr.selfcheck:
             self._modules["selfcheck"] = Selfcheck(ctx=ctx)
         if self.featmgr.log_test_execution:
             self._modules["test_execution_logger"] = TestExecutionLogger(ctx=ctx)
+
+    @staticmethod
+    def _aia_isr_tables(trap_handlers: dict[str, TrapHandler]) -> dict[str, str]:
+        "IMSIC interrupt file (m, s, v) -> ISR table pointer equate of the trap handler that takes its interrupts"
+        tables: dict[str, str] = dict()
+        for handler in trap_handlers.values():
+            tables.update(handler.aplic_isr_tables)
+        return tables
 
     @property
     def modules(self) -> dict[str, AssemblyGenerator]:

@@ -16,6 +16,12 @@ class RandNumTest(unittest.TestCase):
         rand_float = rand.random()
         self.assertEqual(expected_float, rand_float, f"With seed {seed}, expected float is {expected_float}")
 
+    def test_uniform_random_sequence_matches_random_random(self):
+        seed = 7
+        rand = RandNum(seed=seed)
+        reference = random.Random(seed)
+        self.assertEqual([rand.random() for _ in range(100)], [reference.random() for _ in range(100)])
+
     def test_random_with_seed_with_random_random_calls(self):
         "Check that global random isn't getting changed by RandNum"
         seed = 0

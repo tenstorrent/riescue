@@ -16,21 +16,21 @@ class ArithmeticGeneratorTest(BasicTestBase):
     def test_basic_arithmetic32(self):
         """Test plan with basic triangle dependency"""
         steps = self.simple_steps()
-        self.run_test("test_basic_arithmetic32", steps, "rv32i")
+        self.run_test("test_basic_arithmetic32", steps, ("i",))
 
     def test_basic_arithmetic64(self):
         steps = self.simple_steps()
-        self.run_test("test_basic_arithmetic64", steps, "rv64i")
+        self.run_test("test_basic_arithmetic64", steps, ("i",))
 
     def test_complex_arithmetic32i(self):
         """Test plan with a more copmlex depency tree"""
         steps = self.complex_steps()
-        self.run_test("test_complex_arithmetic32i", steps, "rv32i")
+        self.run_test("test_complex_arithmetic32i", steps, ("i",))
 
     def test_complex_arithmetic64i(self):
         """Test plan with a more copmlex depency tree"""
         steps = self.complex_steps()
-        self.run_test("test_complex_arithmetic64i", steps, "rv64i")
+        self.run_test("test_complex_arithmetic64i", steps, ("i",))
 
 
 if __name__ == "__main__":

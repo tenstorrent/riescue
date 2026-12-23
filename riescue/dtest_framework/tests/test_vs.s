@@ -114,20 +114,17 @@
 # Code section for the switch to super mode
 .section .code_super_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to user mode
 .section .code_user_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 # Code section for the switch to machine mode
 .section .code_machine_0, "ax"
     # Return to testmode
-    li x31, 0xf0001004
-    ecall
+    OS_RETURN_TO_TEST_MODE
 
 .section .code, "ax"
 
@@ -185,8 +182,7 @@ test01:
 #    jalr x1, x1, 0
 #
 #    # Switch to supervisor mode
-#    li x31, 0xf0001002
-#    ecall
+#    OS_SWITCH_TO_SUPER
 #
 #    # We are in supervisor mode now, access my_code_page in supervisor mode again
 #    # But since that's going to cause an exception since u=1 for that page and supervisor
@@ -201,8 +197,7 @@ test01:
 #
 # ret_test01:
 #     # Switch back to testmode
-#     li x31, 0xf0001004
-#     ecall
+#     OS_RETURN_TO_TEST_MODE
 
 
     # 'passed' and 'failed' are special RiESCUE defined labels, which each

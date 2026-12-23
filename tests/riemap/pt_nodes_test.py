@@ -550,11 +550,11 @@ class TestPackingErrors(unittest.TestCase):
         featmgr = PagingParams(physical_addr_bits=56)
         table = PTTable(base_addr=0x1000, capacity=2)
         for i in range(2):
-            attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
-            table.insert_entry(PTEntry(basetable=PTTable(0x2000 + i * 0x1000, leaf=True), pt_attr=attr, level=0), index=i)
-        attr = PTAttrs(rng=RandNum(seed=1), featmgr=featmgr, level=0, leaf=True)
+            attr = PTAttrs(level=0)
+            table.insert_entry(PTEntry(basetable=PTTable(0x2000 + i * 0x1000), pt_attr=attr, level=0), index=i)
+        attr = PTAttrs(level=0)
         with self.assertRaises(ValueError) as cm:
-            table.insert_entry(PTEntry(basetable=PTTable(0x9000, leaf=True), pt_attr=attr, level=0), index=2)
+            table.insert_entry(PTEntry(basetable=PTTable(0x9000), pt_attr=attr, level=0), index=2)
         self.assertIn("over-packed", str(cm.exception))
 
 

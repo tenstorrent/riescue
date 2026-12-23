@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
 
 from coretp import Instruction, StepIR
 from coretp.isa import Label
-from coretp.step import Memory, RequestPmpRegion, RetrieveAddress
-from coretp.rv_enums import PageSize, PageFlags, PmpAttribute
+from coretp.step import Memory, PmaSpec, PmpSpec, RetrieveAddress
+from coretp.rv_enums import PageSize, PageFlags, Pbmt, PteFrame
 from riescue.compliance.test_plan.actions import Action, CodeMixin
 from riescue.compliance.test_plan.actions import ConditionalBlockAction
 from riescue.compliance.test_plan.context import LoweringContext
@@ -51,14 +51,22 @@ class MemoryAction(Action):
         nonleaf_gnonleaf_exclude_flags: Optional[PageFlags] = None,
         base_pa: Optional[int] = None,
         base_pa_key: Optional[str] = None,
+        base_va: Optional[int] = None,
         # Secure memory region
         secure: bool = False,
+        # Solver placement (see coretp Memory)
+        pmp: Optional[PmpSpec] = None,
+        pma: Optional[PmaSpec] = None,
+        pbmt: Optional[Union[Pbmt, tuple[Pbmt, ...]]] = None,
+        pte_pmp: Optional[Mapping[PteFrame, PmpSpec]] = None,
+        pte_pma: Optional[Mapping[PteFrame, PmaSpec]] = None,
         # VA->PA aliasing. ``source_step`` is this action's originating coretp Memory step;
         # ``aliased_to_step`` is the coretp Memory step this region aliases (its PA). These are
         # raw coretp objects resolved to a canonical alias target by the Canonicalizer, which
         # then sets ``alias_of`` (the canonical name of the source DataPage).
         source_step: Optional[Memory] = None,
         aliased_to_step: Optional[Memory] = None,
+        alias_same_guest_phys: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -79,13 +87,20 @@ class MemoryAction(Action):
         # FeatMgr (via ``resolve_base_pa(ctx)``) at allocate time.
         self.base_pa = base_pa
         self.base_pa_key = base_pa_key
+        self.base_va = base_va
         self.secure = secure
+        self.pmp = pmp
+        self.pma = pma
+        self.pbmt = pbmt
+        self.pte_pmp = pte_pmp or {}
+        self.pte_pma = pte_pma or {}
         # Aliasing bookkeeping. ``_coretp_step`` lets the Canonicalizer key actions by their
         # originating step object; ``aliased_to_step`` points at the source step; ``alias_of``
         # is filled in (canonical name of the source page) once IDs are canonicalized.
         self._coretp_step = source_step
         self.aliased_to_step = aliased_to_step
         self.alias_of: Optional[str] = None
+        self.alias_same_guest_phys = alias_same_guest_phys
         self.phys_alignment = phys_alignment
 
         # VS-stage non-leaf attributes
@@ -157,9 +172,16 @@ class MemoryAction(Action):
             modify_nonleaf=step.step.modify_nonleaf,
             base_pa=base_pa,
             base_pa_key=base_pa_key,
+            base_va=step.step.base_va,
             secure=step.step.secure,
+            pmp=step.step.pmp,
+            pma=step.step.pma,
+            pbmt=step.step.pbmt,
+            pte_pmp=step.step.pte_pmp,
+            pte_pma=step.step.pte_pma,
             source_step=step.step,
             aliased_to_step=step.step.aliased_to,
+            alias_same_guest_phys=step.step.alias_same_guest_phys,
             **kwargs,
         )
 
@@ -308,39 +330,3 @@ class CodePageAction(MemoryAction, CodeMixin):
 
         label = Label(self.step_id)
         return label
-
-
-class RequestPmpAction(MemoryAction):
-    """
-    Request a PMP entry at generation time.
-    Use with ConditionalBlockAction to conditionally use the PMP region
-    """
-
-    register_fields = []
-
-    def __init__(self, pmp_attribute: PmpAttribute, **kwargs):
-        super().__init__(**kwargs)
-        self.pmp_attributes: PmpAttribute = pmp_attribute
-        self.expanded = False
-
-    @classmethod
-    def from_step(cls, step_id: str, step: StepIR, **kwargs) -> "RequestPmpAction":
-        if TYPE_CHECKING:
-            assert isinstance(step.step, RequestPmpRegion)
-        if step.step.pmp_attributes is None:
-            raise ValueError("PMP attributes are required when requesting a PMP region")
-        return cls(
-            step_id=step_id,
-            pmp_attribute=step.step.pmp_attributes,
-            size=step.step.size,
-            page_size=step.step.page_size,
-            flags=step.step.flags,
-            exclude_flags=step.step.exclude_flags,
-            page_cross_en=step.step.page_cross_en,
-            or_mask=step.step.or_mask or "",
-            modify=step.step.modify,
-            **kwargs,
-        )
-
-    def repr_info(self) -> str:
-        return f"RequestPmp(pmp_attribute={self.pmp_attributes})"

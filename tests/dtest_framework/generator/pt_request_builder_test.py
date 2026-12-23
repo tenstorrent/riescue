@@ -3,39 +3,56 @@
 
 """Unit tests for the dormant parsed-directive -> riemap-constraint translator."""
 
+import itertools
 import unittest
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.dtest_framework.config import FeatMgr
+from tests.dtest_framework.generator.featmgr_mock import wire_allocated_section_pages
+from riescue.dtest_framework.page_maps import MAP_HYP as GSTAGE_MAP_ID, MAP_OS as DEFAULT_MAP_ID, declare_page_maps
 from riescue.dtest_framework.pool import Pool
-from riescue.dtest_framework.parser import ParsedPageMapping, ParsedRandomAddress, ParsedReserveMemory, PmaInfo
+from riescue.dtest_framework.lib.attr_region import RegionShare
+from riescue.dtest_framework.lib.pma.attrs import PMA_SPACE, PmaAttrs, PmaKind, to_label
+from riescue.dtest_framework.lib.pmp import PMP_SPACE, pmp_legal_labels
+from riescue.dtest_framework.parser import ParsedPageMap, ParsedPageMapping, ParsedRandomAddress, ParsedReserveMemory, PmaInfo
 from riescue.dtest_framework.generator.pt_request_builder import (
     PageTableRequestBuilder,
-    GSTAGE_MAP_ID,
-    DEFAULT_MAP_ID,
     _PHYS,
     _PageReq,
     _Placement,
     _RawPageSpec,
     SectionSpec,
     _emit_vs_two_stage,
+    _GpaContext,
     _materialize,
     _root_entry_span,
     _next_level_span,
     _modify_pt_nodes,
+    _MappingList,
     _va_family_root,
     _vs_gstage_pt_nodes,
+    _vs_gstage_pt_node_template,
+    _failure_labels,
+    _derived_label,
+    _DerivedRole,
+    _RoleKind,
     RecipeAddrSpec,
     RecipeSameAs,
     RecipeOffsetFrom,
     RecipeDerivedFrom,
+    build_page_tables,
 )
 from riescue.riemap import resolve
 from riescue.riemap.builder import _ptgpage_sig
+from riescue.riemap.config import PagingParams
 from riescue.riemap.memory import CustomRange, DramRange, Memory
-from riescue.riemap.request import Choice, LEAF, AddrSpec, DerivedFrom, MemoryRegion, OffsetFrom, PTGPage, SameAs, Space, Stage
+from riescue.riemap.conflict import Blocker, ConflictExplanation
+from riescue.riemap.errors import conflict_error
+from riescue.riemap.request import Choice, LEAF, AddrSpec, AttrDomain, DerivedFrom, Host, Mapping, MemoryRegion, Need, OffsetFrom, Page, PTGPage, SameAs, Space, Stage
 
 
 def _rel(spec, cls):
@@ -65,6 +82,7 @@ def _featmgr(
     memory=None,
 ):
     fm = MagicMock(spec=FeatMgr)
+    fm.pmp_granule = 4
     fm.env = env
     fm.paging_mode = paging_mode
     fm.paging_g_mode = paging_g_mode
@@ -73,12 +91,27 @@ def _featmgr(
     fm.pbmt_ncio = False
     fm.all_4kb_pages = False
     fm.svadu = False
+    fm.is_feature_supported.return_value = False  # e.g. svadu: no hardware A/D updates unless a test opts in
     fm.secure_mode = secure_mode
     fm.secure_pt_probability = secure_pt_probability
     fm.secure_access_probability = secure_access_probability
     fm.reserve_partial_phys_memory = False
-    fm.memory = memory if memory is not None else Memory(dram_ranges=(DramRange(start=0x80000000, size=0x100000000),))
+    fm.memory = memory if memory is not None else Memory(dram_ranges=(DramRange(start=0x80000000, size=0x100000000, name="dram"),))
+    wire_allocated_section_pages(fm)
     return fm
+
+
+def _declare_maps(pool, featmgr):
+    """Declare ``pool``'s page maps the way ``Generator.add_page_maps`` does."""
+    referenced = dict.fromkeys(name for ppm in pool.get_parsed_page_mappings().values() for name in ppm.page_maps)
+    pool.page_maps.clear()
+    for page_map in declare_page_maps(featmgr, pool.get_parsed_page_maps(), referenced):
+        pool.add_page_map(page_map)
+
+
+def _trb(pool, featmgr, rng=None, **kw):
+    _declare_maps(pool, featmgr)
+    return PageTableRequestBuilder(pool, featmgr, rng, **kw)
 
 
 def _mapping(lin_name, phys_name, **kw):
@@ -88,6 +121,47 @@ def _mapping(lin_name, phys_name, **kw):
     return ppm
 
 
+class TestBareAddrMappingIndex(unittest.TestCase):
+    """Window size, VS leaf-table span and secure root of bare ``addr::`` recipes, per name."""
+
+    def _builder(self):
+        pool = Pool()
+        linked = _mapping("lin_child", "&random")
+        linked.lin_addr_link = ("win", 0x3000)
+        pool.add_parsed_page_mapping(linked)
+        pool.add_parsed_page_mapping(_mapping("big_va", "pwin", final_pagesize=RV.RiscvPageSizes.S2MB))
+        phys_linked = _mapping("phys_child", "&random", secure=True)
+        phys_linked.phys_addr_link = ("pwin2", 0x5000)
+        pool.add_parsed_page_mapping(phys_linked)
+        pool.add_parsed_page_mapping(_mapping("auto", "&random", secure=True))
+        pool.add_parsed_page_mapping(_mapping("anchor", "anchor_pa", modify_nonleaf_pt=True))
+        fm = _featmgr(paging_mode=RV.RiscvPagingModes.SV57, paging_g_mode=RV.RiscvPagingModes.SV57, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
+        return _trb(pool, fm)
+
+    def _window(self, builder, name, size=0x1000):
+        return builder._bare_window_size(name, ParsedRandomAddress(name=name, type=RV.AddressType.LINEAR, size=size))
+
+    def test_window_covers_every_linked_or_named_page(self):
+        b = self._builder()
+        self.assertEqual(self._window(b, "win"), 0x4000)
+        self.assertEqual(self._window(b, "pwin"), 0x200000)
+        self.assertEqual(self._window(b, "pwin2"), 0x6000)
+        self.assertEqual(self._window(b, "__auto_phys_auto"), 0x1000)
+        self.assertEqual(self._window(b, "lin_child"), 0x1000)
+        self.assertEqual(self._window(b, "unrelated", size=0x3000), 0x3000)
+
+    def test_secure_followers_mark_their_phys_root(self):
+        b = self._builder()
+        self.assertTrue(b._phys_needs_secure("pwin2"))
+        self.assertTrue(b._phys_needs_secure("__auto_phys_auto"))
+        self.assertFalse(b._phys_needs_secure("pwin"))
+
+    def test_nonleaf_span_is_per_lin_name(self):
+        b = self._builder()
+        self.assertEqual(b._bare_modify_nonleaf_span("anchor"), 0x200000)
+        self.assertIsNone(b._bare_modify_nonleaf_span("big_va"))
+
+
 class TestConfigAndSpaces(unittest.TestCase):
     def test_unresolved_pagesize_defaults_to_4kb(self):
         pool = Pool()
@@ -95,7 +169,7 @@ class TestConfigAndSpaces(unittest.TestCase):
         self.assertIsNone(ppm.final_pagesize)
         pool.add_parsed_page_mapping(ppm)
 
-        translated = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.DISABLE)).build()
+        translated = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.DISABLE)).build()
 
         request = translated.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(request.pagesize, RV.RiscvPageSizes.S4KB)
@@ -103,7 +177,7 @@ class TestConfigAndSpaces(unittest.TestCase):
     def test_single_stage_config_and_one_space(self):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("code", "code_pa"))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         # One VA space (map_os); the engine owns its physical leaf domain.
         self.assertEqual(list(t.spaces_by_name.keys()), [DEFAULT_MAP_ID])
         os_space = t.spaces_by_name[DEFAULT_MAP_ID]
@@ -115,7 +189,7 @@ class TestConfigAndSpaces(unittest.TestCase):
         pool = Pool()
         ppm = _mapping("shared", "shared_pa", in_private_map=True, page_maps=["map_a", "map_b"])
         pool.add_parsed_page_mapping(ppm)
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         ids = set(t.spaces_by_name.keys())
         self.assertEqual(ids, {DEFAULT_MAP_ID, "map_a", "map_b"})
 
@@ -123,7 +197,7 @@ class TestConfigAndSpaces(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("code", "code_pa"))
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
-        t = PageTableRequestBuilder(pool, fm).build()
+        t = _trb(pool, fm).build()
         self.assertIn(GSTAGE_MAP_ID, t.spaces_by_name)
         g_space = t.spaces_by_name[GSTAGE_MAP_ID]
         # VS-enabled two-stage: map_hyp is the G-stage domain (identity is declared per
@@ -134,13 +208,32 @@ class TestConfigAndSpaces(unittest.TestCase):
         self.assertEqual(vs.paging_mode, RV.RiscvPagingModes.SV39)
         self.assertEqual(vs.stage, Stage.VS)
 
+    def test_user_gstage_map_gets_its_own_space_and_binding(self):
+        pool = Pool()
+        pool.add_parsed_page_map(ParsedPageMap(name="g1", stage="g", mode="sv48x4"))
+        pool.add_parsed_page_map(ParsedPageMap(name="vs1", gstage="g1"))
+        pool.add_parsed_page_mapping(_mapping("code", "code_pa", page_maps=["vs1"]))
+        fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
+        t = _trb(pool, fm).build()
+        self.assertEqual(t.spaces_by_name["g1"].stage, Stage.G)
+        self.assertEqual(t.spaces_by_name["g1"].paging_mode, RV.RiscvPagingModes.SV48)
+        self.assertEqual(t.spaces_by_name["vs1"].stage, Stage.VS)
+        self.assertEqual(t.gmap_of, {DEFAULT_MAP_ID: GSTAGE_MAP_ID, "vs1": "g1"})
+        self.assertEqual(t._g_mode_for_map("vs1"), RV.RiscvPagingModes.SV48)
+
+    def test_user_gstage_map_is_an_error_single_stage(self):
+        pool = Pool()
+        pool.add_parsed_page_map(ParsedPageMap(name="g1", stage="g"))
+        with self.assertRaisesRegex(ValueError, "need a virtualized test"):
+            _trb(pool, _featmgr())
+
 
 class TestPageRequests(unittest.TestCase):
     def test_one_request_per_mapping(self):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("a", "a_pa"))
         pool.add_parsed_page_mapping(_mapping("b", "b_pa"))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         reqs = b.page_reqs_by_map[DEFAULT_MAP_ID]
         self.assertEqual(len(reqs), 2)
@@ -156,7 +249,7 @@ class TestPageRequests(unittest.TestCase):
         ppm.lin_addr = "0x50000000"
         ppm.phys_addr = "0x80001000"
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.va.exact, 0x50000000)
@@ -174,7 +267,7 @@ class TestPageRequests(unittest.TestCase):
         decppm.lin_addr = "4096"
         decppm.phys_addr = "4096"
         pool.add_parsed_page_mapping(decppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         self.assertEqual(by_lin["__auto_lin_0x8000_0000"].va.exact, 0x80000000)
@@ -192,7 +285,7 @@ class TestPageRequests(unittest.TestCase):
         ppm.final_pagesize = RV.RiscvPageSizes.S2MB
         pool = Pool()
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.va.exact, 0x805000000)
@@ -206,7 +299,7 @@ class TestPageRequests(unittest.TestCase):
         ppm.final_pagesize = RV.RiscvPageSizes.S2MB
         pool = Pool()
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.pa.exact, 0x805000000)
@@ -219,7 +312,7 @@ class TestPageRequests(unittest.TestCase):
         ppm.final_pagesize = RV.RiscvPageSizes.S2MB
         pool = Pool()
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.va.exact, 0x805000000)
@@ -228,7 +321,7 @@ class TestPageRequests(unittest.TestCase):
     def test_free_va_pa_carry_masks(self):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("free", "free_pa", address_mask=0xFFFFFFFFFFE00000, phys_address_mask=0xFFFFFFFFFFE00000))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIsNone(req.va.exact)
@@ -242,7 +335,7 @@ class TestPageRequests(unittest.TestCase):
         ppm = _mapping("mmio", "mmio", phys_addr_specified=True)
         ppm.phys_addr = "0x44000000"
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.va.exact, 0x44000000)
@@ -260,7 +353,7 @@ class TestPageRequests(unittest.TestCase):
         ppm = _mapping("lin3", "lin3", phys_addr_specified=True, address_mask=0xFFFFFFFFFFFFF000, modify_pt=True)
         ppm.phys_addr = "0x200c000"
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV57))
+        b = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV57))
         t = b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIsNone(req.va.exact, "declared linear random_addr must not become VA==PA")
@@ -278,7 +371,7 @@ class TestPageRequests(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="src", type=RV.AddressType.LINEAR, size=0x1000, and_mask=0xFFFFFFFFFFFFE000))
         pool.add_parsed_addr(ParsedRandomAddress(name="bud", type=RV.AddressType.LINEAR, size=0x1000, derive_from="src", derive_not_mask=0x1000))
         pool.add_parsed_page_mapping(_mapping("bud", "bud_pa"))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(_rel(req.va, RecipeSameAs).target, "addr::bud")
@@ -294,7 +387,7 @@ class TestPageRequests(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="bud", type=RV.AddressType.LINEAR, size=0x1000, derive_from="src", derive_not_mask=0x1000))
         pool.add_parsed_page_mapping(_mapping("src", "src_pa"))
         pool.add_parsed_page_mapping(_mapping("bud", "bud_pa"))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {b.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         bud_req = by_lin["bud"]
@@ -305,7 +398,7 @@ class TestPageRequests(unittest.TestCase):
     def test_secure_pa_gets_qualifier(self):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("s", "s_pa", secure=True))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIn(RV.AddressQualifiers.ADDRESS_SECURE, req.pa.qualifiers)
@@ -314,7 +407,7 @@ class TestPageRequests(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("orig", "shared_pa"))
         pool.add_parsed_page_mapping(_mapping("aliasp", "shared_pa", alias=True))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         alias_req = by_lin["aliasp"]
@@ -326,12 +419,12 @@ class TestPageRequests(unittest.TestCase):
         ppm.gstage_vs_leaf_final_pagesize = RV.RiscvPageSizes.S2MB
         pool.add_parsed_page_mapping(ppm)
         # single-stage: g-stage sizes dropped
-        single = PageTableRequestBuilder(pool, _featmgr())
+        single = _trb(pool, _featmgr())
         single.build()
         self.assertIsNone(single.page_reqs_by_map[DEFAULT_MAP_ID][0].gstage_vs_leaf_size)
         # two-stage: carried through
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
-        two = PageTableRequestBuilder(pool, fm)
+        two = _trb(pool, fm)
         two.build()
         self.assertEqual(two.page_reqs_by_map[DEFAULT_MAP_ID][0].gstage_vs_leaf_size, RV.RiscvPageSizes.S2MB)
 
@@ -344,7 +437,7 @@ class TestPageAddrDomains(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("parent", "parent_pa"))
         pool.add_parsed_page_mapping(_mapping("child", "child_pa"))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         domains = b._page_addr_domains()
         self.assertEqual(domains["child"], ("lin", b._page_id("child", DEFAULT_MAP_ID)))
@@ -379,7 +472,7 @@ class TestPageAddrDomains(unittest.TestCase):
             )
         )
 
-        translated = PageTableRequestBuilder(pool, _featmgr()).build()
+        translated = _trb(pool, _featmgr()).build()
         derived = next(req for req in translated.address_reqs if translated.addr_names_by_id.get(req.request_id) == "derived")
 
         self.assertEqual(_rel(derived.addr, RecipeDerivedFrom).target, "addr::src")
@@ -398,7 +491,7 @@ class TestPhysicalDeriveSource(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("lin", "phys_src"))
         pool.add_parsed_addr(self._drv())
-        b = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39))
+        b = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39))
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         drv = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "drv")
@@ -410,7 +503,7 @@ class TestPhysicalDeriveSource(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("lin", "phys_src"))
         pool.add_parsed_addr(self._drv())
-        b = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.DISABLE))
+        b = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.DISABLE))
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         drv = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "drv")
@@ -435,7 +528,7 @@ class TestAddrOffsetFromRandomAddr(unittest.TestCase):
         child.lin_addr_link = ("parent", 0x1000)
         child.phys_addr_link = ("parent_pa", 0x1000)
         pool.add_parsed_page_mapping(child)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         reqs = b.page_reqs_by_map[DEFAULT_MAP_ID]
         self.assertEqual(len(reqs), 2)
@@ -485,7 +578,7 @@ class TestAddrOffsetFromRandomAddr(unittest.TestCase):
         pool.add_parsed_page_mapping(leaf4k)
         pool.add_parsed_page_mapping(leaf2m)
 
-        b = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV57))
+        b = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV57))
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         self.assertEqual(set(by_lin), {"px4kb2mb+0x1ff000", "px4kb2mb+0x200000"})
@@ -522,7 +615,7 @@ class TestAddrOffsetFromRandomAddr(unittest.TestCase):
         pool.add_parsed_page_mapping(base)
         pool.add_parsed_page_mapping(child)
 
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         self.assertEqual(_rel(by_lin["v4kb"].va, RecipeSameAs).target, "addr::v4kb")
@@ -543,7 +636,7 @@ class TestAddrOffsetFromRandomAddr(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="tiny_p", type=RV.AddressType.PHYSICAL, size=256, and_mask=0xFFFFFFFFFFFFF000))
         pool.add_parsed_page_mapping(_mapping("tiny", "tiny_p"))
 
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         self.assertIsInstance(by_lin["tiny"].va.relation, RecipeSameAs)
@@ -563,7 +656,7 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="s", type=RV.AddressType.LINEAR, size=0x1000))
         pool.add_parsed_addr(ParsedRandomAddress(name="s_pa", type=RV.AddressType.PHYSICAL, size=0x1000))
         pool.add_parsed_page_mapping(_mapping("s", "s_pa", secure=True))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(_rel(req.pa, RecipeSameAs).target, "addr::s_pa")
@@ -581,7 +674,7 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
         child.phys_addr_link = ("base_pa", 0x1000)
         pool.add_parsed_page_mapping(base)
         pool.add_parsed_page_mapping(child)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         by_lin = {t.names_by_id[r.page_id][0]: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         child_req = by_lin["base+0x1000"]
@@ -596,7 +689,7 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="p", type=RV.AddressType.LINEAR, size=0x1000))
         pool.add_parsed_addr(ParsedRandomAddress(name="p_pa", type=RV.AddressType.PHYSICAL, size=0x1000, secure=False))
         pool.add_parsed_page_mapping(_mapping("p", "p_pa", secure=True))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         bare = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "p_pa")
         self.assertIn(RV.AddressQualifiers.ADDRESS_SECURE, bare.addr.qualifiers)
 
@@ -614,7 +707,7 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
             )
         )
         pool.add_parsed_page_mapping(_mapping("p", "p_pa", secure=False))
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         t = b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIsInstance(req.pa.relation, RecipeSameAs)
@@ -629,7 +722,7 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="m", type=RV.AddressType.LINEAR, size=0x1000, and_mask=0xFFFFFFFFFFFFF000))
         pool.add_parsed_addr(ParsedRandomAddress(name="m_pa", type=RV.AddressType.PHYSICAL, size=0x1000, and_mask=0xFFFFFFFFFFFFF000))
         pool.add_parsed_page_mapping(_mapping("m", "m_pa", modify_nonleaf_pt=True))
-        t = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39)).build()
+        t = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39)).build()
         bare = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "m")
         self.assertIsNotNone(bare.addr.and_mask)
         assert bare.addr.and_mask is not None
@@ -644,12 +737,12 @@ class TestSameAsUnifyFallouts(unittest.TestCase):
         pool.add_parsed_page_mapping(ppm)
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
         fm.reserve_partial_phys_memory = False
-        t = PageTableRequestBuilder(pool, fm).build()
+        t = _trb(pool, fm).build()
         bare = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "g_pa")
         self.assertGreaterEqual(bare.size, 0x200000)
 
         fm.reserve_partial_phys_memory = True
-        t_flag = PageTableRequestBuilder(pool, fm).build()
+        t_flag = _trb(pool, fm).build()
         bare_flag = next(r for r in t_flag.address_reqs if t_flag.addr_names_by_id.get(r.request_id) == "g_pa")
         self.assertEqual(bare_flag.size, 0x1000)
 
@@ -658,7 +751,7 @@ class TestAddressAndReserved(unittest.TestCase):
     def test_free_random_addr(self):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x2000, addr_bits=40, and_mask=0xFFFFFFFFFFFFF000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         self.assertEqual(len(t.address_reqs), 1)
         req = t.address_reqs[0]
         self.assertEqual(req.addr_type, RV.AddressType.PHYSICAL)
@@ -670,14 +763,14 @@ class TestAddressAndReserved(unittest.TestCase):
     def test_fixed_random_addr(self):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="pin", type=RV.AddressType.PHYSICAL, fixed_addr=0x90000000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         self.assertEqual(t.address_reqs[0].addr.exact, 0x90000000)
 
     def test_buddy_becomes_offset_from_source(self):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="src", type=RV.AddressType.LINEAR, size=0x1000, and_mask=0xFFFFFFFFFFFFE000))
         pool.add_parsed_addr(ParsedRandomAddress(name="bud", type=RV.AddressType.LINEAR, size=0x1000, derive_from="src", derive_not_mask=0x1000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         by_name = {t.addr_names_by_id[r.request_id]: r for r in t.address_reqs}
         rel = _rel(by_name["bud"].addr, RecipeOffsetFrom)
         self.assertEqual(rel.target, by_name["src"].request_id)
@@ -687,7 +780,7 @@ class TestAddressAndReserved(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="src", type=RV.AddressType.LINEAR, size=0x1000))
         pool.add_parsed_addr(ParsedRandomAddress(name="drv", type=RV.AddressType.LINEAR, size=0x1000, derive_from="src", derive_or_mask=0x2000, derive_not_mask=0x4000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         by_name = {t.addr_names_by_id[r.request_id]: r for r in t.address_reqs}
         rel = _rel(by_name["drv"].addr, RecipeDerivedFrom)
         self.assertEqual(rel.target, by_name["src"].request_id)
@@ -713,7 +806,7 @@ class TestAddressAndReserved(unittest.TestCase):
                 and_mask=0xFFFFFFFFFFFFF000,
             )
         )
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         by_name = {t.addr_names_by_id[r.request_id]: r for r in t.address_reqs}
         spec = by_name["drv"].addr
         rel = _rel(spec, RecipeDerivedFrom)
@@ -729,14 +822,14 @@ class TestAddressAndReserved(unittest.TestCase):
         # translator maps it to the AddressType the builder's addrgen expects.
         pool = Pool()
         pool.add_parsed_res_mem(ParsedReserveMemory(name="r", addr_type="physical", size=0x4000, start_addr=0x80000000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         self.assertEqual(t.reserved_spans, [(RV.AddressType.PHYSICAL, 0x80000000, 0x4000)])
 
 
 class TestCustomRegion(unittest.TestCase):
     def _fm(self):
         mem = Memory(
-            dram_ranges=(DramRange(start=0x80000000, size=0x100000000),),
+            dram_ranges=(DramRange(start=0x80000000, size=0x100000000, name="dram"),),
             custom_ranges=(CustomRange(name="probe", start=0x60000000, size=0x1000000),),
         )
         return _featmgr(memory=mem)
@@ -744,7 +837,7 @@ class TestCustomRegion(unittest.TestCase):
     def test_custom_region_addr_placed_in_region(self):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x1000, custom_region="probe"))
-        t = PageTableRequestBuilder(pool, self._fm()).build()
+        t = _trb(pool, self._fm()).build()
         # A fixed MemoryRegion is registered for the referenced range...
         region = t.regions_by_id["custom::probe"]
         self.assertEqual(region.base, 0x60000000)
@@ -768,7 +861,7 @@ class TestCustomRegion(unittest.TestCase):
                 addr_bits=32,
             )
         )
-        t = PageTableRequestBuilder(pool, self._fm()).build()
+        t = _trb(pool, self._fm()).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "buf")
         self.assertIs(req.addr.region, t.regions_by_id["custom::probe"])
         self.assertEqual(req.addr.and_mask, 0xFFFFFFFFFFFF0000)
@@ -779,7 +872,7 @@ class TestCustomRegion(unittest.TestCase):
         # custom_region only bounds a physical draw; a linear one is ignored (free draw).
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="lbuf", type=RV.AddressType.LINEAR, size=0x1000, custom_region="probe"))
-        t = PageTableRequestBuilder(pool, self._fm()).build()
+        t = _trb(pool, self._fm()).build()
         self.assertNotIn("custom::probe", t.regions_by_id)
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "lbuf")
         self.assertIsNone(req.addr.region)
@@ -788,7 +881,7 @@ class TestCustomRegion(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="bad", type=RV.AddressType.PHYSICAL, size=0x1000, custom_region="probe", in_pma=True))
         with self.assertRaises(ValueError):
-            PageTableRequestBuilder(pool, self._fm()).build()
+            _trb(pool, self._fm()).build()
 
     def test_custom_region_page_pa_placed_in_region(self):
         # A page whose phys_name references a physical custom_region random_addr places
@@ -798,7 +891,7 @@ class TestCustomRegion(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="lin", type=RV.AddressType.LINEAR, size=0x1000, and_mask=0xFFFFFFFFFFFFF000))
         pool.add_parsed_addr(ParsedRandomAddress(name="phys", type=RV.AddressType.PHYSICAL, size=0x1000, and_mask=0xFFFFFFFFFFFFF000, custom_region="probe"))
         pool.add_parsed_page_mapping(_mapping("lin", "phys", v=1, r=1, w=1))
-        builder = PageTableRequestBuilder(pool, self._fm())
+        builder = _trb(pool, self._fm())
         t = builder.build()
         req = builder.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIs(req.pa.region, builder.regions_by_id["custom::probe"])
@@ -813,154 +906,175 @@ class TestCustomRegion(unittest.TestCase):
         pool.add_parsed_addr(ParsedRandomAddress(name="lin", type=RV.AddressType.LINEAR, size=0x1000, custom_region="probe"))
         pool.add_parsed_addr(ParsedRandomAddress(name="phys", type=RV.AddressType.PHYSICAL, size=0x1000))
         pool.add_parsed_page_mapping(_mapping("lin", "phys", v=1, r=1, w=1))
-        builder = PageTableRequestBuilder(pool, self._fm())
+        builder = _trb(pool, self._fm())
         builder.build()
         req = builder.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIsNone(req.va.region)
 
 
-class TestRegionPmaProvenance(unittest.TestCase):
-    """``Translation.region_pma`` provenance: custom_region is absent; an in_pma region
-    without an explicit ``pma_region_bindings`` map (standalone construction) defaults to
-    ``register_on_readback=True``; a caller-supplied binding is threaded through verbatim."""
+_MAIN = to_label(PmaAttrs())
+_IO = to_label(PmaAttrs.io())
 
-    def test_custom_region_absent_from_region_pma(self):
+
+def _pma_domain(*hosts: Host, budget: int = 4) -> AttrDomain:
+    return AttrDomain(space=PMA_SPACE, legal=(_MAIN, _IO), budget=budget, hosts=hosts)
+
+
+def _pma_host(pma: PmaInfo) -> Host:
+    return Host(region=MemoryRegion(size=pma.pma_size, base=pma.pma_address), label=to_label(pma.attrs), tag=pma)
+
+
+def _in_pma(name: str, domain: AttrDomain, kind: PmaKind = PmaKind.MAIN, **kw) -> ParsedRandomAddress:
+    """A physical ``pma_kind=<kind>`` address with the need the generator declares for it."""
+    parsed = ParsedRandomAddress(name=name, type=RV.AddressType.PHYSICAL, size=0x1000, in_pma=True, **kw)
+    parsed.needs = {domain: Need(cube=PMA_SPACE.cube({"kind": [kind]}), share=RegionShare.MEMBER)}
+    return parsed
+
+
+def _place(pool, featmgr, seed=1):
+    _declare_maps(pool, featmgr)
+    return build_page_tables(pool, featmgr, RandNum(seed=seed))
+
+
+def _addr_page(translation, name):
+    return next(page for page, addr_name in translation.addr_names.items() if addr_name == name)
+
+
+def _inside(result, page, placed, size=0x1000):
+    addr = result.address(page)
+    return placed.base <= addr and addr + size <= placed.base + placed.size
+
+
+class TestRegionPmaProvenance(unittest.TestCase):
+    """Where a need's region comes from: a custom_region page declares none; a need no host
+    serves gets a region RieMap creates; a host serves as itself."""
+
+    def test_custom_region_page_declares_no_need(self):
         mem = Memory(
-            dram_ranges=(DramRange(start=0x80000000, size=0x100000000),),
+            dram_ranges=(DramRange(start=0x80000000, size=0x100000000, name="dram"),),
             custom_ranges=(CustomRange(name="probe", start=0x60000000, size=0x1000000),),
         )
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x1000, custom_region="probe"))
-        t = PageTableRequestBuilder(pool, _featmgr(memory=mem)).build()
-        custom_region = t.regions_by_id["custom::probe"]
-        self.assertNotIn(custom_region, t.region_pma)
+        _result, t = _place(pool, _featmgr(memory=mem))
+        page = _addr_page(t, "buf")
+        self.assertEqual((t.page_regions[page].base, t.page_regions[page].size), (0x60000000, 0x1000000))
+        self.assertEqual(dict(page.needs), {})
+        self.assertNotIn(page, t.need_owners)
 
-    def test_standalone_construction_defaults_to_register_on_readback(self):
-        # No pma_region_bindings passed in: the builder has no other provenance to trust,
-        # so it defaults to registering the region once.
-        pma_info = PmaInfo(pma_name="pma_buf", pma_address=0, pma_size=0x1000, pma_valid=True)
+    def test_need_no_host_serves_gets_a_created_region(self):
+        domain = _pma_domain()
         pool = Pool()
-        pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x1000, in_pma=True, pma_info=pma_info))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
-        region_id = t._pma_region_of("buf")
-        self.assertIsNotNone(region_id)
-        assert region_id is not None
-        region = t.regions_by_id[region_id]
-        binding = t.region_pma[region]
-        self.assertIs(binding.info, pma_info)
-        self.assertTrue(binding.register_on_readback)
+        pool.add_parsed_addr(_in_pma("buf", domain))
+        result, t = _place(pool, _featmgr())
+        page = _addr_page(t, "buf")
+        placed = result.domain_region(page, domain)
+        assert placed is not None
+        self.assertTrue(placed.created)
+        self.assertIsNone(placed.host)
+        self.assertEqual(placed.members, (page,))
+        self.assertTrue(_inside(result, page, placed))
+        owner = t.need_owners[page]
+        self.assertEqual((owner.name, owner.addr), ("buf", "buf"))
 
-    def test_caller_supplied_binding_is_threaded_through(self):
-        from riescue.dtest_framework.generator.generator import PmaRegionBinding
-
-        pma_info = PmaInfo(pma_name="dram_hint", pma_address=0x9000_0000, pma_size=0x1000, pma_valid=True)
-        binding = PmaRegionBinding(info=pma_info, register_on_readback=False)
+    def test_host_serves_as_itself(self):
+        pma_info = PmaInfo(pma_name="dram_hint", pma_address=0x9000_0000, pma_size=0x1000)
+        host = _pma_host(pma_info)
+        domain = _pma_domain(host)
         pool = Pool()
-        pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x1000, in_pma=True, pma_info=pma_info))
-        t = PageTableRequestBuilder(pool, _featmgr(), pma_region_bindings={id(pma_info): binding}).build()
-        region_id = t._pma_region_of("buf")
-        self.assertIsNotNone(region_id)
-        assert region_id is not None
-        region = t.regions_by_id[region_id]
-        self.assertIs(t.region_pma[region], binding)
+        pool.add_parsed_addr(_in_pma("buf", domain))
+        result, t = _place(pool, _featmgr())
+        page = _addr_page(t, "buf")
+        placed = result.domain_region(page, domain)
+        assert placed is not None
+        self.assertFalse(placed.created)
+        self.assertIs(placed.host, host)
+        self.assertIs(host.tag, pma_info)
+        self.assertEqual(result.domain_regions(domain), (placed,))
 
 
 class TestPmaRegion(unittest.TestCase):
     def test_existing_based_pma_still_constrains_member_placement(self):
-        pma = MagicMock(
-            pma_name="dram_hint",
-            pma_address=0x9000_0000,
-            pma_size=0x20_0000,
-            pma_memory_type="memory",
-        )
+        pma = PmaInfo(pma_name="dram_hint", pma_address=0x9000_0000, pma_size=0x20_0000)
+        domain = _pma_domain(_pma_host(pma))
         pool = Pool()
-        pool.add_parsed_addr(
-            ParsedRandomAddress(
-                name="buf",
-                type=RV.AddressType.PHYSICAL,
-                size=0x1000,
-                in_pma=True,
-                pma_info=pma,
-            )
-        )
+        pool.add_parsed_addr(_in_pma("buf", domain))
 
-        translated = PageTableRequestBuilder(pool, _featmgr()).build()
-        request = next(req for req in translated.address_reqs if translated.addr_names_by_id.get(req.request_id) == "buf")
+        result, t = _place(pool, _featmgr())
+        page = _addr_page(t, "buf")
+        placed = result.domain_region(page, domain)
 
-        self.assertIsNotNone(request.addr.region)
-        assert request.addr.region is not None
-        self.assertEqual(request.addr.region.base, pma.pma_address)
-        self.assertEqual(request.addr.region.size, pma.pma_size)
+        assert placed is not None
+        self.assertEqual((placed.base, placed.size), (pma.pma_address, pma.pma_size))
+        self.assertTrue(_inside(result, page, placed))
 
 
 class TestInPmaDecoyExclusion(unittest.TestCase):
-    """The three in_pma AddrSpec(region=...) sites disable the exclusion set (``exclude=()``)
-    exactly when the region is an adopted randomized decoy -- never for a reused hint."""
+    """Decoys are excluded from free draws, yet a need a decoy host serves lands inside it.
+    A region's MMIO qualifier follows its members' ``io``, never the PMA kind."""
 
-    def _build_one_in_pma(self, pma_info: PmaInfo, addr_type=RV.AddressType.PHYSICAL, **addr_kw):
+    SEEDS = range(1, 6)
+
+    def _place_one(self, domain: AttrDomain, decoys=(), seed=1, kind=PmaKind.MAIN, memory=None, **addr_kw):
         pool = Pool()
-        pool.add_parsed_addr(
-            ParsedRandomAddress(
-                name="buf",
-                type=addr_type,
-                size=0x1000,
-                in_pma=True,
-                pma_info=pma_info,
-                **addr_kw,
-            )
-        )
-        translated = PageTableRequestBuilder(pool, _featmgr()).build()
-        return next(req for req in translated.address_reqs if translated.addr_names_by_id.get(req.request_id) == "buf")
+        pool.set_pma_random_regions(list(decoys))
+        pool.add_parsed_addr(_in_pma("buf", domain, kind=kind, **addr_kw))
+        result, t = _place(pool, _featmgr(memory=memory), seed)
+        page = _addr_page(t, "buf")
+        placed = result.domain_region(page, domain)
+        assert placed is not None
+        return result, page, placed
 
-    def test_decoy_adoption_yields_empty_exclude(self):
-        # An adopted randomized decoy is itself one of the builder's declared exclusion
-        # windows; a member drawn inside it must not veto its own placement.
-        decoy = PmaInfo(pma_name="pma_rand_0", pma_address=0x9000_0000, pma_size=0x1000, pma_valid=True, pma_randomized=True)
-        request = self._build_one_in_pma(decoy)
-        self.assertEqual(request.addr.exclude, ())
+    def test_decoy_host_member_lands_in_the_decoy(self):
+        decoy = PmaInfo(pma_name="pma_rand_0", pma_address=0x9000_0000, pma_size=0x1000, pma_randomized=True)
+        host = _pma_host(decoy)
+        for seed in self.SEEDS:
+            with self.subTest(seed=seed):
+                result, page, placed = self._place_one(_pma_domain(host), [decoy], seed)
+                self.assertIs(placed.host, host)
+                self.assertEqual(result.address(page), 0x9000_0000)
 
-    def test_hint_region_keeps_default_exclude(self):
-        # A reused (non-decoy) hint region keeps the normal exclusion set.
-        hint = PmaInfo(pma_name="dram_hint", pma_address=0x9000_0000, pma_size=0x20_0000, pma_valid=True, pma_randomized=False)
-        request = self._build_one_in_pma(hint)
-        self.assertIsNone(request.addr.exclude)
+    def test_created_region_avoids_a_decoy(self):
+        # The decoy covers all of memory but its top half.
+        memory = Memory(dram_ranges=(DramRange(start=0x8000_0000, size=0x10_0000, name="dram"),), io_ranges=())
+        decoy = PmaInfo(pma_name="pma_rand_0", pma_address=0x8000_0000, pma_size=0x8_0000, pma_randomized=True)
+        for seed in self.SEEDS:
+            with self.subTest(seed=seed):
+                result, page, placed = self._place_one(_pma_domain(), [decoy], seed, memory=memory)
+                self.assertTrue(placed.created)
+                self.assertFalse(decoy.matches_phys_range(placed.base, placed.size))
+                self.assertFalse(decoy.matches_phys_range(result.address(page), 0x1000))
 
-    def test_new_floating_region_keeps_default_exclude(self):
-        # A brand-new floating region (pma_address still 0) is not a decoy either.
-        new_region = PmaInfo(pma_name="pma_buf", pma_address=0, pma_size=0x1000, pma_valid=True)
-        request = self._build_one_in_pma(new_region)
-        self.assertIsNone(request.addr.exclude)
+    def test_hosted_member_stays_out_of_an_overlapping_decoy(self):
+        # The request is served by the memory map; an io decoy covers the low half of it.
+        memory = Memory(dram_ranges=(DramRange(start=0x8000_0000, size=0x10_0000, name="dram"),), io_ranges=())
+        dram = PmaInfo(pma_name="", pma_address=0x8000_0000, pma_size=0x10_0000)
+        decoy = PmaInfo(pma_name="pma_rand_0", pma_address=0x8000_0000, pma_size=0x8_0000, attrs=PmaAttrs.io(), pma_randomized=True)
+        host = _pma_host(dram)
+        # Offered as a host too (an unmasked decoy), or known only as an excluded window (a masked one).
+        for offered in (True, False):
+            for seed in range(1, 13):
+                with self.subTest(offered=offered, seed=seed):
+                    hosts = (host, _pma_host(decoy)) if offered else (host,)
+                    result, page, placed = self._place_one(_pma_domain(*hosts), [decoy], seed, memory=memory)
+                    self.assertIs(placed.host, host)
+                    self.assertFalse(decoy.matches_phys_range(result.address(page), 0x1000))
 
-    def test_fixed_io_decoy_region_has_no_mmio_qualifier(self):
-        # Master places inside fixed windows by geometry only. PMA memory_type=io must not
-        # stamp ADDRESS_MMIO onto an already-anchored decoy (that empties bounds∩MMIO).
-        decoy = PmaInfo(
-            pma_name="pma_rand_io",
-            pma_address=0x6147_DB84_00000,
-            pma_size=0x40_0000,
-            pma_memory_type="io",
-            pma_valid=True,
-            pma_randomized=True,
-        )
-        request = self._build_one_in_pma(decoy)
-        self.assertEqual(request.addr.exclude, ())
-        self.assertIsNotNone(request.addr.region)
-        assert request.addr.region is not None
-        self.assertNotIn(RV.AddressQualifiers.ADDRESS_MMIO, request.addr.region.qualifiers)
+    def test_fixed_io_decoy_region_places_its_member_inside(self):
+        decoy = PmaInfo(pma_name="pma_rand_io", pma_address=0x6147_DB84_00000, pma_size=0x40_0000, attrs=PmaAttrs.io(), pma_randomized=True)
+        host = _pma_host(decoy)
+        result, page, placed = self._place_one(_pma_domain(host), [decoy], kind=PmaKind.IO)
+        self.assertIs(placed.host, host)
+        self.assertTrue(_inside(result, page, placed))
 
     def test_floating_region_mmio_follows_member_io_not_pma_type(self):
-        # Master anchors floating regions from random_addr.io, never from pma_memory_type.
-        type_only = PmaInfo(pma_name="pma_buf", pma_address=0, pma_size=0x1000, pma_memory_type="io", pma_valid=True)
-        req_type_only = self._build_one_in_pma(type_only, io=False)
-        self.assertIsNotNone(req_type_only.addr.region)
-        assert req_type_only.addr.region is not None
-        self.assertNotIn(RV.AddressQualifiers.ADDRESS_MMIO, req_type_only.addr.region.qualifiers)
+        _result, _page, type_only = self._place_one(_pma_domain(), kind=PmaKind.IO, io=False)
+        self.assertTrue(type_only.created)
+        self.assertNotIn(RV.AddressQualifiers.ADDRESS_MMIO, type_only.region.qualifiers)
 
-        with_io = PmaInfo(pma_name="pma_mmio", pma_address=0, pma_size=0x1000, pma_memory_type="memory", pma_valid=True)
-        req_io = self._build_one_in_pma(with_io, io=True)
-        self.assertIsNotNone(req_io.addr.region)
-        assert req_io.addr.region is not None
-        self.assertIn(RV.AddressQualifiers.ADDRESS_MMIO, req_io.addr.region.qualifiers)
+        _result, _page, with_io = self._place_one(_pma_domain(), io=True)
+        self.assertTrue(with_io.created)
+        self.assertIn(RV.AddressQualifiers.ADDRESS_MMIO, with_io.region.qualifiers)
 
 
 class TestBareAddrWidth(unittest.TestCase):
@@ -969,14 +1083,14 @@ class TestBareAddrWidth(unittest.TestCase):
         # (sv39 -> 39) rather than drawing a full 64-bit address.
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="lin", type=RV.AddressType.LINEAR, size=0x1000))
-        t = PageTableRequestBuilder(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39)).build()
+        t = _trb(pool, _featmgr(paging_mode=RV.RiscvPagingModes.SV39)).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "lin")
         self.assertEqual(req.addr.bits, RV.RiscvPagingModes.linear_addr_bits(RV.RiscvPagingModes.SV39))
 
     def test_bare_physical_addr_defaults_to_phys_width(self):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="phys", type=RV.AddressType.PHYSICAL, size=0x1000))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "phys")
         self.assertEqual(req.addr.bits, 56)
 
@@ -986,7 +1100,7 @@ class TestSecureRandomization(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("p", "p_pa"))  # not explicitly secure
         fm = _featmgr(secure_mode=RV.RiscvSecureModes.SECURE, secure_access_probability=100)
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertIn(RV.AddressQualifiers.ADDRESS_SECURE, req.pa.qualifiers)
@@ -995,7 +1109,7 @@ class TestSecureRandomization(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("p", "p_pa"))
         fm = _featmgr(secure_mode=RV.RiscvSecureModes.NON_SECURE, secure_access_probability=100)
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertNotIn(RV.AddressQualifiers.ADDRESS_SECURE, req.pa.qualifiers)
@@ -1004,7 +1118,7 @@ class TestSecureRandomization(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="buf", type=RV.AddressType.PHYSICAL, size=0x1000))
         fm = _featmgr(secure_mode=RV.RiscvSecureModes.SECURE, secure_access_probability=100)
-        t = PageTableRequestBuilder(pool, fm, RandNum(seed=1)).build()
+        t = _trb(pool, fm, RandNum(seed=1)).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "buf")
         self.assertIn(RV.AddressQualifiers.ADDRESS_SECURE, req.addr.qualifiers)
 
@@ -1013,7 +1127,7 @@ class TestSecureRandomization(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="mmio", type=RV.AddressType.PHYSICAL, size=0x1000, io=True))
         fm = _featmgr(secure_mode=RV.RiscvSecureModes.SECURE, secure_access_probability=100)
-        t = PageTableRequestBuilder(pool, fm, RandNum(seed=1)).build()
+        t = _trb(pool, fm, RandNum(seed=1)).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "mmio")
         self.assertIn(RV.AddressQualifiers.ADDRESS_MMIO, req.addr.qualifiers)
         self.assertNotIn(RV.AddressQualifiers.ADDRESS_SECURE, req.addr.qualifiers)
@@ -1023,7 +1137,7 @@ class TestSecureRandomization(unittest.TestCase):
         # PHYSICAL branch; a bare LINEAR draw with io=1 must not pick either qualifier up.
         pool = Pool()
         pool.add_parsed_addr(ParsedRandomAddress(name="lin_io", type=RV.AddressType.LINEAR, size=0x1000, io=True))
-        t = PageTableRequestBuilder(pool, _featmgr()).build()
+        t = _trb(pool, _featmgr()).build()
         req = next(r for r in t.address_reqs if t.addr_names_by_id.get(r.request_id) == "lin_io")
         self.assertNotIn(RV.AddressQualifiers.ADDRESS_MMIO, req.addr.qualifiers)
         self.assertNotIn(RV.AddressQualifiers.ADDRESS_SECURE, req.addr.qualifiers)
@@ -1043,7 +1157,7 @@ class TestSecurePtProbabilityForwarded(unittest.TestCase):
         pool = Pool()
         pool.add_parsed_page_mapping(_mapping("p", "p_pa"))
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED, **kw)
-        t = PageTableRequestBuilder(pool, fm, RandNum(seed=1)).build()
+        t = _trb(pool, fm, RandNum(seed=1)).build()
         return t.spaces_by_name
 
     def test_forwarded_to_every_space_in_secure_mode(self):
@@ -1076,7 +1190,7 @@ class TestPhysReservationPolicy(unittest.TestCase):
 
     def _req(self, fm, pool=None):
         pool = pool if pool is not None else self._big_page()
-        b = PageTableRequestBuilder(pool, fm)
+        b = _trb(pool, fm)
         b.build()
         return b.page_reqs_by_map[DEFAULT_MAP_ID][0]
 
@@ -1135,14 +1249,14 @@ class TestPhysReservationPolicy(unittest.TestCase):
 
 
 class TestPerLevelForcingForwarded(unittest.TestCase):
-    """generator.randomize_pt_attrs expands a scenario's single-/VS-stage {base}/{base}_nonleaf
+    """resolve.pt_attrs expands a scenario's single-/VS-stage {base}/{base}_nonleaf
     forcing into concrete ``{base}_level{n}`` keys on the ParsedPageMapping. _attrs must forward
     them to the builder, or the forced PTE (e.g. an invalid VS non-leaf) is silently dropped and
     the walk wrongly succeeds -- hypervisor_paging_faults_vs SID_HPBVMS_018_nonleaf."""
 
     def test_attrs_forwards_vs_per_level_keys(self):
         pool = Pool()
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         ppm = _mapping("m", "m_phys")
         ppm.v_level1 = False  # forced invalid VS non-leaf PTE at level 1
         ppm.x_level0 = False  # forced non-executable leaf
@@ -1167,7 +1281,7 @@ class TestPerLevelForcingForwarded(unittest.TestCase):
         ppm = _mapping("m", "m_phys")
         ppm.v_level0 = False  # forced invalid LEAF PTE; ppm.v stays at its default of True
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr(), RandNum(seed=1))
+        b = _trb(pool, _featmgr(), RandNum(seed=1))
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.attrs["v"], True, "the bare base default must still be forwarded")
@@ -1180,13 +1294,43 @@ class TestPerLevelForcingForwarded(unittest.TestCase):
         # NAPOT unless it sees n=0, so dropping the 0 here silently turns NAPOT back on
         # (the same bug builder_test.TestNapot64KB guards on the engine side).
         pool = Pool()
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         ppm = _mapping("m", "m_phys")
         ppm.n = 0
         ppm.w = False
         attrs = b._attrs(ppm)
         self.assertEqual(attrs.get("n"), 0, "base n=0 dropped -- a 64 KiB page would silently stay NAPOT")
         self.assertEqual(attrs.get("w"), False, "base w=False dropped")
+
+
+class TestBareVsGstageForcing(unittest.TestCase):
+    """Under bare VS a default knob (v_leaf_gleaf=1) and a test force (v_leaf_gnonleaf=0) expand
+    onto the same g-stage key; the force must win (test_vs_gstage excp_test01)."""
+
+    def test_named_force_beats_default_on_shared_key(self):
+        pool = Pool()
+        pool.add_parsed_page_mapping(_mapping("m", "m_phys", v_leaf_gnonleaf=False))
+        fm = _featmgr(paging_mode=RV.RiscvPagingModes.DISABLE, paging_g_mode=RV.RiscvPagingModes.SV48, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
+        b = _trb(pool, fm, RandNum(seed=1))
+        b.build()
+        req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
+        self.assertEqual(req.attrs["v_level0"], False)
+
+
+class TestGstageNonleafSizeOptions(unittest.TestCase):
+    """A test-named g-stage pointer force must not land on the g-stage root, whose one PTE
+    covers every GPA the shared VS tables live at (test_vs seed 5)."""
+
+    def _options(self, **kw):
+        fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV48, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
+        b = _trb(Pool(), fm)
+        return b._gstage_nonleaf_size_options(_mapping("m", "m_phys", **kw), RV.RiscvPageSizes.S4KB, RV.RiscvPagingModes.SV48)
+
+    def test_forced_pointer_excludes_root_pointer_size(self):
+        self.assertNotIn(RV.RiscvPageSizes.S1GB, self._options(v_nonleaf_gnonleaf=False))
+
+    def test_unforced_page_keeps_root_pointer_size(self):
+        self.assertIn(RV.RiscvPageSizes.S1GB, self._options())
 
 
 class TestSvaduAdRandomization(unittest.TestCase):
@@ -1204,7 +1348,7 @@ class TestSvaduAdRandomization(unittest.TestCase):
         fm = _featmgr()
         for key, val in fm_kw.items():
             setattr(fm, key, val)
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         return [req.attrs for req in b.page_reqs_by_map[DEFAULT_MAP_ID]]
 
@@ -1232,7 +1376,7 @@ class TestSvaduAdRandomization(unittest.TestCase):
         ppm.d = False
         fm = _featmgr()
         fm.svadu = True
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         # Roll many times over the same forced mapping: no seed may move a declared bit.
         for _ in range(16):
             attrs = b._attrs(ppm)
@@ -1248,38 +1392,33 @@ class TestPbmtNcio(unittest.TestCase):
     coloring can satisfy.
     """
 
-    def _reqs(self, n=24, pbmt_ncio=True, **fm_kw):
+    def _reqs(self, n=24, pbmt_ncio=True, svadu_supported=False, **fm_kw):
         pool = Pool()
         for i in range(n):
             pool.add_parsed_page_mapping(_mapping(f"p{i}", f"p{i}_pa"))
         fm = _featmgr(**fm_kw)
         fm.pbmt_ncio = pbmt_ncio
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        fm.is_feature_supported.side_effect = lambda feature: svadu_supported and feature == "svadu"
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         return b
 
     def _two_stage(self, **kw):
         return self._reqs(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED, **kw)
 
-    def test_every_page_declares_a_bare_nc_or_io(self):
+    def test_policy_never_types_a_data_leaf(self):
+        # RiescueD does not know which accesses a page carries, and a PBMT NC/IO
+        # leaf revokes atomics -- so policy types PT-node frames only. Whoever generates the
+        # accesses declares the data leaf's type (a generator per page, or a directed test).
         for req in self._reqs().page_reqs_by_map[DEFAULT_MAP_ID]:
-            choice = req.attrs.get("pbmt")
-            self.assertIsInstance(choice, Choice, req.page_id)
-            assert isinstance(choice, Choice)
-            self.assertEqual(set(choice.options), {1, 2}, req.page_id)
+            self.assertIsNone(req.attrs.get("pbmt"), req.page_id)
+            self.assertIsNone(req.attrs.get("pbmt_level0"), req.page_id)
 
-    def test_the_bare_roll_also_lands_on_the_concrete_leaf_key(self):
-        # ParsedPageMapping declares pbmt_level0..4 with a DEFAULT of 0, _attrs forwards every
-        # non-None field, and pt_node_levels_with_leaf lets an explicit {base}_level{leaf} beat
-        # a bare base -- so writing only the bare key left the forwarded 0 winning and the roll
-        # never reached a PTE at all. Both must be written, and agree.
-        for req in self._reqs().page_reqs_by_map[DEFAULT_MAP_ID]:
-            self.assertEqual(req.attrs["pbmt_level0"], req.attrs["pbmt"], req.page_id)
-            self.assertEqual(resolve.pt_node_levels_with_leaf(req.attrs, 0)[0]["pbmt"], req.attrs["pbmt"])
-
-    def test_pages_have_per_page_preferred_memory_types(self):
-        preferred = {v.preferred for req in self._reqs().page_reqs_by_map[DEFAULT_MAP_ID] if isinstance((v := req.attrs["pbmt"]), Choice)}
-        self.assertEqual(preferred, {1, 2}, f"per-page NC/IO variety was lost: {preferred}")
+    def test_pt_node_frames_keep_per_page_nc_io_variety(self):
+        # Only the page-table walker reads a frame identity, and whisper applies no memory
+        # type to a walk, so NC/IO variety survives there after data leaves are pinned to NC.
+        preferred = {v.preferred for req in self._two_stage().page_reqs_by_map[DEFAULT_MAP_ID] for k, v in req.gstage_forced_attrs.items() if k.startswith("pbmt") and isinstance(v, Choice)}
+        self.assertEqual(preferred, {1, 2}, f"PT-node frame NC/IO variety was lost: {preferred}")
 
     def test_nothing_is_nc_or_io_when_off(self):
         # ``pbmt`` carries a declared default of 0 (ordinary memory) either way; what must not
@@ -1288,13 +1427,16 @@ class TestPbmtNcio(unittest.TestCase):
             hot = {k: v for k, v in req.attrs.items() if k.split("_")[0] == "pbmt" and v}
             self.assertFalse(hot, f"{req.page_id} declares a memory type with --pbmt_ncio off: {hot}")
 
-    def test_gstage_keys_cover_data_and_pt_node_frame_leaves(self):
+    def test_gstage_keys_cover_pt_node_frame_leaves_only(self):
         for req in self._two_stage().page_reqs_by_map[DEFAULT_MAP_ID]:
             vs_leaf = RV.RiscvPageSizes.pt_leaf_level(req.pagesize)
             data_g_leaf = RV.RiscvPageSizes.pt_leaf_level(req.gstage_vs_leaf_size or RV.RiscvPageSizes.S4KB)
             frame_g_leaf = RV.RiscvPageSizes.pt_leaf_level(req.gstage_vs_nonleaf_size or RV.RiscvPageSizes.S4KB)
             hot = {k for k, v in req.attrs.items() if k.startswith("pbmt_level") and "_glevel" in k and isinstance(v, Choice)}
-            expected = {f"pbmt_level{vs_leaf}_glevel{data_g_leaf}"}
+            # PT-node frames only -- the data leaf at ``pbmt_level{vs_leaf}_glevel{data_g_leaf}``
+            # is policy-free now, so it must NOT appear.
+            self.assertNotIn(f"pbmt_level{vs_leaf}_glevel{data_g_leaf}", hot, req.page_id)
+            expected = set()
             expected.update(f"pbmt_level{vs_level}_glevel{frame_g_leaf}" for vs_level in range(vs_leaf + 1, RV.RiscvPagingModes.max_levels(RV.RiscvPagingModes.SV39)))
             self.assertEqual(hot, expected, req.page_id)
 
@@ -1311,7 +1453,7 @@ class TestPbmtNcio(unittest.TestCase):
         pool.add_parsed_page_mapping(ppm)
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
         fm.pbmt_ncio = True
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         req = b.page_reqs_by_map[DEFAULT_MAP_ID][0]
         self.assertEqual(req.attrs["pbmt_level0_glevel0"], 3, "a named pbmt_leaf_gleaf force was overwritten by the roll")
@@ -1324,14 +1466,15 @@ class TestPbmtNcio(unittest.TestCase):
         pool.section_specs.append(SectionSpec(name="code", phys_name="code_pa", size=0x1000, phys=_Placement(), lin=_Placement(), iscode=True))
         fm = _featmgr(paging_g_mode=RV.RiscvPagingModes.SV39, env=RV.RiscvTestEnv.TEST_ENV_VIRTUALIZED)
         fm.pbmt_ncio = True
-        b = PageTableRequestBuilder(pool, fm, RandNum(seed=1))
+        b = _trb(pool, fm, RandNum(seed=1))
         b.build()
         req = next(r for r in b.page_reqs_by_map[DEFAULT_MAP_ID] if r.page_id.startswith("sec::code"))
         self.assertIsNone(req.attrs.get("pbmt"), "a section's own leaf must stay ordinary memory")
-        choice = req.attrs.get("pbmt_level0_glevel0")
-        self.assertIsInstance(choice, Choice, "a section's g-stage leaf must still get the memory type")
-        assert isinstance(choice, Choice)
-        self.assertEqual(set(choice.options), {1, 2})
+        # Nor its g-stage data leaf: a section's VS-stage PBMT is 0, so effectivePbmt falls
+        # through to the g-stage value, and os_data / hart_context carry framework atomics.
+        self.assertIsNone(req.attrs.get("pbmt_level0_glevel0"), "a section's g-stage data leaf must stay ordinary memory")
+        frames = {k: v for k, v in req.gstage_forced_attrs.items() if k.startswith("pbmt") and isinstance(v, Choice)}
+        self.assertTrue(frames, "a section's PT-node frame identities must still be typed")
 
 
 class TestModifyPtNodeFrames(unittest.TestCase):
@@ -1358,8 +1501,8 @@ class TestModifyPtNodeFrames(unittest.TestCase):
             modify_nonleaf_pt=modify_nonleaf,
         )
         pages: dict = {}
-        mappings: list = []
-        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, RV.RiscvPagingModes.SV39, True, False, pages, mappings, [], {req.page_id: req})
+        mappings = _MappingList()
+        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, GSTAGE_MAP_ID, RV.RiscvPagingModes.SV39, False, pages, mappings, [], {req.page_id: req})
         return frames, pages, mappings, _vs_gstage_pt_nodes(req, frames)
 
     def test_modify_nonleaf_owns_the_leaf_pte_frame(self):
@@ -1390,7 +1533,7 @@ class TestModifyPtNodeFrames(unittest.TestCase):
         self.assertEqual(len(frame_maps), 1, "the forced frame must declare its own GPA -> HPA mapping")
         m = frame_maps[0]
         self.assertIn(m.dst_id, pages, "the frame's HPA page must be declared")
-        self.assertIsInstance(pages[m.dst_id].addr.relation, RecipeSameAs)
+        self.assertIsNone(pages[m.dst_id].addr.relation, "the frame's HPA is drawn apart from its GPA")
         leaf = m.pt_nodes[LEAF]
         self.assertEqual(leaf.attrs.get("v"), 0, "forced g-stage v=0 must reach the frame's g-stage leaf PTE")
         # The identity defaults survive alongside the force, else the frame is unreachable for
@@ -1504,7 +1647,7 @@ class TestModifyNonleafOwnsItsGstagePointer(unittest.TestCase):
             modify_nonleaf_pt=modify_nonleaf,
         )
         pages: dict = {}
-        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, RV.RiscvPagingModes.SV39, twostage, False, pages, [], [], {req.page_id: req}, g_mode)
+        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, GSTAGE_MAP_ID if twostage else None, RV.RiscvPagingModes.SV39, False, pages, _MappingList(), [], {req.page_id: req}, g_mode)
         return frames, pages
 
     def test_leaf_pte_frame_gets_next_level_granule_not_large_backing(self):
@@ -1552,12 +1695,30 @@ class TestModifyNonleafOwnsItsGstagePointer(unittest.TestCase):
             modify_leaf_pt=True,
         )
         pages: dict = {}
-        _emit_vs_two_stage(req, DEFAULT_MAP_ID, RV.RiscvPagingModes.SV39, RV.RiscvPagingModes.SV39, {"p"}, {"p": req}, {"p": RV.RiscvPagingModes.SV39}, True, req.va, req.pa, pages, [], False, [])
+        _emit_vs_two_stage(
+            req,
+            DEFAULT_MAP_ID,
+            GSTAGE_MAP_ID,
+            RV.RiscvPagingModes.SV39,
+            RV.RiscvPagingModes.SV39,
+            {"p"},
+            {"p": req},
+            {"p": RV.RiscvPagingModes.SV39},
+            {},
+            True,
+            req.va,
+            req.pa,
+            pages,
+            _MappingList(),
+            False,
+            [],
+            {},
+            _GpaContext(windows={}, physical_addr_bits=56),
+        )
         hpa = next(spec for pid, spec in pages.items() if pid.endswith("__dst"))
-        gpa = next(spec for pid, spec in pages.items() if pid.endswith("__gpa"))
+        gpa = next(spec for pid, spec in pages.items() if pid.endswith(f"__gpa@{GSTAGE_MAP_ID}"))
         self.assertEqual(hpa.reserve_size, 0x1000)
         self.assertIsNone(hpa.reserve_granule)
-        self.assertEqual(gpa.reserve_size, 0x1000)
         self.assertEqual(gpa.reserve_granule, self.NEXT_AFTER_2MB)
 
     def test_gpa_granule_tracks_gstage_leaf_size(self):
@@ -1570,7 +1731,7 @@ class TestModifyNonleafOwnsItsGstagePointer(unittest.TestCase):
                 self.assertEqual(gpa.reserve_granule, granule)
 
     def test_sv57_4kb_leaf_gets_2mb_granule_not_root(self):
-        # Identity GPA==HPA under Sv57 cannot afford a 256 TiB granule per modify_leaf_pt page.
+        # A GPA under Sv57 cannot afford a 256 TiB granule per modify_leaf_pt page.
         req = _PageReq(
             page_id="p",
             pagesize=RV.RiscvPageSizes.S4KB,
@@ -1585,20 +1746,24 @@ class TestModifyNonleafOwnsItsGstagePointer(unittest.TestCase):
         _emit_vs_two_stage(
             req,
             DEFAULT_MAP_ID,
+            GSTAGE_MAP_ID,
             RV.RiscvPagingModes.SV39,
             RV.RiscvPagingModes.SV57,
             {"p"},
             {"p": req},
             {"p": RV.RiscvPagingModes.SV39},
+            {},
             True,
             req.va,
             req.pa,
             pages,
-            [],
+            _MappingList(),
             False,
             [],
+            {},
+            _GpaContext(windows={}, physical_addr_bits=56),
         )
-        gpa = next(spec for pid, spec in pages.items() if pid.endswith("__gpa"))
+        gpa = next(spec for pid, spec in pages.items() if pid.endswith(f"__gpa@{GSTAGE_MAP_ID}"))
         self.assertEqual(gpa.reserve_granule, self.NEXT_AFTER_4KB)
         self.assertNotEqual(gpa.reserve_granule, 1 << 48)
 
@@ -1614,9 +1779,28 @@ class TestModifyNonleafOwnsItsGstagePointer(unittest.TestCase):
             modify_leaf_pt=True,
         )
         pages: dict = {}
-        _emit_vs_two_stage(req, DEFAULT_MAP_ID, RV.RiscvPagingModes.SV39, g_mode, {"p"}, {"p": req}, {"p": RV.RiscvPagingModes.SV39}, True, req.va, req.pa, pages, [], False, [])
+        _emit_vs_two_stage(
+            req,
+            DEFAULT_MAP_ID,
+            GSTAGE_MAP_ID,
+            RV.RiscvPagingModes.SV39,
+            g_mode,
+            {"p"},
+            {"p": req},
+            {"p": RV.RiscvPagingModes.SV39},
+            {},
+            True,
+            req.va,
+            req.pa,
+            pages,
+            _MappingList(),
+            False,
+            [],
+            {},
+            _GpaContext(windows={}, physical_addr_bits=56),
+        )
         hpa = next(spec for pid, spec in pages.items() if pid.endswith("__dst"))
-        gpa = next(spec for pid, spec in pages.items() if pid.endswith("__gpa"))
+        gpa = next(spec for pid, spec in pages.items() if pid.endswith(f"__gpa@{GSTAGE_MAP_ID}"))
         return hpa, gpa
 
     def test_an_exact_pa_keeps_its_address(self):
@@ -1680,9 +1864,9 @@ class TestOffsetFamilySharesPtNodeFrames(unittest.TestCase):
         """Run ``_modify_pt_nodes`` for every req into one shared recipe, in the order given."""
         reqs_by_id = {r.page_id: r for r in reqs}
         pages: dict = {}
-        mappings: list = []
+        mappings = _MappingList()
         windows: list = []
-        frames = {r.page_id: _modify_pt_nodes(r, DEFAULT_MAP_ID, self.MODE, twostage, False, pages, mappings, windows, reqs_by_id) for r in reqs}
+        frames = {r.page_id: _modify_pt_nodes(r, DEFAULT_MAP_ID, GSTAGE_MAP_ID if twostage else None, self.MODE, False, pages, mappings, windows, reqs_by_id) for r in reqs}
         return frames, pages, mappings, windows
 
     def test_children_share_the_anchors_frames(self):
@@ -1752,7 +1936,7 @@ class TestOffsetFamilySharesPtNodeFrames(unittest.TestCase):
         pool.add_parsed_page_mapping(base)
         pool.add_parsed_page_mapping(child)
 
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         reqs = list(b.page_reqs_by_map[DEFAULT_MAP_ID])
         reqs_by_id = {r.page_id: r for r in reqs}
@@ -1778,7 +1962,7 @@ class TestOffsetFamilySharesPtNodeFrames(unittest.TestCase):
             leaf.phys_addr_link = ("win_p", offset)
             pool.add_parsed_page_mapping(leaf)
 
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         reqs = list(b.page_reqs_by_map[DEFAULT_MAP_ID])
         reqs_by_id = {r.page_id: r for r in reqs}
@@ -1805,7 +1989,7 @@ class TestModifyPtOwnsItsLeafPteNode(unittest.TestCase):
         ppm.phys_address_mask = RV.RiscvPageSizes.address_mask(pagesize)
         pool = Pool()
         pool.add_parsed_page_mapping(ppm)
-        b = PageTableRequestBuilder(pool, _featmgr(paging_mode=paging_mode))
+        b = _trb(pool, _featmgr(paging_mode=paging_mode))
         b.build()
         return b.page_reqs_by_map[DEFAULT_MAP_ID][0]
 
@@ -1856,7 +2040,7 @@ class TestModifyPtOwnsItsLeafPteNode(unittest.TestCase):
         child.phys_addr_link = ("m_pa", 0x1000)
         pool.add_parsed_page_mapping(anchor)
         pool.add_parsed_page_mapping(child)
-        b = PageTableRequestBuilder(pool, _featmgr())
+        b = _trb(pool, _featmgr())
         b.build()
         reqs = {r.page_id: r for r in b.page_reqs_by_map[DEFAULT_MAP_ID]}
         child_req = next(r for pid, r in reqs.items() if pid.endswith("m+0x1000"))
@@ -1890,7 +2074,7 @@ class TestNapotNBitIsNotDefaultForced(unittest.TestCase):
     def _leaf_attrs(self, **kw):
         ppm = _mapping("p", "p_pa", pagesizes=["64kb"], v=1, r=1, w=1, a=1, d=1, **kw)
         ppm.final_pagesize = RV.RiscvPageSizes.S64KB
-        builder = PageTableRequestBuilder(featmgr=_featmgr(), rng=RandNum(seed=1), pool=Pool())
+        builder = _trb(featmgr=_featmgr(), rng=RandNum(seed=1), pool=Pool())
         return builder._attrs(ppm)
 
     def test_unspecified_n_is_absent(self):
@@ -1946,8 +2130,8 @@ class TestVsNonLeafGstageGeometry(unittest.TestCase):
         # may occupy the single PTNode.page slot there.
         req = self._req(nonleaf=RV.RiscvPageSizes.S2MB, modify_nonleaf=True)
         pages: dict = {}
-        mappings: list = []
-        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, RV.RiscvPagingModes.SV39, True, False, pages, mappings, [], {req.page_id: req})
+        mappings = _MappingList()
+        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, GSTAGE_MAP_ID, RV.RiscvPagingModes.SV39, False, pages, mappings, [], {req.page_id: req})
         pt_nodes = _vs_gstage_pt_nodes(req, frames, 3)
         self.assertEqual(set(frames), {LEAF, 1, 2}, "modify_nonleaf_pt owns every walk level's frame")
         for level in (0, 1):
@@ -1961,6 +2145,38 @@ class TestVsNonLeafGstageGeometry(unittest.TestCase):
         # declare geometry it does not have.
         pt_nodes = _vs_gstage_pt_nodes(self._req(nonleaf=RV.RiscvPageSizes.S2MB), {})
         self.assertEqual([k for k, n in pt_nodes.items() if n.page is not None], [])
+
+    def test_cache_hit_matches_uncached_and_shares_no_nodes(self):
+        # RieMap keys PTNode / PTGPage by identity, so a cache hit must still mint fresh ones.
+        req = self._req(nonleaf=RV.RiscvPageSizes.S2MB, attrs={"v_level1_glevel0": 0})
+        _vs_gstage_pt_node_template.cache_clear()
+        first = _vs_gstage_pt_nodes(req, {}, 3)
+        second = _vs_gstage_pt_nodes(self._req(nonleaf=RV.RiscvPageSizes.S2MB, attrs={"v_level1_glevel0": 0}), {}, 3)
+        self.assertEqual(_vs_gstage_pt_node_template.cache_info().currsize, 1)
+        uncached = _vs_gstage_pt_nodes(self._req(nonleaf=RV.RiscvPageSizes.S2MB, attrs={"v_level1_glevel0": 0, "note": []}), {}, 3)
+        self.assertEqual(_vs_gstage_pt_node_template.cache_info().currsize, 1)
+        self.assertEqual(list(second), list(uncached))
+        for key, node in second.items():
+            self.assertIsNot(node, first[key])
+            self.assertEqual(dict(node.attrs), dict(uncached[key].attrs))
+            page, ref = node.page, uncached[key].page
+            if isinstance(ref, PTGPage):
+                assert isinstance(page, PTGPage)
+                self.assertIsNot(page, first[key].page)
+                self.assertEqual((page.pagesize, page.identity, page.level_attrs()), (ref.pagesize, ref.identity, ref.level_attrs()))
+            else:
+                self.assertIsNone(page)
+
+    def test_pinning_a_cache_hit_leaves_the_template_unpinned(self):
+        req = self._req(nonleaf=RV.RiscvPageSizes.S2MB, modify_nonleaf=True)
+        frames = _modify_pt_nodes(req, DEFAULT_MAP_ID, GSTAGE_MAP_ID, RV.RiscvPagingModes.SV39, False, {}, _MappingList(), [], {req.page_id: req})
+        _vs_gstage_pt_node_template.cache_clear()
+        pinned = _vs_gstage_pt_nodes(req, frames, 3)
+        unpinned = _vs_gstage_pt_nodes(req, {}, 3)
+        self.assertEqual(_vs_gstage_pt_node_template.cache_info().hits, 1)
+        for level in (0, 1):
+            self.assertIsNone(pinned[level].page)
+            self.assertIsInstance(unpinned[level].page, PTGPage)
 
 
 class TestMaterializeResolver(unittest.TestCase):
@@ -2053,6 +2269,99 @@ class TestMaterializeResolver(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("dependency cycle", message)
         self.assertIn("selfish", message)
+
+
+class TestFailureLabels(unittest.TestCase):
+    """RieMap failures name RiescueD's synthesized pages by the directive they serve."""
+
+    def setUp(self):
+        self.vs = Space(RV.RiscvPagingModes.SV39, stage=Stage.VS)
+        self.g = Space(RV.RiscvPagingModes.SV39, stage=Stage.G)
+        self.phys = Space(RV.RiscvPagingModes.DISABLE)
+        # _failure_labels reads only these three tables.
+        self.trb = cast(
+            PageTableRequestBuilder,
+            SimpleNamespace(
+                spaces_by_name={"map_os": self.vs, GSTAGE_MAP_ID: self.g},
+                names_by_id={"page::map_os::data": ("data_lin", "data_phys")},
+                addr_names_by_id={"addr::scratch": "scratch"},
+                regions_by_id={},
+            ),
+        )
+
+    def test_synthesized_pages_are_named_after_their_directive(self):
+        req = _PageReq(
+            page_id="page::map_os::data",
+            pagesize=RV.RiscvPageSizes.S4KB,
+            attrs={"v": 1, "r": 1, "w": 1, "a": 1, "d": 1, "modify_pt": 1},
+            gstage_vs_leaf_size=RV.RiscvPageSizes.S4KB,
+            gstage_vs_nonleaf_size=RV.RiscvPageSizes.S4KB,
+        )
+        page_specs: dict = {}
+        mode = RV.RiscvPagingModes.SV39
+        _emit_vs_two_stage(
+            req,
+            "map_os",
+            GSTAGE_MAP_ID,
+            mode,
+            mode,
+            {req.page_id},
+            {req.page_id: req},
+            {req.page_id: mode},
+            {},
+            True,
+            req.va,
+            req.pa,
+            page_specs,
+            _MappingList(),
+            False,
+            [],
+            {},
+            _GpaContext(windows={}, physical_addr_bits=56),
+        )
+        page_specs["addr::scratch"] = _RawPageSpec(space_name=_PHYS, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec())
+        page_specs["opaque"] = _RawPageSpec(space_name=_PHYS, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec())
+        built = {page_id: Page(self.phys) for page_id in page_specs}
+
+        labels = _failure_labels(self.trb, built, page_specs)
+
+        expected = {
+            "page::map_os::data": "page::map_os::data (data_lin -> data_phys)",
+            "page::map_os::data__dst": "page::map_os::data__dst (physical page data_phys of data_lin)",
+            "page::map_os::data__gpa@map_hyp": "page::map_os::data__gpa@map_hyp (guest-physical page of data_lin)",
+            "page::map_os::data__ptframe1": "page::map_os::data__ptframe1 (page-table frame for data_lin at VS level 1)",
+            "page::map_os::data__ptframe1__hpa": "page::map_os::data__ptframe1__hpa (host-physical backing of page-table frame for data_lin at VS level 1)",
+            "page::map_os::data__ptwin1": "page::map_os::data__ptwin1 (page-table read-back window for data_lin at level 1)",
+            "__ptroot::map_os": "__ptroot::map_os (page-table root frame of address space 'map_os')",
+            "__ptroot::map_os__hpa": "__ptroot::map_os__hpa (host-physical backing of page-table root frame of address space 'map_os')",
+            "addr::scratch": "addr::scratch (scratch)",
+            "opaque": "opaque",
+        }
+        for page_id, label in expected.items():
+            self.assertEqual(labels[built[page_id]], label)
+        self.assertEqual(_derived_label(self.trb, _DerivedRole(_RoleKind.DST, "addr::scratch")), "physical page of scratch")
+        self.assertEqual(_derived_label(self.trb, _DerivedRole(_RoleKind.FRAME, "addr::scratch", 0)), "page-table frame for scratch at level 0")
+
+    def test_conflict_report_prints_directive_names_not_page_reprs(self):
+        data = Page(self.vs, addr=AddrSpec(exact=0x80000000))
+        frame = Page(self.g, addr=AddrSpec(exact=0x80000000))
+        built = {"page::map_os::data": data, "page::map_os::data__ptframe1": frame}
+        specs = {
+            "page::map_os::data__ptframe1": _RawPageSpec(
+                space_name=GSTAGE_MAP_ID, pagesize=RV.RiscvPageSizes.S4KB, addr=RecipeAddrSpec(), role=_DerivedRole(_RoleKind.FRAME, "page::map_os::data", 1, vs=True)
+            )
+        }
+        explanation = ConflictExplanation(
+            failing=frame,
+            blockers=(Blocker(data, (0x80000000, 0x80001000), RV.AddressType.LINEAR),),
+        )
+
+        error = conflict_error(explanation).add_labels(_failure_labels(self.trb, built, specs))
+        text = str(error)
+
+        self.assertNotIn("Page(", text)
+        self.assertIn("cannot be placed: page::map_os::data__ptframe1 (page-table frame for data_lin at VS level 1)", text)
+        self.assertIn("pins: page::map_os::data (data_lin -> data_phys)", text)
 
 
 if __name__ == "__main__":

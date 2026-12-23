@@ -12,7 +12,7 @@ from itertools import product, cycle, islice
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from .resource import Resource
-from .base_builder import BaseBuilder
+from .base_builder import BaseBuilder, default_bringup_cpuconfig
 from .adapters import BringupTestAdapter, BringupArgsAdapter
 from riescue.dtest_framework.config import FeatMgrBuilder, FeatMgr, Conf
 from riescue.compliance.lib.fpgen_intf import FpGenInterface
@@ -90,6 +90,8 @@ class ResourceBuilder(BaseBuilder):
         if featmgr is not None:
             featmgr = featmgr
         else:
+            if self.featmgr_builder.cpu_json is None:
+                self.featmgr_builder.with_cpu_json(self.find_config(default_bringup_cpuconfig(self.resource.spike_first_pass)))
             featmgr = self.featmgr_builder.build(rng)
         resource = self.resource.duplicate(featmgr=featmgr)  # create a new resource instance to avoid mutating the original
         resource.seed = seed

@@ -6,16 +6,26 @@
 from __future__ import annotations
 import logging
 from dataclasses import dataclass
+from typing import Optional
 
 
 from riescue.lib.enums import Xlen, RiscvPmpAddressMatchingModes, PmpAttributes
-from riescue.riemap.memory import BaseMem, DramRange
+from riescue.riemap.labels import AttrField, Cube, Label, LabelSpace
 
 """
 Package containing PMP related classes. Used to generate ``pmpcfg`` and ``pmpaddr`` CSRs.
 """
 
 log = logging.getLogger(__name__)
+
+#: The permissions of a PMP entry, as a RieMap label space.
+PMP_SPACE = LabelSpace((AttrField("read", (0, 1), ordered=True), AttrField("write", (0, 1), ordered=True), AttrField("execute", (0, 1), ordered=True)))
+
+
+def pmp_legal_labels() -> tuple[Label, ...]:
+    """Every permission set an entry can hold (write needs read), most permissive first."""
+    perms = [(read, write, execute) for read in (1, 0) for write in (1, 0) for execute in (1, 0) if read or not write]
+    return tuple(PMP_SPACE.label({"read": read, "write": write, "execute": execute}) for read, write, execute in perms)
 
 
 @dataclass
@@ -63,8 +73,7 @@ class PmpAddr:
             base = (self.address & ~((1 << ones) - 1)) << 2
             return base, size
         elif self.addr_matching == RiscvPmpAddressMatchingModes.NA4:
-            base = (self.address & ~0b11) * PmpEntry.PMP_GRANULE
-            return base, 4
+            return self.address * PmpEntry.PMP_GRANULE, 4
         elif self.addr_matching == RiscvPmpAddressMatchingModes.OFF:
             return 0, 0
         elif self.addr_matching == RiscvPmpAddressMatchingModes.TOR:
@@ -94,16 +103,16 @@ class PmpEntry:
     Can be expanded later to optimize PMP region overlaps.
 
     :param int base: region start address
-    :param int size: region size in bytes, must be a power of two ≥ PMP_GRANULE
+    :param int size: region size in bytes: 4 for NA4, a power of two ≥ 8 for NAPOT
     :param PmpAttributes perms: PMP attributes of the range. E.g. "rwx", "rw", "r"
     :param PmpAddrMatching addr_matching: the address matching mode
     """
 
-    PMP_GRANULE = 4  # bytes
+    PMP_GRANULE = 4  # pmpaddr holds address bits [..:2]; not the implementation grain
 
     base: int
     size: int
-    perms: PmpAttributes
+    perms: PmpAttributes | int
     addr_matching: RiscvPmpAddressMatchingModes = RiscvPmpAddressMatchingModes.OFF
 
     def to_pmpaddr(self, idx: int) -> PmpAddr:
@@ -134,9 +143,9 @@ class PmpEntry:
         elif self.addr_matching == RiscvPmpAddressMatchingModes.TOR:
             return (self.base + self.size) // gran  # field holds (top-of-range >> 2)
         elif self.addr_matching == RiscvPmpAddressMatchingModes.NA4:
-            if self.size != 4:
-                raise ValueError("NA4 requires size == 4 bytes")
-            return (self.base // gran) | 0b01
+            if self.size != 4 or self.base % 4:
+                raise ValueError("NA4 requires a 4-byte aligned 4-byte region")
+            return self.base // gran
         elif self.addr_matching == RiscvPmpAddressMatchingModes.NAPOT:
             if self.size < 8 or (self.size & (self.size - 1)):
                 raise ValueError("NAPOT size must be power-of-two ≥ 8 bytes")
@@ -165,8 +174,52 @@ class PmpEntry:
         :returns: encoded cfg byte
         :rtype: int
         """
-        log.debug(f"permission bits for base = 0x{self.base:x} {self.perms.bits():b} | {self.addr_matching.encode():b}")
-        return self.perms.bits() | self.addr_matching.encode()
+        perm_bits = self.perms if isinstance(self.perms, int) else self.perms.bits()
+        log.debug(f"permission bits for base = 0x{self.base:x} {perm_bits:b} | {self.addr_matching.encode():b}")
+        return perm_bits | self.addr_matching.encode()
+
+
+@dataclass(eq=False)
+class PmpInfo:
+    """
+    A PMP entry a test requests (random_addr or page_mapping ``pmp_*``). Its NAPOT region is placed by RieMap, so
+    ``pmp_address`` stays 0 until read-back. Identity-compared: sharers hold the same object.
+
+    :param str pmp_name: region name; ``<pmp_name>_base`` / ``<pmp_name>_size`` equates are published under it
+    :param int pmp_size: region size in bytes; rounded up to a power of two when placed (NA4 for 4 bytes)
+    """
+
+    pmp_name: str = ""
+    pmp_address: int = 0
+    pmp_size: int = 0
+    pmp_read: int = 1
+    pmp_write: int = 1
+    pmp_execute: int = 1
+
+    def __post_init__(self) -> None:
+        for field in ("pmp_read", "pmp_write", "pmp_execute"):
+            if getattr(self, field) not in (0, 1):
+                raise ValueError(f"{field} must be 0 or 1, got {getattr(self, field)}")
+        if self.pmp_write and not self.pmp_read:
+            raise ValueError("pmp_write=1 needs pmp_read=1 (R=0,W=1 is reserved)")
+
+    def perm_key(self) -> tuple[int, int, int]:
+        """The permissions as ``(read, write, execute)``."""
+        return (self.pmp_read, self.pmp_write, self.pmp_execute)
+
+    def cube(self) -> Cube:
+        """The requirement for exactly these permissions."""
+        return PMP_SPACE.cube({"read": [self.pmp_read], "write": [self.pmp_write], "execute": [self.pmp_execute]})
+
+    @classmethod
+    def placed(cls, name: str, address: int, size: int, label: Label) -> "PmpInfo":
+        """The entry of a placed region with ``label``'s permissions."""
+        read, write, execute = label
+        return cls(pmp_name=name, pmp_address=address, pmp_size=size, pmp_read=read, pmp_write=write, pmp_execute=execute)
+
+    def bits(self) -> int:
+        """pmpcfg R/W/X bits."""
+        return self.pmp_read | self.pmp_write << 1 | self.pmp_execute << 2
 
 
 class PmpRegion:
@@ -174,6 +227,7 @@ class PmpRegion:
     Incrementally build PMP configuration and generate CSR values
 
     :param bool pad_napot: if True, then the region will be padded to the pervious region or 0
+    :param int granule: implementation PMP grain in bytes (2^(G+2)); NA4 only exists when it is 4
 
     Usage:
     .. code-block:: python
@@ -188,13 +242,68 @@ class PmpRegion:
 
     """
 
-    PMP_NAPOT_GRANULE = 8  # smallest NAPOT region size
-    NUM_ENTRIES = 64
+    PMP_NAPOT_GRANULE = 8  # smallest NAPOT region size the encoding allows
 
-    def __init__(self, pad_napot: bool = True, xlen: Xlen = Xlen.XLEN64) -> None:
+    def __init__(self, pad_napot: bool = True, xlen: Xlen = Xlen.XLEN64, granule: int = 4) -> None:
         self.pad_napot = pad_napot
         self._entries: list[PmpEntry] = []
+        self._requested: list[PmpInfo] = []
         self.xlen = xlen
+        self.granule = granule
+
+    @property
+    def granule(self) -> int:
+        return self._granule
+
+    @granule.setter
+    def granule(self, value: int) -> None:
+        if value < 4 or value & (value - 1):
+            raise ValueError(f"PMP granule must be a power of two >= 4, got {value}")
+        self._granule = value
+
+    @property
+    def min_napot(self) -> int:
+        """Smallest NAPOT region this implementation can match."""
+        return max(self.PMP_NAPOT_GRANULE, self._granule)
+
+    def min_region(self) -> int:
+        """Smallest requested region: 4 (NA4) when the grain is 4 bytes, else :attr:`min_napot`."""
+        return 4 if self._granule == 4 else self.min_napot
+
+    def is_na4(self, base: int, size: int) -> bool:
+        """``True`` if [base, base + size) is a 4-byte NA4 region this implementation can match."""
+        return size == 4 and self._granule == 4 and base % 4 == 0
+
+    def __len__(self) -> int:
+        return len(self._requested) + len(self._entries)
+
+    def entry_count(self, memory_map: bool = True) -> int:
+        """Entries :meth:`encode` produces: requested regions, plus the memory-map regions when ``memory_map``."""
+        return len(self._requested) + (len(self._entries) if memory_map else 0)
+
+    def secure_offset(self) -> Optional[int]:
+        """
+        Position of the first secure (PA bit 55) region among the memory-map entries. Where those entries start is the
+        loader's choice (:meth:`encode_layout`), so the PMP entry index is that start plus this offset.
+
+        :returns: the position, or None without a secure memory-map region
+        """
+        return next((i for i, e in enumerate(self._entries) if e.base & PmpRegion.SECURE_BIT), None)
+
+    @property
+    def requested(self) -> list[PmpInfo]:
+        """Requested entries, in priority order."""
+        return list(self._requested)
+
+    def add_entry(self, info: PmpInfo) -> PmpRegion:
+        """
+        Add a placed requested entry. Requested entries encode ahead of every :meth:`add_region` entry, so their
+        permissions win over the memory-map entries that also cover them.
+        """
+        if not (self.is_napot(info.pmp_address, info.pmp_size) or self.is_na4(info.pmp_address, info.pmp_size)):
+            raise ValueError(f"PMP region {info.pmp_name} [0x{info.pmp_address:x}, +0x{info.pmp_size:x}) is not NAPOT or NA4 at a {self._granule}-byte grain")
+        self._requested.append(info)
+        return self
 
     def is_napot(self, base: int, size: int) -> bool:
         """
@@ -209,7 +318,7 @@ class PmpRegion:
         :param int base: region start address
         :param int size: region length in bytes
         """
-        if size < self.PMP_NAPOT_GRANULE:
+        if size < self.min_napot:
             return False
         if size & (size - 1):  # not a power of two
             return False
@@ -225,31 +334,30 @@ class PmpRegion:
         if self.pad_napot:
             return self.napot_pad(base, size)
         else:
-            return self.napot_cover(base, size)
+            return self.napot_cover(base, size, self.min_napot)
 
     def napot_pad(self, base: int, size: int) -> list[tuple[int, int]]:
         # expand down to the previous aligned boundary and up to the next
         # power-of-two so that the whole interval fits into one NAPOT entry
-        cover_size = 1 << (base + size - 1).bit_length()
-        if cover_size < self.PMP_NAPOT_GRANULE:
-            raise ValueError("cover_size is less than PMP_NAPOT_GRANULE")
+        cover_size = max(1 << (base + size - 1).bit_length(), self.min_napot)
         cover_base = base & ~(cover_size - 1)
         return [(cover_base, cover_size)]
 
     @staticmethod
-    def napot_cover(base: int, size: int) -> list[tuple[int, int]]:
+    def napot_cover(base: int, size: int, min_size: int = PMP_NAPOT_GRANULE) -> list[tuple[int, int]]:
         """
         Return a list of (base, size) NAPOT regions that exactly cover
         ``[base, base + size)`` with the fewest entries.
 
         Breaks down the range into the largest power-of-two chunks that are naturally aligned.
-        Throws an error if any chunks have a size less than PMP_NAPOT_GRANULE.
+        Throws an error if any chunks have a size less than ``min_size``.
 
         :param int base: range start
         :param int size: range length in bytes
+        :param int min_size: smallest NAPOT region the implementation can match
         :returns: list of (addr, length) pairs
         :rtype: list[tuple[int, int]]
-        :raises ValueError: if any of the chunks are smaller than PMP_NAPOT_GRANULE
+        :raises ValueError: if any of the chunks are smaller than ``min_size``
         """
         out: list[tuple[int, int]] = []
         addr, rem = base, size
@@ -260,96 +368,116 @@ class PmpRegion:
                 chunk = span
             else:
                 chunk = align
-            if chunk < PmpRegion.PMP_NAPOT_GRANULE:
-                raise ValueError(f"chunk size {chunk} is less than PMP_NAPOT_GRANULE {PmpRegion.PMP_NAPOT_GRANULE}")
+            if chunk < min_size:
+                raise ValueError(f"chunk size {chunk} is less than the smallest NAPOT region {min_size}")
             out.append((addr, chunk))
             addr += chunk
             rem -= chunk
         return out
 
-    def add_region(self, range: BaseMem, secure: bool = False) -> PmpRegion:
+    SECURE_BIT = 1 << 55
+
+    def add_region(self, base: int, size: int, secure: bool = False) -> PmpRegion:
         """
-        Append a region. Adds regions to PmpEntry list.
+        Append RWX NAPOT entries covering ``[base, base + size)``. Overlaps are not merged.
 
-        .. warning::
-            This does not optimize regions. Overlaps are not merged, they will not be merged. Only adds to list in order
-
-        :param BaseMem range: the region to add
-        :param bool secure: if True, then the region is secure. This creates a new DramRange with bit-55 set to 1
+        :param bool secure: set bit 55 of the base (secure world address)
         :returns: self to allow chaining
         """
-
         if secure:
-            if not isinstance(range, DramRange):
-                raise TypeError("PMP requires a DramRange to mark region secure")
-            # Since this secure region, we need to set bit-55 to 1 for PMP entries only
-            # Can't modify original DramRange object since other objects might reference it.
-            range = range.make_secure()
-
-        base = range.start
-        size = range.size
-        perms = range.permissions
+            base |= PmpRegion.SECURE_BIT
+        perms = PmpAttributes.R_W_X
+        if self.xlen == Xlen.XLEN32:
+            # RV32 pmpaddr holds PA[33:2]; clip regions to the 34-bit physical space
+            pa_limit = 1 << 34
+            if base >= pa_limit:
+                return self
+            size = min(size, pa_limit - base)
         log.debug(f"Adding region {base:x} {size:x} {perms} bit55={base & 0x0080000000000000:x}")
-        if len(self._entries) >= self.NUM_ENTRIES:
-            raise ValueError("no PMP slots left. Consolidate regions before adding more")
-
-        if not self.is_napot(base, size):
-            aligned_napot = self.align_napot(base, size)
-            log.debug(f"Split region into {len(aligned_napot)} NAPOT regions")
-
-            for napot_start, napot_size in aligned_napot:
-                log.debug(f"Adding NAPOT region {napot_start:x} {napot_size:x} {perms}")
-                self._entries.append(PmpEntry(napot_start, napot_size, perms, addr_matching=RiscvPmpAddressMatchingModes.NAPOT))
-
+        if self.is_napot(base, size):
+            napot_regions = [(base, size)]
         else:
-            self._entries.append(PmpEntry(base, size, perms, addr_matching=RiscvPmpAddressMatchingModes.NAPOT))
+            napot_regions = self.align_napot(base, size)
+            log.debug(f"Split region into {len(napot_regions)} NAPOT regions")
+
+        for napot_start, napot_size in napot_regions:
+            log.debug(f"Adding NAPOT region {napot_start:x} {napot_size:x} {perms}")
+            self._entries.append(PmpEntry(napot_start, napot_size, perms, addr_matching=RiscvPmpAddressMatchingModes.NAPOT))
 
         return self
 
-    def encode(self) -> list[PmpRegisters]:
+    @staticmethod
+    def catchall_entries(num_entries: int, loader_catchall: bool) -> list[int]:
         """
-        Produce the CSR register values.
+        Entries the loader reserves for RWX catchalls over all memory: always the last implemented entry,
+        plus the one below it when ``pmp_catchall`` is on.
 
+        The last entry has the lowest priority, so a catchall there never overrides an entry a test programs.
+        """
+        return [num_entries - 2, num_entries - 1] if loader_catchall else [num_entries - 1]
+
+    @staticmethod
+    def cfg_slot(idx: int, xlen: Xlen) -> tuple[str, int]:
+        """
+        Return the ``pmpcfgN`` CSR name and bit shift holding entry ``idx``'s config byte.
+
+        RV64 packs 8 entries per even-numbered pmpcfg; RV32 packs 4 per pmpcfg.
+        """
+        per_cfg = xlen // 8
+        cfg_num = idx // per_cfg
+        if xlen == Xlen.XLEN64:
+            cfg_num *= 2
+        return f"pmpcfg{cfg_num}", 8 * (idx % per_cfg)
+
+    def encode(self, first_entry: int = 0, memory_map: bool = True) -> list[PmpRegisters]:
+        """
+        Produce the CSR register values, requested regions first and the memory-map regions right after them.
+
+        :param int first_entry: PMP entry index the first region lands on; later regions follow in order
+        :param bool memory_map: include the memory-map regions after the requested regions
         :returns: concrete register values
         :rtype: PmpRegisters
         """
-        registers: list[PmpRegisters] = []
+        memory_map_first = first_entry + len(self._requested)
+        return self.encode_layout(first_entry, memory_map_first if memory_map else None)
 
-        max_registers_per_cfg = self.xlen // 8
-        addr_registers: list[PmpAddr] = []
-        cfg_value = 0
-        cfg_idx = None
+    def encode_layout(self, requested_first: int, memory_map_first: Optional[int]) -> list[PmpRegisters]:
+        """
+        Produce the CSR register values with the requested and memory-map regions each placed as a block.
 
-        # generate all cfg and addr registe
-        for cfg_idx, entry in enumerate(self._entries):
-            cfg_value = cfg_value | (entry.encode_cfg() << (8 * (cfg_idx % max_registers_per_cfg)))
-            log.debug(f"encoding cfg for base = 0x{entry.base:x} has {entry.encode_cfg():x} 0x{cfg_value:x}")
-            addr_registers.append(entry.to_pmpaddr(cfg_idx))
+        Each ``pmpcfgN`` that holds a placed entry is written once with every placed byte it holds, so the two blocks
+        may share a register.
 
-            if len(addr_registers) == max_registers_per_cfg:
-                next_cfg_idx = cfg_idx // max_registers_per_cfg
-                if self.xlen == Xlen.XLEN64:
-                    next_cfg_idx *= 2
-                cfg = PmpCfg(
-                    name=f"pmpcfg{next_cfg_idx}",
-                    value=cfg_value,
-                    xlen=self.xlen,
-                )
-                log.debug(f"cfg_value: 0x{cfg_value:x}")
-                registers.append(PmpRegisters(cfg=cfg, addr=addr_registers))
-                addr_registers = []
-                cfg_value = 0
-        # adding last cfg if any
-        if cfg_idx is None:
-            raise ValueError("no PMP entries but Pmp requsted")
-        if addr_registers:
-            next_cfg_idx = cfg_idx // max_registers_per_cfg
-            if self.xlen == Xlen.XLEN64:
-                next_cfg_idx *= 2
-            cfg = PmpCfg(
-                name=f"pmpcfg{next_cfg_idx}",
-                value=cfg_value,
-                xlen=self.xlen,
+        :param int requested_first: PMP entry index of the first requested region
+        :param memory_map_first: PMP entry index of the first memory-map region; None leaves them out
+        :returns: concrete register values, in entry order
+        :raises ValueError: when nothing is placed or the blocks overlap
+        """
+        requested = [
+            PmpEntry(
+                info.pmp_address,
+                info.pmp_size,
+                info.bits(),
+                addr_matching=RiscvPmpAddressMatchingModes.NA4 if self.is_na4(info.pmp_address, info.pmp_size) else RiscvPmpAddressMatchingModes.NAPOT,
             )
-            registers.append(PmpRegisters(cfg=cfg, addr=addr_registers))
-        return registers
+            for info in self._requested
+        ]
+        placed = {requested_first + offset: entry for offset, entry in enumerate(requested)}
+        if memory_map_first is not None:
+            for offset, entry in enumerate(self._entries):
+                idx = memory_map_first + offset
+                if idx in placed:
+                    raise ValueError(f"PMP entry {idx} holds both a requested and a memory-map region")
+                placed[idx] = entry
+        if not placed:
+            raise ValueError("no PMP entries but Pmp requsted")
+
+        groups: dict[str, PmpRegisters] = {}
+        for idx in sorted(placed):
+            entry = placed[idx]
+            cfg_name, shift = self.cfg_slot(idx, self.xlen)
+            group = groups.setdefault(cfg_name, PmpRegisters(cfg=PmpCfg(name=cfg_name, value=0, xlen=self.xlen), addr=[]))
+            group.cfg.value |= entry.encode_cfg() << shift
+            group.addr.append(entry.to_pmpaddr(idx))
+            log.debug(f"encoding cfg for base = 0x{entry.base:x} has {entry.encode_cfg():x} 0x{group.cfg.value:x}")
+        return list(groups.values())

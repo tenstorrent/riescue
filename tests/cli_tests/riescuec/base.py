@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 from pathlib import Path
 from typing import Any, Optional, Generator
 
 from riescue.riescuec import RiescueC
+from riescue.compliance.config import ResourceBuilder
 from riescue.lib.toolchain import ToolchainError, ToolFailureType
 from tests.cli_tests.riescued.base_riescued import BaseRiescuedTest
 
@@ -17,6 +19,19 @@ class BaseRiescueCTest(BaseRiescuedTest):
     """
 
     ELF_MAGIC = b"\x7fELF"
+    SPIKE_CPUCONFIG = Path("dtest_framework/lib/config_spike.json")
+
+    def spike_resource_builder(self) -> ResourceBuilder:
+        "ResourceBuilder on the Spike cpuconfig, for bringup runs whose first pass is on Spike"
+        builder = ResourceBuilder()
+        builder.featmgr_builder.with_cpu_json(ResourceBuilder.find_config(self.SPIKE_CPUCONFIG))
+        return builder
+
+    def spike_cl_args(self) -> argparse.Namespace:
+        "RiescueC command-line args on the Spike cpuconfig, for library runs whose first pass is on Spike"
+        parser = argparse.ArgumentParser()
+        RiescueC.add_arguments(parser)
+        return parser.parse_args(["--cpuconfig", str(self.SPIKE_CPUCONFIG)])
 
     def run_tp_mode(self, plan: str, cli_args: Optional[list] = None, **kwargs: Any) -> list[RiescueC]:
         """

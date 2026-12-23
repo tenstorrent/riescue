@@ -60,7 +60,7 @@ from riescue.riescued import RiescueD
 #             "dtest_framework/tests/test_stee.s",
 #             "--run_iss",
 #             "--cpuconfig",
-#             "dtest_framework/lib/config_secure_1.json",
+#             "dtest_framework/lib/config_secure_0.json",
 #             "--whisper_config_json",
 #             "dtest_framework/lib/whisper_secure_config.json",
 #             "--seed",

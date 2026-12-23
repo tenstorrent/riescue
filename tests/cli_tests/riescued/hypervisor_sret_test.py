@@ -21,7 +21,7 @@ class HypervisorSretTests(BaseRiescuedTest):
     inside the guest.
 
     Both fixtures run under ``--test_env virtualized`` and leave the guest for HS with
-    syscall ``0xf0001002``, which is the only way a RiescueD test reaches V=0 while still
+    ``OS_SWITCH_TO_SUPER``, which is the only way a RiescueD test reaches V=0 while still
     having a guest to return to. Every check is inside the fixture -- a wrong landing mode
     raises the wrong exception, or none -- so a passing run is already the result. These
     tests additionally assert that each landing pad *executed*, since a fixture whose

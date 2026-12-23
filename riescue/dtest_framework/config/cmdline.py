@@ -67,6 +67,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=str,
     )
     test_env_args.add_argument(
+        "--test_arch",
+        default=None,
+        choices=["rv32", "rv64"],
+        help="Specify base arch (XLEN) for the test to be forced. e.g. \n\t--test_arch rv32",
+        type=str,
+    )
+    test_env_args.add_argument(
         "--test_paging_mode",
         default=None,
         help="Specify paging mode for the test to be forced. e.g. \n\t--test_paging_mode sv57",
@@ -96,6 +103,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         choices=["on", "off", "random", "any"],
         help="Specify secure mode for the test to be forced. e.g. \n\t--test_secure_mode random \nIf random or any is selected then the probability of secure mode is 20%%",
+        type=str,
+    )
+    test_env_args.add_argument(
+        "--swid_init",
+        default=None,
+        choices=["0", "1", "random"],
+        help="Initial matp.SWID the loader writes in secure mode. random (the default) picks 0 or 1 with equal probability. Ignored when secure mode is off.",
         type=str,
     )
     test_env_args.add_argument(
@@ -190,24 +204,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Forces all data and code to be byte-aligned; Removes --misaligned from spike run_iss's args",
     )
     test_generation_args.add_argument(
-        "--c_used",
-        action="store_true",
-        default=None,
-        help="Use C sections when generating code",
-    )
-    test_generation_args.add_argument(
-        "--small_bss",
-        action="store_true",
-        default=None,
-        help="Sets bss section to 1200 4kb page instead of default",
-    )
-    test_generation_args.add_argument(
-        "--big_bss",
-        action="store_true",
-        default=None,
-        help="Sets bss section to 3080 4kb pages instead of default",
-    )
-    test_generation_args.add_argument(
         "--big_endian",
         "-big_e",
         action="store_true",
@@ -219,12 +215,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=None,
         help="Ask riescued to generate more code and os_stack pages for long tests",
-    )
-    test_generation_args.add_argument(
-        "--add_gcc_cstdlib_sections",
-        action="store_true",
-        default=None,
-        help="Add a gcc cstdlib section to the test for each library function as GCC likes to do.",
     )
     test_generation_args.add_argument(
         "--addrgen_limit_indices",
@@ -290,8 +280,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
     new_args = parser.add_argument_group("New Arguments", "Arguments that are not yet fully enabled in FeatMgr")
     new_args.add_argument("--private_maps", action="store_true", default=None, help="Setup isolated page map address spaces")
-    new_args.add_argument("--cfile", type=Path, action="append", default=None, help="Use runtime c-files that must be specified with this arg. Can be specified multiple times")
-    new_args.add_argument("--inc_path", type=Path, action="append", default=None, help="Add this include path for c compiler. Can be specified multiple times")
+    new_args.add_argument(
+        "--link_obj",
+        type=Path,
+        action="append",
+        default=None,
+        help=(
+            "Prebuilt ELF object (.o) or static archive (.a) to link into the test. Can be specified multiple times. "
+            "RiescueD provides no stack or per-hart state for linked code; the test must set up a stack (one per hart if several harts call it) before calling into it."
+        ),
+    )
+    new_args.add_argument(
+        "--link_lib",
+        type=str,
+        action="append",
+        default=None,
+        help="Library name to link alongside --link_obj (passed as -l<name>, e.g. stdc++, c, m, gcc). Can be specified multiple times.",
+    )
 
     new_args.add_argument(
         "--enable_machine_paging",
@@ -464,13 +469,84 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--rand_mem_n_triggers",
         default=None,
         type=int,
-        help="Number of distinct watchpoints to arm at startup (default 1, capped at 6 to leave room for the " "trace trigger inside the framework's trigger budget).",
+        help="Number of distinct watchpoints to arm at startup (default 1, capped at 4: the load/store-capable trigger slots 4-7).",
     )
     rand_mem_bp_args.add_argument(
         "--rand_mem_max_fires",
         default=None,
         type=int,
-        help="Max number of BP fires that re-arm. The (max_fires+1)-th fire takes the disable-all path. " "Default 0 = single-shot per trigger.",
+        help="Max number of BP fires that re-arm (the trigger moves to a spare pool address). With --rand_mem_breakpoint_pct the "
+        "(max_fires+1)-th fire disables every trigger; with --set_trigger a fire past the budget disables only the trigger that fired. Default 0.",
+    )
+    rand_mem_bp_args.add_argument(
+        "--set_trigger",
+        default=None,
+        type=int,
+        help="Arm N sdtrig triggers at startup (no probability roll), drawn over --set_trigger_types: up to 4 load/store "
+        "watchpoints on the ;#rand_mem_breakpoint_pool addresses, up to 4 execute breakpoints on the "
+        ";#rand_code_breakpoint_pool labels and 1 icount trigger. The icount trigger counts in S/U/VS/VU only, so it is not "
+        "armed in a machine-mode test, which runs no code in those modes. Fewer than N are armed, with a warning, when the "
+        "slots or pools do not allow N; generation fails when no trigger at all can be armed. Each fire is serviced by "
+        "the default BREAKPOINT handler and the instruction re-executes; a trigger is disabled after it fired unless "
+        "--rand_mem_max_fires gives a re-arm budget. Turns on --save_restore_gprs. --rand_mem_breakpoint_pct, "
+        "--rand_mem_n_triggers and --rand_mem_inject_icount_pct are ignored with it. 0 = off (default).",
+    )
+    rand_mem_bp_args.add_argument(
+        "--set_trigger_types",
+        default=None,
+        type=str,
+        help="Comma-separated trigger types --set_trigger draws from: execute, load, store, load_store, icount. " "Default: load,store,load_store,icount.",
+    )
+    rand_mem_bp_args.add_argument(
+        "--tb_trigger_pcs",
+        default=None,
+        type=int,
+        help="Number of testbench-provided PCs to arm triggers on: execute breakpoints on slots 0-3 (at most 4). "
+        "The M-mode loader reads this hart's block (rv_tester +iss_select_*): --tb_trigger_points_addr (default cpuconfig mmap.io.trickbox + 0x70000) "
+        "+ mhartid * --tb_trigger_points_stride, header 'TRGP' v1, 4 PC, 4 load and 4 store positions of VA + tag. "
+        "It arms a single-shot breakpoint trigger on each point, in the privilege mode of its tag; the test fails at the end unless each armed one fired. "
+        "No header: nothing is armed (the testbench's standalone pass). Single-hart tests. 0 = off (default).",
+    )
+    rand_mem_bp_args.add_argument(
+        "--tb_trigger_loads",
+        default=None,
+        type=int,
+        help="Number of testbench-provided load addresses to arm triggers on: load watchpoints on slots 4-7 (loads + stores at most 4). "
+        "The M-mode loader reads this hart's block (rv_tester +iss_select_*): --tb_trigger_points_addr (default cpuconfig mmap.io.trickbox + 0x70000) "
+        "+ mhartid * --tb_trigger_points_stride, header 'TRGP' v1, 4 PC, 4 load and 4 store positions of VA + tag. "
+        "It arms a single-shot breakpoint trigger on each point, in the privilege mode of its tag; the test fails at the end unless each armed one fired. "
+        "No header: nothing is armed (the testbench's standalone pass). Single-hart tests. 0 = off (default).",
+    )
+    rand_mem_bp_args.add_argument(
+        "--tb_trigger_stores",
+        default=None,
+        type=int,
+        help="Number of testbench-provided store addresses to arm triggers on: store watchpoints on the slots after the load ones. "
+        "The M-mode loader reads this hart's block (rv_tester +iss_select_*): --tb_trigger_points_addr (default cpuconfig mmap.io.trickbox + 0x70000) "
+        "+ mhartid * --tb_trigger_points_stride, header 'TRGP' v1, 4 PC, 4 load and 4 store positions of VA + tag. "
+        "It arms a single-shot breakpoint trigger on each point, in the privilege mode of its tag; the test fails at the end unless each armed one fired. "
+        "No header: nothing is armed (the testbench's standalone pass). Single-hart tests. 0 = off (default).",
+    )
+    rand_mem_bp_args.add_argument(
+        "--tb_trigger_points_addr",
+        default=None,
+        type=lambda value: int(value, 0),
+        help="Base address of the testbench's per-hart trigger point blocks (rv_tester +trigger_points_addr). "
+        "Default: cpuconfig mmap.io.trickbox address + trigger_points_offset (0x70000), i.e. 0x9070000.",
+    )
+    rand_mem_bp_args.add_argument(
+        "--tb_trigger_points_stride",
+        default=None,
+        type=lambda value: int(value, 0),
+        help="Bytes between two harts' trigger point blocks, block = base + mhartid * stride (rv_tester +trigger_points_stride). Power of two, default 0x200.",
+    )
+    rand_mem_bp_args.add_argument(
+        "--set_trigger_expect_all_fired",
+        action="store_true",
+        default=None,
+        help="With --set_trigger: the test fails at the end unless every armed trigger fired, the load/store watchpoints "
+        "included (same as the ;#set_trigger_expect_all_fired directive). Without it only the execute breakpoints must fire: "
+        "the watchpoints match the first byte of a pool address, which random code may never access, and a short test may not reach the icount count.",
     )
     rand_mem_bp_args.add_argument(
         "--rand_mem_inject_icount_pct",
@@ -502,18 +578,27 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "random tests instead of only by directed sdtrig tests. 0 = off (default).",
     )
 
+    debug_args = parser.add_argument_group("Debug Mode", "Arguments for ;#debug_block() tests (RISC-V Debug Spec Ch.4)")
+    debug_args.add_argument(
+        "--debug_blocks_policy",
+        default=None,
+        choices=["in_order", "random_order", "pick_one"],
+        help="Order the debug ROM dispatcher cycles through the ;#debug_block()s on successive debug-mode entries: "
+        "in_order (default, file order), random_order (seed-drawn permutation of all blocks) or pick_one (one seed-drawn block).",
+    )
+
     pma_pmp_args = parser.add_argument_group("PMA/PMP", "Arguments for PMA/PMP tests")
     pma_pmp_args.add_argument(
         "--setup_pmp",
         action="store_true",
         default=None,
-        help="Ask riescued to setup PMP registers",
+        help="Ask riescued to setup PMP registers (on by default; cpu_config test_generation.num_pmp_entries=0 disables it)",
     )
     pma_pmp_args.add_argument(
         "--pmp_catchall",
         action="store_true",
         default=None,
-        help="Add PMP catchall entries (14/15) with RWX permissions covering all memory for S/U mode tests",
+        help="Add RWX catchall PMP entries covering all memory at the last two entries (on by default)",
     )
     pma_pmp_args.add_argument(
         "--needs_pma",
@@ -552,6 +637,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
     )
     pma_pmp_args.add_argument(
+        "--pte_in_pma_pct",
+        default=None,
+        help="Percent [0-100] chance that a page-table frame without a page_mapping pma_* key is placed in an existing walk-legal test PMA region "
+        "(drawn per mapping and table level; each address space's root once)",
+        type=int,
+    )
+    pma_pmp_args.add_argument(
         "--pma_indirect_access_pct",
         default=None,
         help="Percent [0-100] of direct pmacfg entries (0-15) programmed via miselect/mireg/mireg2 instead. " "Default: 50 when --enable_pma_randomization is set, 0 otherwise",
@@ -571,36 +663,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "before any other PMA write. Overrides mmap.pma.shift_pma_on_load (implies --needs_pma)",
         type=int,
     )
-    # Tri-state: absent leaves mmap.pma.legacy_pma in charge, either flag overrides it (the CLI adapter runs last)
+    # Tri-state: absent leaves the cpuconfig's mmap.pma value in charge
     pma_pmp_args.add_argument(
         "--legacy_pma",
         action="store_true",
         default=None,
-        help="Pre-Babylon PMA target: AMO and LR/SC are legal ONLY on cacheable main memory (io/ch0/ch1 and noncacheable "
-        "memory can never host one, whatever pmacfg[6:5] says), and pmacfg bit 8 carries routing/coherency. "
-        "Overrides mmap.pma.legacy_pma. Default off: pmacfg[6:5] alone decides atomicity and bit 8 is reserved read-only-zero",
+        help="With no --conf supplying PMA entries: the legacy Tenstorrent pmacfg entries, as --conf riescue/dtest_framework/lib/pma/confs/tt_legacy.py. Overrides mmap.pma.legacy_pma",
     )
-    pma_pmp_args.add_argument(
-        "--no_legacy_pma",
-        action="store_false",
-        dest="legacy_pma",
-        default=None,
-        help="Force legacy_pma off, overriding mmap.pma.legacy_pma",
-    )
+    pma_pmp_args.add_argument("--no_legacy_pma", action="store_false", dest="legacy_pma", default=None, help="Force legacy_pma off, overriding mmap.pma.legacy_pma")
     pma_pmp_args.add_argument(
         "--legacy_pbmt",
         action="store_true",
         default=None,
-        help="A PBMT=NC/IO leaf revokes AMO and LR/SC on that page whatever the underlying PMA grants. "
-        "Overrides mmap.pma.legacy_pbmt, which is itself on by default; pass --no_legacy_pbmt to let the PMA alone decide",
+        help="With no --conf supplying PMA entries: a PBMT=NC/IO leaf removes AMO and LR/SC from the memory it maps (the default). Overrides mmap.pma.legacy_pbmt",
     )
-    pma_pmp_args.add_argument(
-        "--no_legacy_pbmt",
-        action="store_false",
-        dest="legacy_pbmt",
-        default=None,
-        help="Force legacy_pbmt off, overriding mmap.pma.legacy_pbmt and the on-by-default policy",
-    )
+    pma_pmp_args.add_argument("--no_legacy_pbmt", action="store_false", dest="legacy_pbmt", default=None, help="Force legacy_pbmt off, overriding mmap.pma.legacy_pbmt")
 
     csr_init_args = parser.add_argument_group("CSR Initialization", "")
     csr_init_args.add_argument(

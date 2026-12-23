@@ -3,20 +3,37 @@
 
 """Tests for the constraint-based mapping page table builder."""
 
+import collections
+import contextlib
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.riemap.memory import Memory
 from riescue.riemap.addrgen.exceptions import AddrGenError
 from riescue.riemap.addrgen.types import ExcludedRegion
-from riescue.riemap.builder import PageTableBuilder
-from riescue.riemap.request import AddrSpec, Choice, DerivedFrom, LEAF, Mapping, MemoryRegion, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Stage
+from riescue.riemap.errors import FailurePhase, PlanningExhausted, RieMapError
+from riescue.riemap.attributes import PageAttrs
+from riescue.riemap.builder import PageTableBuilder, _flush_uwrx_bits, _span_index, _span_index_overlaps
+from riescue.riemap.frames import FramePlanner
+from riescue.riemap.request import AddrSpec, AttrDomain, Choice, DerivedFrom, LEAF, Mapping, MemoryRegion, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Span, Stage
 from riescue.riemap import resolve
 from tests.riemap.root_policy import (
     declare_vs_root_identities,
     declare_vs_root_identity,
 )
+
+
+class _IdentityNamespace(SimpleNamespace):
+    """A stand-in walker page, hashable by identity like the real one."""
+
+    __hash__ = object.__hash__
+
+
+#: Two attribute domains for needs tests.
+PMA, PMP = AttrDomain(), AttrDomain()
 
 
 def _memory():
@@ -60,6 +77,27 @@ def _count_ptes(table):
     return total
 
 
+class TestSpanIndex(unittest.TestCase):
+    def test_matches_a_scan_of_every_span(self):
+        rng = RandNum(seed=7)
+        for _ in range(200):
+            spans = []
+            for _ in range(rng.randint(0, 6)):
+                start = rng.randint(0, 64)
+                spans.append((start, start + rng.randint(1, 16)))
+            index = _span_index(spans)
+            for start in range(0, 80, 3):
+                end = start + rng.randint(1, 8)
+                expected = any(s < end and start < e for s, e in spans)
+                self.assertEqual(_span_index_overlaps(index, start, end), expected, (spans, start, end))
+
+    def test_touching_spans_do_not_overlap(self):
+        index = _span_index([(0x1000, 0x2000)])
+        self.assertFalse(_span_index_overlaps(index, 0x2000, 0x3000))
+        self.assertFalse(_span_index_overlaps(index, 0x0, 0x1000))
+        self.assertTrue(_span_index_overlaps(index, 0x1FFF, 0x2000))
+
+
 class TestSingleStageMapping(unittest.TestCase):
     def _build(self, seed=1):
         b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
@@ -77,6 +115,19 @@ class TestSingleStageMapping(unittest.TestCase):
         self.assertGreater(_count_ptes(sr._page_map.basetable), 0)
         _steps, translated = sr.walk(0x1000)
         self.assertEqual(translated, 0x80010000)
+
+    def test_movable_coarse_and_fine_leaves_do_not_share_a_slot(self):
+        b, va_space = self._build()
+        large = b.add_page(Page(space=va_space, pagesize=RV.RiscvPageSizes.S2MB))
+        small = b.add_page(Page(space=va_space, pagesize=RV.RiscvPageSizes.S4KB))
+        large_pa = b.add_page(Page(space=b.phys))
+        small_pa = b.add_page(Page(space=b.phys))
+        b.add_mapping(Mapping(src=large, dst=large_pa, pt_nodes=_leaf_nodes()))
+        b.add_mapping(Mapping(src=small, dst=small_pa, pt_nodes=_leaf_nodes()))
+        result = b.build()
+        large_va = result.address_of(large)[0]
+        small_va = result.address_of(small)[0]
+        self.assertFalse(large_va <= small_va < large_va + 0x200000)
 
     def test_free_pages_get_addresses(self):
         b, va_space = self._build()
@@ -536,7 +587,7 @@ class TestBareGstageLeafAttrs(unittest.TestCase):
 
     def _vs_intent_attrs(self, pagesize, **base):
         """Mimic what RiescueD hands the builder for a bare-VS page: base bits plus the
-        single-index ``{base}_level{n}`` keys generator.randomize_pt_attrs derives from
+        single-index ``{base}_level{n}`` keys resolve.pt_attrs derives from
         them. For R/W/X/A/D the leaf level carries the base value and non-leaf levels are 0;
         the valid bit is valid at every level (a live page). This is the one g-stage's
         declared permissions -- except the VS-stage u bit, which must not reach the leaf."""
@@ -920,6 +971,345 @@ class TestIdentityPage(unittest.TestCase):
         self.assertEqual(result.address(phys_leaf), mmio)
         _s, translated = result.space(va_space).walk(mmio)
         self.assertEqual(translated, mmio)
+
+
+class TestWithinPages(unittest.TestCase):
+    """Pages declared ``within`` regions through the builder."""
+
+    _BASE = 0x9000_0000
+
+    def test_fixed_region_ignores_exclusions(self):
+        region = MemoryRegion(size=0x4000, base=self._BASE)
+        decoy = ExcludedRegion.from_interval(self._BASE, self._BASE + region.size)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory(), excluded_regions=[decoy])
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        pas = []
+        for _ in range(4):
+            pa = b.add_page(Page(space=b.phys, addr=AddrSpec(within=(region,))))
+            b.add_mapping(Mapping(src=b.add_page(Page(space=va_space)), dst=pa, pt_nodes=_leaf_nodes()))
+            pas.append(pa)
+        result = b.build()
+        self.assertEqual(sorted(result.address(pa) for pa in pas), [self._BASE + offset for offset in range(0, 0x4000, 0x1000)])
+
+    def test_floating_region(self):
+        region = MemoryRegion(size=0x40_0000, align=0x20_0000)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        b.add_region(region)
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        pa = b.add_page(Page(space=b.phys, pagesize=RV.RiscvPageSizes.S2MB, addr=AddrSpec(within=(region,))))
+        b.add_mapping(Mapping(src=b.add_page(Page(space=va_space, pagesize=RV.RiscvPageSizes.S2MB)), dst=pa, pt_nodes=_leaf_nodes()))
+        result = b.build()
+        base = result.region_base(region)
+        self.assertTrue(base <= result.address(pa) < base + region.size)
+        self.assertEqual(result.address(pa) % 0x20_0000, 0)
+
+    def test_identity_source_is_not_colored(self):
+        region = MemoryRegion(size=0x1000, base=self._BASE)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        src = b.add_page(Page(space=va_space, addr=AddrSpec(within=(region,))))
+        mapping = b.add_mapping(Mapping(src=src, dst=b.add_page(Page(space=b.phys, addr=AddrSpec(relation=SameAs(src)))), pt_nodes=_leaf_nodes()))
+        self.assertIsNone(b._color_page(mapping))
+        result = b.build()
+        self.assertEqual(result.address_of(src), (self._BASE, self._BASE))
+
+
+def _pointer_frames(space_result, addr):
+    """``{level: backing frame}`` of each table ``addr``'s walk reads."""
+    steps, _ = space_result.walk(addr)
+    return {step.level: step.pte_backing_addr & ~0xFFF for step in steps}
+
+
+def _in(region_lo, size, value):
+    return region_lo <= value < region_lo + size
+
+
+class TestWithinFrames(unittest.TestCase):
+    """Auto page-table frames placed ``within`` regions."""
+
+    _BASE = 0x9000_0000
+    _SIZE = 0x10000
+
+    def _region(self, offset=0):
+        return MemoryRegion(size=self._SIZE, base=self._BASE + offset)
+
+    def _single(self, seed=1, **space_kwargs):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+        return b, b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, **space_kwargs))
+
+    def _map(self, b, space, nodes, **addr):
+        va = b.add_page(Page(space=space, addr=AddrSpec(**addr)))
+        b.add_mapping(Mapping(src=va, dst=b.add_page(Page(space=b.phys)), pt_nodes=nodes))
+        return va
+
+    def test_single_stage_levels_in_fixed_region(self):
+        region = self._region()
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b, vs = self._single(seed)
+                va = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,)), 1: PTNode(within=(region,))})
+                result = b.build()
+                frames = _pointer_frames(result.space(vs), result.address(va))
+                self.assertTrue(_in(self._BASE, self._SIZE, frames[0]))
+                self.assertTrue(_in(self._BASE, self._SIZE, frames[1]))
+                self.assertFalse(_in(self._BASE, self._SIZE, frames[2]))
+
+    def test_floating_region(self):
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b, vs = self._single(seed)
+                region = b.add_region(MemoryRegion(size=0x4000))
+                va = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,)), 1: PTNode(within=(region,))})
+                result = b.build()
+                base = result.region_base(region)
+                frames = _pointer_frames(result.space(vs), result.address(va))
+                self.assertTrue(_in(base, region.size, frames[0]))
+                self.assertTrue(_in(base, region.size, frames[1]))
+
+    def test_equal_within_shares_one_frame(self):
+        region = self._region()
+        b, vs = self._single()
+        vas = [self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))}, exact=0x1000 * (i + 1)) for i in range(2)]
+        result = b.build()
+        leaf_tables = {_pointer_frames(result.space(vs), result.address(va))[0] for va in vas}
+        self.assertEqual(len(leaf_tables), 1)
+        self.assertTrue(_in(self._BASE, self._SIZE, leaf_tables.pop()))
+
+    def test_different_or_absent_within_splits_frames(self):
+        r1, r2 = self._region(), self._region(self._SIZE)
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b, vs = self._single(seed)
+                one = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(r1,))})
+                two = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(r2,))})
+                both = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(r2, r1))})
+                plain = self._map(b, vs, _leaf_nodes())
+                result = b.build()
+                sr = result.space(vs)
+                tables = {va: _pointer_frames(sr, result.address(va))[0] for va in (one, two, both, plain)}
+                self.assertEqual(len(set(tables.values())), 4)
+                self.assertTrue(_in(self._BASE, self._SIZE, tables[one]))
+                self.assertTrue(_in(self._BASE + self._SIZE, self._SIZE, tables[two]))
+                self.assertTrue(_in(self._BASE, 2 * self._SIZE, tables[both]))
+                self.assertFalse(_in(self._BASE, 2 * self._SIZE, tables[plain]))
+
+    def test_equal_sets_in_any_order_share(self):
+        r1, r2 = self._region(), self._region(self._SIZE)
+        b, vs = self._single()
+        vas = [self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=within)}, exact=0x1000 * (i + 1)) for i, within in enumerate(((r1, r2), (r2, r1)))]
+        result = b.build()
+        self.assertEqual(len({_pointer_frames(result.space(vs), result.address(va))[0] for va in vas}), 1)
+
+    def test_exact_sharers_with_different_within_conflict(self):
+        region = self._region()
+        b, vs = self._single()
+        self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))}, exact=0x1000)
+        self._map(b, vs, _leaf_nodes(), exact=0x2000)
+        with self.assertRaisesRegex(ValueError, "conflicting signatures"):
+            b.build()
+
+    def test_follower_sharer_with_different_within_conflicts(self):
+        region = self._region()
+        b, vs = self._single()
+        leader = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))}, exact=0x1000)
+        follower = b.add_page(Page(space=vs, addr=AddrSpec(relation=OffsetFrom(leader, 0x1000))))
+        b.add_mapping(Mapping(src=follower, dst=b.add_page(Page(space=b.phys)), pt_nodes=_leaf_nodes()))
+        with self.assertRaises(RieMapError) as caught:
+            b.build()
+        self.assertIn("same within", str(caught.exception))
+
+    def test_free_follower_forced_into_a_frame_with_different_within_fails_fast(self):
+        region = self._region()
+        b, vs = self._single()
+        leader = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))}, and_mask=0xFFFFFFFFFFE00000)
+        follower = b.add_page(Page(space=vs, addr=AddrSpec(relation=OffsetFrom(leader, 0x1000))))
+        b.add_mapping(Mapping(src=follower, dst=b.add_page(Page(space=b.phys)), pt_nodes=_leaf_nodes()))
+        with self.assertRaises(RieMapError) as caught:
+            b.build()
+        self.assertIn("level-0 page-table frame must declare the same within", str(caught.exception))
+        self.assertEqual(caught.exception.phase, FailurePhase.DECLARATION)
+
+    def test_follower_that_can_straddle_the_frame_is_placed(self):
+        region = self._region()
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                b, vs = self._single(seed)
+                leader = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,))})
+                follower = b.add_page(Page(space=vs, addr=AddrSpec(relation=OffsetFrom(leader, 0x1000))))
+                b.add_mapping(Mapping(src=follower, dst=b.add_page(Page(space=b.phys)), pt_nodes=_leaf_nodes()))
+                result = b.build()
+                sr = result.space(vs)
+                lead, follow = (_pointer_frames(sr, result.address(va))[0] for va in (leader, follower))
+                self.assertNotEqual(lead, follow)
+                self.assertTrue(_in(self._BASE, self._SIZE, lead))
+                self.assertFalse(_in(self._BASE, self._SIZE, follow))
+
+    def _two_stage(self, seed=1, **vs_kwargs):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.VS, **vs_kwargs))
+        return b, g, vs
+
+    def _vs_map(self, b, g, vs, node0, **addr):
+        va = b.add_page(Page(space=vs, addr=AddrSpec(**addr)))
+        hpa = b.add_page(Page(space=b.phys))
+        gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), 0: node0, 1: PTNode(page=PTGPage(identity=True))}))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        return va
+
+    def test_two_stage_frame_hpa_in_region(self):
+        region = self._region()
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                b, g, vs = self._two_stage(seed)
+                va = self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=False), within=(region,)))
+                result = b.build()
+                table = next(
+                    view
+                    for view in result.space(vs).tables()
+                    if view.input_base == _pointer_frames(result.space(vs), result.address(va))[0] or view.addr == _pointer_frames(result.space(vs), result.address(va))[0]
+                )
+                self.assertTrue(_in(self._BASE, self._SIZE, table.backing_addr))
+                self.assertNotEqual(table.input_base, table.backing_addr)
+                self.assertEqual(result.space(g).walk(table.input_base)[1], table.backing_addr)
+
+    def test_identity_vs_frame_in_region(self):
+        region = self._region()
+        b, g, vs = self._two_stage()
+        va = self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=True), within=(region,)))
+        result = b.build()
+        steps, _ = result.space(vs).walk(result.address(va))
+        leaf_step = steps[-1]
+        self.assertTrue(_in(self._BASE, self._SIZE, leaf_step.pte_backing_addr))
+        self.assertEqual(leaf_step.pte_addr, leaf_step.pte_backing_addr)
+
+    def test_g_level_within_places_gstage_frames(self):
+        frame_region, g_region = self._region(), self._region(self._SIZE)
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                b, g, vs = self._two_stage(seed)
+                ptg = PTGPage(identity=True, pt_nodes={0: PTNode(within=(g_region,)), 1: PTNode(within=(g_region,))})
+                vas = [self._vs_map(b, g, vs, PTNode(page=ptg, within=(frame_region,)), exact=0x3000 + i * 0x200000) for i in range(2)]
+                result = b.build()
+                gpas = [_pointer_frames(result.space(vs), result.address(va))[0] for va in vas]
+                self.assertNotEqual(gpas[0], gpas[1])
+                g_frames = [_pointer_frames(result.space(g), gpa) for gpa in gpas]
+                for frames in g_frames:
+                    self.assertTrue(_in(self._BASE + self._SIZE, self._SIZE, frames[0]))
+                    self.assertTrue(_in(self._BASE + self._SIZE, self._SIZE, frames[1]))
+                self.assertEqual(g_frames[0][0], g_frames[1][0])
+
+    def test_g_level_within_mismatch_conflicts(self):
+        g_region = self._region(self._SIZE)
+        b, g, vs = self._two_stage()
+        for i, nodes in enumerate(({0: PTNode(within=(g_region,))}, {})):
+            self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=True, pt_nodes=nodes)), exact=0x1000 * (i + 1))
+        with self.assertRaisesRegex(ValueError, "conflicting signatures"):
+            b.build()
+
+    def test_data_gpa_sharing_a_gstage_table_conflicts(self):
+        frame_region, g_region = self._region(), self._region(self._SIZE)
+        b, g, vs = self._two_stage()
+        ptg = PTGPage(identity=True, pt_nodes={0: PTNode(within=(g_region,))})
+        self._vs_map(b, g, vs, PTNode(page=ptg, within=(frame_region,)), exact=0x3000)
+        data = b.add_page(Page(space=g, addr=AddrSpec(exact=self._BASE + 0x10_0000)))
+        b.add_mapping(Mapping(src=data, dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        with self.assertRaises(RieMapError) as caught:
+            b.build()
+        self.assertIn("same within", str(caught.exception))
+
+    def test_bare_vs_gstage_source(self):
+        region = self._region()
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        gpa = b.add_page(Page(space=g))
+        b.add_mapping(Mapping(src=gpa, dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1}, within=(region,))}))
+        result = b.build()
+        self.assertTrue(_in(self._BASE, self._SIZE, _pointer_frames(result.space(g), result.address(gpa))[0]))
+
+    def test_satp_root(self):
+        region = self._region()
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                b, vs = self._single(seed, root_within=(region,))
+                self._map(b, vs, _leaf_nodes())
+                result = b.build()
+                self.assertTrue(_in(self._BASE, self._SIZE, result.space(vs).root_addr))
+
+    def test_hgatp_root_keeps_its_geometry(self):
+        region = MemoryRegion(size=0x80_0000, base=0x9000_0000 + 0x10_0000, align=0x10_0000)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G, root_within=(region,)))
+        gpa = b.add_page(Page(space=g))
+        b.add_mapping(Mapping(src=gpa, dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        result = b.build()
+        root = result.space(g).root_addr
+        self.assertTrue(_in(region.base, region.size, root))
+        self.assertEqual(root % 0x20_0000, 0)
+
+    def test_vsatp_root_and_its_gstage_frames(self):
+        root_region, g_region = self._region(), self._region(self._SIZE)
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                b, g, vs = self._two_stage(seed, root_within=(root_region,), root_g_within={0: (g_region,), 1: (g_region,)})
+                self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=True)))
+                result = b.build()
+                root = result.space(vs).root_addr
+                self.assertTrue(_in(self._BASE, self._SIZE, root))
+                g_frames = _pointer_frames(result.space(g), root)
+                self.assertTrue(_in(self._BASE + self._SIZE, self._SIZE, g_frames[0]))
+                self.assertTrue(_in(self._BASE + self._SIZE, self._SIZE, g_frames[1]))
+
+    def test_secure_draw_skipped(self):
+        region = self._region()
+        b, vs = self._single(secure_pt_probability=100)
+        va = self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(region,)), 1: PTNode(within=(region,))})
+        result = b.build()
+        frames = _pointer_frames(result.space(vs), result.address(va))
+        self.assertTrue(_in(self._BASE, self._SIZE, frames[0]))
+        self.assertTrue(_in(self._BASE, self._SIZE, frames[1]))
+
+    def test_leaf_within_beside_a_numeric_leaf_node(self):
+        b, vs = self._single()
+        with self.assertRaisesRegex(ValueError, "within"):
+            self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(self._region(),)), 0: PTNode()})
+
+    def test_build_validation(self):
+        region = self._region()
+        floating = MemoryRegion(size=0x1000)
+        cases = {
+            "root level": lambda b, vs: self._map(b, vs, {**_leaf_nodes(), 2: PTNode(within=(region,))}),
+            "unadded floating": lambda b, vs: self._map(b, vs, {LEAF: PTNode(attrs=_leaf_attrs(), within=(floating,))}),
+        }
+        for name, declare in cases.items():
+            with self.subTest(name):
+                b, vs = self._single()
+                declare(b, vs)
+                with self.assertRaisesRegex(ValueError, "within"):
+                    b.build()
+        with self.subTest("below the leaf"):
+            b, vs = self._single()
+            va = b.add_page(Page(space=vs, pagesize=RV.RiscvPageSizes.S2MB))
+            pa = b.add_page(Page(space=b.phys, pagesize=RV.RiscvPageSizes.S2MB))
+            b.add_mapping(Mapping(src=va, dst=pa, pt_nodes={**_leaf_nodes(), 0: PTNode(within=(region,))}))
+            with self.assertRaisesRegex(ValueError, "within"):
+                b.build()
+        with self.subTest("g-stage root"):
+            b, g, vs = self._two_stage()
+            self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=True, pt_nodes={2: PTNode(within=(region,))})))
+            with self.assertRaisesRegex(ValueError, "within"):
+                b.build()
+        with self.subTest("root_g_within at the g-stage root"):
+            b, g, vs = self._two_stage(root_g_within={2: (region,)})
+            self._vs_map(b, g, vs, PTNode(page=PTGPage(identity=True)))
+            with self.assertRaisesRegex(ValueError, "within"):
+                b.build()
+        with self.subTest("root pin"):
+            b, vs = self._single(root_within=(region,))
+            self._map(b, vs, {**_leaf_nodes(), 2: PTNode(page=Page(space=b.phys))})
+            with self.assertRaisesRegex(ValueError, "within"):
+                b.build()
 
 
 class TestStageValidation(unittest.TestCase):
@@ -1654,6 +2044,35 @@ class TestReserveGranule(unittest.TestCase):
         result = builder.build()
         self.assertEqual(result.address(gpa), 0x80001000)
 
+    def test_gpa_granule_excludes_other_vs_table_frames(self):
+        # modify_nonleaf_pt owns its VS leaf-table frame's G pointer span; another walk's
+        # VS table frame in that span faults when the test clears the pointer's V bit.
+        memory = Memory.from_dict({"dram": {"dram0": {"address": "0x80000000", "size": "0x80000000", "cacheable": True, "configurable": True}}})
+        lo, hi = 0x80000000, 0x80000000 + self.GRANULE
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                builder = PageTableBuilder(rng=RandNum(seed=seed), memory=memory)
+                g = builder.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+                vs = declare_vs_root_identity(builder, RV.RiscvPagingModes.SV39, g)
+                owner_hpa = builder.add_page(Page(space=builder.phys, addr=AddrSpec(exact=0x80001000)))
+                owner = builder.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(owner_hpa)), reserve_granule=self.GRANULE))
+                self._map(builder, owner, owner_hpa)
+                vas = []
+                for _ in range(8):
+                    va = builder.add_page(Page(space=vs))
+                    hpa = builder.add_page(Page(space=builder.phys))
+                    gpa = builder.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+                    builder.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=_vs_leaf_nodes()))
+                    builder.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+                    vas.append(va)
+
+                result = builder.build()
+                vs_result = result.space(vs)
+                for va in vas:
+                    steps, _gpa = vs_result.walk(result.address(va))
+                    for step in steps:
+                        self.assertFalse(lo <= step.pte_addr < hi, f"VS frame GPA 0x{step.pte_addr:x} inside the owned granule")
+
     def test_absent_granule_does_not_force_root_coloring(self):
         builder, space = self._builder()
         plain_a = builder.add_page(Page(space=space))
@@ -1676,6 +2095,626 @@ class TestReserveGranule(unittest.TestCase):
         root_level = RV.RiscvPagingModes.max_levels(space.paging_mode) - 1
         sig = builder._color_sig(mapping, root_level)
         self.assertFalse(any(part[0] == "reservation_granule" for part in sig))
+
+
+def _declare_two_stage(policies, frame=False):
+    """A two-stage builder with one VS mapping per PTGPage in ``policies``, each
+    in its own level-0 VS table. ``frame`` pins a shared g-stage leaf frame for them."""
+    b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+    g_frame = b.add_page(Page(space=b.phys)) if frame else None
+    g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+    vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+    ptgs = []
+    for i, (pagesize, identity) in enumerate(policies):
+        ptg = PTGPage(pt_nodes={0: PTNode(page=g_frame)} if frame else {}, pagesize=pagesize, identity=identity)
+        ptgs.append(ptg)
+        va = b.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000 + i * 0x200000)))
+        hpa = b.add_page(Page(space=b.phys, addr=AddrSpec(exact=0x80040000 + i * 0x1000)))
+        gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+        nodes = {**_leaf_nodes(), 0: PTNode(page=ptg), 1: PTNode(page=PTGPage(identity=True))}
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=nodes))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+    return b, g, g_frame, ptgs
+
+
+class TestFramePlacement(unittest.TestCase):
+    """Pages and the page-table frames they need are placed by one search."""
+
+    S4KB, S2MB, S1GB = RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB, RV.RiscvPageSizes.S1GB
+
+    def test_one_solve_per_build(self):
+        choice = Choice(preferred=self.S2MB, alternatives=(self.S4KB,))
+        b, _g, _frame, _ptgs = _declare_two_stage([(choice, True), (choice, False)])
+        with mock.patch.object(b.allocator, "solve_in_place", wraps=b.allocator.solve_in_place) as solves:
+            b.build()
+        self.assertEqual(solves.call_count, 1)
+
+    def test_a_frame_is_placed_before_a_later_page(self):
+        b, g, _frame, _ptgs = _declare_two_stage([(Choice(preferred=self.S2MB, alternatives=(self.S4KB,)), True)])
+        vs = next(space for space in b.spaces if space.stage is Stage.VS)
+        late = b.add_page(Page(space=vs))
+        late_hpa = b.add_page(Page(space=b.phys))
+        late_gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(late_hpa))))
+        b.add_mapping(Mapping(src=late, dst=late_gpa, pt_nodes=_vs_leaf_nodes()))
+        b.add_mapping(Mapping(src=late_gpa, dst=late_hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        placed = []
+        place = FramePlanner.place
+
+        def record(planner, bundle, variant, resolved):
+            placed.append(tuple(bundle))
+            return place(planner, bundle, variant, resolved)
+
+        with mock.patch.object(FramePlanner, "place", record):
+            result = b.build()
+        order = {page: position for position, bundle in enumerate(placed) for page in bundle}
+        frames = [position for page, position in order.items() if page not in b.pages]
+        self.assertTrue(frames)
+        self.assertLess(min(frames), order[late])
+        _steps, translated = result.space(vs).walk(result.address(late))
+        self.assertEqual(translated, result.address(late_gpa))
+
+    def test_same_seed_same_tables(self):
+        def tables():
+            choice = Choice(preferred=self.S2MB, alternatives=(self.S4KB,))
+            b, g, _frame, _ptgs = _declare_two_stage([(choice, True), (choice, False), (self.S4KB, True)])
+            result = b.build()
+            return [sorted(result.space(space).pte_entries()) for space in b.spaces if space.stage is not Stage.SINGLE]
+
+        self.assertEqual(tables(), tables())
+
+    def test_failed_frame_placement_leaves_the_pools_unchanged(self):
+        # The pages place, then a 2 MiB-only VS frame cannot fit beside them.
+        memory = Memory.from_dict({"dram": {"dram0": {"address": "0x80000000", "size": "0x300000", "cacheable": True, "configurable": True}}})
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+        va = b.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000)))
+        hpa = b.add_page(Page(space=b.phys, addr=AddrSpec(exact=0x80280000)))
+        gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+        frames = {1: PTNode(page=PTGPage(pagesize=self.S2MB, identity=True)), 0: PTNode(page=PTGPage(identity=True))}
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), **frames}))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        physical, linear = b.addrgen.allocated_physical_intervals(), b.addrgen.allocated_linear_intervals()
+        with self.assertRaises(PlanningExhausted):
+            b.build()
+        self.assertEqual(b.addrgen.allocated_physical_intervals(), physical)
+        self.assertEqual(b.addrgen.allocated_linear_intervals(), linear)
+        self.assertIsNone(b._page_state[va].allocated)
+
+    def test_gigabyte_preference_steps_down_when_bases_run_out(self):
+        memory = Memory.from_dict({"dram": {"dram0": {"address": "0x80000000", "size": "0x100000000", "cacheable": True, "configurable": True}}})
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+        vas, ptgs = [], []
+        for i in range(6):
+            ptg = PTGPage(pagesize=Choice(preferred=self.S1GB, alternatives=(self.S2MB, self.S4KB)), identity=True)
+            ptgs.append(ptg)
+            va = b.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000 + i * 0x200000)))
+            vas.append(0x3000 + i * 0x200000)
+            hpa = b.add_page(Page(space=b.phys, addr=AddrSpec(exact=0x80040000 + i * 0x1000)))
+            gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+            b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={**_leaf_nodes(), 0: PTNode(page=ptg), 1: PTNode(page=PTGPage(identity=True))}))
+            b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        with mock.patch.object(b.allocator, "solve_in_place", wraps=b.allocator.solve_in_place) as solves:
+            result = b.build()
+        sizes = []
+        for va, ptg in zip(vas, ptgs):
+            steps, _ = result.space(vs).walk(va)
+            frame_gpa = next(step.ptg_gpa for step in steps if step.ptg_page is ptg)
+            sizes.append(RV.RiscvPageSizes.memory(result.space(g).gstage_identity(frame_gpa).pagesize))
+        # Fewer free 1 GiB G windows than frames: the first frames keep 1 GiB, the rest step down.
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        self.assertEqual(sizes[0], RV.RiscvPageSizes.memory(self.S1GB))
+        self.assertLess(sizes[-1], RV.RiscvPageSizes.memory(self.S1GB))
+        self.assertEqual(solves.call_count, 1, "the page solve must not be retried under another policy")
+
+
+class TestRepeatedSourceLeaf(unittest.TestCase):
+    """Repeats of one source Page must declare the same leaf."""
+
+    def _build(self, second_leaf):
+        b = PageTableBuilder(rng=RandNum(seed=5), memory=_memory())
+        va = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        src = b.add_page(Page(space=va))
+        dst = b.add_page(Page(space=b.phys))
+        b.add_mapping(Mapping(src=b.add_page(Page(space=va)), dst=b.add_page(Page(space=b.phys)), pt_nodes=_leaf_nodes()))
+        b.add_mapping(Mapping(src=src, dst=dst, pt_nodes=_leaf_nodes()))
+        b.add_mapping(Mapping(src=src, dst=dst, pt_nodes={LEAF: PTNode(attrs=second_leaf)}))
+        return b.build()
+
+    def test_identical_repeat_builds(self):
+        self._build(_leaf_attrs())
+
+    def test_conflicting_repeat_raises(self):
+        with self.assertRaisesRegex(ValueError, "declared more than once"):
+            self._build({**_leaf_attrs(), "w": 0})
+
+
+class TestTwoStageAttrsGolden(unittest.TestCase):
+    """Packed PTE bits and emitted identity attrs of a two-stage build, pinned to the values
+    the flat-dict walker attrs produced."""
+
+    _ATTR_MASK = 0xFFC0_0000_0000_03FF
+
+    def _build(self):
+        b = PageTableBuilder(rng=RandNum(seed=11), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV48, stage=Stage.G))
+        vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+        cases = (
+            (0x10000, {}, {}, None),
+            (0xC0600000, {"w": 0, "d": 0}, {}, {"a": 0}),
+            (0x12000, {"w": Choice(preferred=0, alternatives=(1,))}, {}, None),
+            (0x40400000, {}, {1: PTNode(page=PTGPage(identity=True), attrs={"a": 1, "d": 1})}, None),
+            (0x80800000, {"g": 1}, {}, None),
+        )
+        for va_addr, leaf, extra, g_force in cases:
+            va = b.add_page(Page(space=vs, addr=AddrSpec(exact=va_addr)))
+            hpa = b.add_page(Page(space=b.phys))
+            gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+            level0 = PTGPage(identity=g_force is None, pt_nodes={LEAF: PTNode(attrs=g_force)} if g_force else {})
+            nodes = {LEAF: PTNode(attrs={**_leaf_attrs(), **leaf}), 0: PTNode(page=level0), 1: PTNode(page=PTGPage(identity=True)), **extra}
+            b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=nodes))
+            b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        bare = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        va = b.add_page(Page(space=bare, addr=AddrSpec(exact=0x7000)))
+        b.add_mapping(Mapping(src=va, dst=b.add_page(Page(space=b.phys)), pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1, "w": 0})}))
+        return b.build(), {"vs": vs, "g": g, "bare": bare}
+
+    def test_pte_bits_and_identity_attrs(self):
+        result, spaces = self._build()
+        defaults = PageAttrs(1).to_dict()
+        ptes, identities = {}, {}
+        for name, space in spaces.items():
+            view = result.space(space)
+            ptes[name] = collections.Counter((entry.level, entry.leaf, entry.value & self._ATTR_MASK) for table in view.tables() for entry in table.entries)
+            identities[name] = collections.Counter(
+                tuple(sorted((key, value) for key, value in identity.attrs.items() if key not in defaults or defaults[key] != value)) for identity in view.gstage_identities()
+            )
+        self.assertEqual(
+            ptes,
+            {
+                "vs": {(0, True, 0x4B): 1, (0, True, 0xCB): 1, (0, True, 0xCF): 2, (0, True, 0xEF): 1, (1, False, 0x1): 3, (1, False, 0xC1): 1, (2, False, 0x1): 4},
+                # Pointer counts follow where the frames land, not the attrs.
+                "g": {(0, True, 0x9F): 1, (0, True, 0xDF): 13, (1, False, 0x1): 13, (2, False, 0x1): 13, (3, False, 0x1): 5},
+                "bare": {(0, True, 0xDB): 1, (1, False, 0x1): 1, (2, False, 0x1): 1},
+            },
+        )
+        self.assertEqual(identities, {"vs": {}, "g": {(("a_level0", 0), ("u", 0)): 1, (("u", 0),): 7}, "bare": {}})
+
+
+class TestSharedNodeUwrx(unittest.TestCase):
+    """Queued g-stage U/R/W/X/A/D re-resolution leaves the attrs per-node writes did."""
+
+    S4KB, S2MB, S1GB = RV.RiscvPageSizes.S4KB, RV.RiscvPageSizes.S2MB, RV.RiscvPageSizes.S1GB
+
+    def _choice(self, preferred):
+        return Choice(preferred=preferred, alternatives=tuple(size for size in (self.S4KB, self.S2MB) if size != preferred))
+
+    def _page(self, mode, levels):
+        # A sentinel on every g-level key makes each write observable.
+        attrs = PageAttrs(0)
+        attrs.update({key: 7 for key in attrs.to_dict() if "_glevel" in key})
+        return _IdentityNamespace(
+            map=SimpleNamespace(paging_mode=mode, paging_g_mode=RV.RiscvPagingModes.SV48),
+            pagesize=self.S4KB,
+            gstage_leaf_pagesize=None,
+            attrs=attrs,
+            node_choices={},
+            gstage_node_pins={},
+            gstage_nodes={level: PTGPage(pagesize=self._choice(self.S4KB)) for level in levels},
+        )
+
+    def _resolve(self, mode, nodes, queued):
+        """Resolve ``nodes`` ((level, planned pagesize), in order) for one page's attrs."""
+        builder = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        page = self._page(mode, [level for level, _size in nodes])
+        uwrx = {} if queued else None
+        for level, pagesize in nodes:
+            builder._resolve_shared_node_choices([page], level, pagesize, uwrx=uwrx, ptg_choices={})
+        if queued:
+            _flush_uwrx_bits(uwrx)
+        return page.attrs.to_dict(), uwrx
+
+    def test_queued_geometries_replay_in_last_call_order(self):
+        # 4K then 2M then 4K again: the level-1 geometry's keys must end on its last write.
+        nodes = [(1, self.S4KB), (2, self.S2MB), (3, self.S4KB)]
+        immediate, _ = self._resolve(RV.RiscvPagingModes.SV48, nodes, queued=False)
+        queued, _ = self._resolve(RV.RiscvPagingModes.SV48, nodes, queued=True)
+        self.assertEqual(queued, immediate)
+        self.assertNotEqual(immediate, self._resolve(RV.RiscvPagingModes.SV48, nodes[:2], queued=False)[0])
+
+    def test_queued_geometries_keep_earlier_writes(self):
+        # A later 2M geometry writes no g-level-0 keys, so the earlier 4K ones must survive.
+        nodes = [(1, self.S4KB), (2, self.S2MB)]
+        immediate, _ = self._resolve(RV.RiscvPagingModes.SV48, nodes, queued=False)
+        queued, _ = self._resolve(RV.RiscvPagingModes.SV48, nodes, queued=True)
+        self.assertEqual(queued, immediate)
+        self.assertNotEqual(immediate, self._resolve(RV.RiscvPagingModes.SV48, nodes[1:], queued=False)[0])
+
+    def test_vs_disabled_writes_are_not_queued(self):
+        nodes = [(1, self.S2MB), (2, self.S4KB)]
+        immediate, _ = self._resolve(RV.RiscvPagingModes.DISABLE, nodes, queued=False)
+        queued, uwrx = self._resolve(RV.RiscvPagingModes.DISABLE, nodes, queued=True)
+        self.assertEqual(queued, immediate)
+        self.assertEqual(uwrx, {})
+
+    def _two_stage(self, level1, level2):
+        b = PageTableBuilder(rng=RandNum(seed=3), memory=_memory())
+        g = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g)
+        for i in range(3):
+            va = b.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000 + i * 0x200000)))
+            hpa = b.add_page(Page(space=b.phys))
+            gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+            nodes = {**_leaf_nodes(), 0: PTNode(page=PTGPage(pagesize=level1, identity=True)), 1: PTNode(page=PTGPage(pagesize=level2, identity=True))}
+            b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=nodes))
+            b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: PTNode(attrs={**_leaf_attrs(), "u": 1})}))
+        return b
+
+    def _built_attrs(self, level1, level2, queued):
+        b = self._two_stage(level1, level2)
+        resolve_nodes = PageTableBuilder._resolve_shared_node_choices
+
+        def immediate(builder, pages, level, planned_pagesize=None, **_queues):
+            return resolve_nodes(builder, pages, level, planned_pagesize)
+
+        with contextlib.nullcontext() if queued else mock.patch.object(PageTableBuilder, "_resolve_shared_node_choices", immediate):
+            b.build()
+        attrs, geometries = {}, set()
+        for space, page_map in b._page_maps.items():
+            for page in [*page_map.pages.values(), *page_map.pt_pages.values()]:
+                attrs[(space.stage, page.lin_addr)] = page.attrs.to_dict()
+                if len(page.resolved_gstage_pagesizes) > 1:
+                    geometries.add(tuple(sorted(page.resolved_gstage_pagesizes.items())))
+        return attrs, geometries
+
+    def test_two_stage_attrs_match_per_node_resolution(self):
+        cases = (
+            (self._choice(self.S2MB), self._choice(self.S4KB), True),
+            (self._choice(self.S4KB), self._choice(self.S4KB), False),
+            (self._choice(self.S2MB), self.S4KB, True),
+            (self._choice(self.S4KB), self._choice(self.S2MB), False),
+        )
+        for level1, level2, distinct in cases:
+            with self.subTest(level1=level1, level2=level2):
+                queued, geometries = self._built_attrs(level1, level2, queued=True)
+                immediate, _ = self._built_attrs(level1, level2, queued=False)
+                self.assertEqual(queued, immediate)
+                if distinct:
+                    self.assertIn(((1, self.S2MB), (2, self.S4KB)), geometries, "levels must resolve different G pagesizes")
+
+
+class TestPageSpan(unittest.TestCase):
+    """``Page.span``: a sub-page byte range carried at one offset through the mapping chain."""
+
+    S4KB = RV.RiscvPageSizes.S4KB
+    S2MB = RV.RiscvPageSizes.S2MB
+
+    def _single(self, span, seed=1, pagesize=RV.RiscvPageSizes.S4KB):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        va = b.add_page(Page(space=va_space, pagesize=pagesize))
+        pa = b.add_page(Page(space=b.phys, pagesize=pagesize, span=span))
+        b.add_mapping(Mapping(src=va, dst=pa, pt_nodes=_leaf_nodes()))
+        return b, va_space, va, pa
+
+    def _two_stage(self, vs_pagesize, g_pagesize, identity, span, seed=1):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+        g_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs_space = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g_space)
+        va = b.add_page(Page(space=vs_space, pagesize=vs_pagesize))
+        hpa = b.add_page(Page(space=b.phys, pagesize=g_pagesize, span=span))
+        gpa = b.add_page(Page(space=g_space, pagesize=g_pagesize, addr=AddrSpec(relation=SameAs(hpa)) if identity else AddrSpec()))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=_vs_leaf_nodes()))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes=_leaf_nodes()))
+        return b, vs_space, g_space, va, gpa, hpa
+
+    def _offset(self, result, page):
+        start, _size = result.span_of(page)
+        return start - result.address_of(page)[0]
+
+    def test_offset_is_aligned_and_inside_the_page(self):
+        offsets = set()
+        for seed in range(20):
+            b, _space, va, pa = self._single(Span(size=0x40, align=0x40), seed=seed)
+            result = b.build()
+            offset = self._offset(result, pa)
+            self.assertEqual(offset % 0x40, 0)
+            self.assertLessEqual(offset + 0x40, 0x1000)
+            self.assertEqual(result.span_of(pa)[1], 0x40)
+            offsets.add(offset)
+        self.assertGreater(len(offsets), 1, "the offset must be drawn, not fixed")
+
+    def test_va_and_pa_share_the_offset(self):
+        for seed in range(10):
+            b, va_space, va, pa = self._single(Span(size=0x100, align=0x10), seed=seed)
+            result = b.build()
+            va_start, size = result.span_of(va)
+            pa_start, _ = result.span_of(pa)
+            self.assertEqual(self._offset(result, va), self._offset(result, pa))
+            self.assertEqual(result.space(va_space).walk(va_start)[1], pa_start)
+            self.assertEqual(result.space(va_space).walk(va_start + size - 1)[1], pa_start + size - 1)
+
+    def test_pinned_offset(self):
+        b, _space, va, pa = self._single(Span(size=0x40, align=0x40, offset=0x7C0))
+        result = b.build()
+        self.assertEqual(self._offset(result, pa), 0x7C0)
+        self.assertEqual(self._offset(result, va), 0x7C0)
+
+    def test_unspanned_pages_report_none(self):
+        b, va_space, va, pa = self._single(None)
+        result = b.build()
+        self.assertIsNone(result.span_of(va))
+        self.assertIsNone(result.span_of(pa))
+
+    def test_bare_page_span_uses_its_reserve_size(self):
+        b = PageTableBuilder(rng=RandNum(seed=3), memory=_memory())
+        page = b.add_page(Page(space=b.phys, reserve_size=0x4000, span=Span(size=0x1000, align=0x1000, offset=0x3000)))
+        result = b.build()
+        self.assertEqual(result.span_of(page), (result.address(page) + 0x3000, 0x1000))
+
+    def test_masks_constrain_the_start(self):
+        for seed in range(20):
+            b, _space, va, pa = self._single(Span(size=0x40, align=0x1000, or_mask=0x10000), seed=seed, pagesize=self.S2MB)
+            start, _size = b.build().span_of(pa)
+            self.assertEqual(start & 0x10FFF, 0x10000)
+        for seed in range(20):
+            b, _space, va, pa = self._single(Span(size=0x40, align=0x40, and_mask=~0xFFFC0 & 0xFFFFFFFFFFFFFFFF, or_mask=0x100), seed=seed, pagesize=self.S2MB)
+            start, _size = b.build().span_of(pa)
+            self.assertEqual(start & 0xFFFFF, 0x100)
+
+    def test_extent_stays_in_the_page(self):
+        offsets = set()
+        for seed in range(20):
+            b, _space, va, pa = self._single(Span(size=0x40, align=0x40, extent=0x800), seed=seed)
+            offset = self._offset(b.build(), pa)
+            self.assertLessEqual(offset + 0x800, 0x1000)
+            offsets.add(offset)
+        self.assertGreater(len(offsets), 1)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            self._single(Span(size=0x40, extent=0x2000))[0].build()
+
+    def test_span_stays_in_reserved_bytes(self):
+        for seed in range(20):
+            b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+            space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+            va = b.add_page(Page(space=space, pagesize=self.S2MB))
+            pa = b.add_page(Page(space=b.phys, pagesize=self.S2MB, reserve_size=0x1000, span=Span(size=0x40, align=0x40)))
+            b.add_mapping(Mapping(src=va, dst=pa, pt_nodes=_leaf_nodes()))
+            self.assertLess(self._offset(b.build(), pa), 0x1000)
+
+    def test_deterministic(self):
+        def run(seed):
+            b, _space, va, pa = self._single(Span(size=0x20, align=0x8), seed=seed)
+            result = b.build()
+            return result.span_of(va), result.span_of(pa)
+
+        self.assertEqual(run(5), run(5))
+        self.assertNotEqual({run(seed) for seed in range(6)}, {run(5)})
+
+    def test_two_stage_offset_carries_va_gpa_hpa(self):
+        cases = ((self.S2MB, self.S4KB), (self.S4KB, self.S2MB), (self.S4KB, self.S4KB))
+        for vs_pagesize, g_pagesize in cases:
+            for identity in (True, False):
+                for seed in range(4):
+                    with self.subTest(vs=vs_pagesize.name, g=g_pagesize.name, identity=identity, seed=seed):
+                        b, vs_space, g_space, va, gpa, hpa = self._two_stage(vs_pagesize, g_pagesize, identity, Span(size=0x40, align=0x40), seed=seed)
+                        result = b.build()
+                        offset = self._offset(result, hpa)
+                        self.assertEqual(self._offset(result, gpa), offset)
+                        self.assertEqual(self._offset(result, va), offset)
+                        # Both leaves translate the span: the smaller of the two bounds it.
+                        self.assertLessEqual(offset + 0x40, 0x1000)
+                        va_start, size = result.span_of(va)
+                        gpa_start = result.space(vs_space).walk(va_start)[1]
+                        self.assertEqual(gpa_start, result.span_of(gpa)[0])
+                        self.assertEqual(result.space(g_space).walk(gpa_start + size - 1)[1], result.span_of(hpa)[0] + size - 1)
+
+    def test_span_larger_than_the_chain_leaf_is_rejected(self):
+        b, *_rest = self._two_stage(self.S4KB, self.S2MB, False, Span(size=0x40, offset=0x1000))
+        with self.assertRaisesRegex(ValueError, "smallest leaf"):
+            b.build()
+
+    def test_one_chain_has_one_span(self):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        va_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        va = b.add_page(Page(space=va_space, span=Span(size=8)))
+        pa = b.add_page(Page(space=b.phys, span=Span(size=8)))
+        b.add_mapping(Mapping(src=va, dst=pa, pt_nodes=_leaf_nodes()))
+        with self.assertRaisesRegex(ValueError, "two spans"):
+            b.build()
+
+
+class TestNeedsCrossing(unittest.TestCase):
+    """``Page.needs`` through the builder: any cross of page size and region sizes, one or two stages."""
+
+    S4KB = RV.RiscvPageSizes.S4KB
+    S2MB = RV.RiscvPageSizes.S2MB
+
+    @staticmethod
+    def _napot(size):
+        return MemoryRegion(size=size, align=size)
+
+    def _window(self, result, region):
+        base = result.region_base(region)
+        return base, base + region.size
+
+    def assertInside(self, inner, outer):
+        self.assertTrue(outer[0] <= inner[0] and inner[1] <= outer[1], f"[0x{inner[0]:x}, 0x{inner[1]:x}) not inside [0x{outer[0]:x}, 0x{outer[1]:x})")
+
+    def _span(self, result, page):
+        start, size = result.span_of(page)
+        return start, start + size
+
+    def _single(self, pagesize, needs, seed, unrelated=0, span=Span(size=0x40, align=0x40), memory=None):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=memory or _memory())
+        space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39))
+        va = b.add_page(Page(space=space, pagesize=pagesize))
+        pa = b.add_page(Page(space=b.phys, pagesize=pagesize, span=span, needs=needs))
+        b.add_mapping(Mapping(src=va, dst=pa, pt_nodes=_leaf_nodes()))
+        others = []
+        for _ in range(unrelated):
+            other_va = b.add_page(Page(space=space))
+            other_pa = b.add_page(Page(space=b.phys))
+            b.add_mapping(Mapping(src=other_va, dst=other_pa, pt_nodes=_leaf_nodes()))
+            others.append(other_pa)
+        return b, space, va, pa, others
+
+    def _check_va_span(self, result, space, va, regions):
+        va_start, size = result.span_of(va)
+        pa_start = result.space(space).walk(va_start)[1]
+        for region in regions:
+            self.assertInside((pa_start, pa_start + size), self._window(result, region))
+
+    def test_single_stage_crosses(self):
+        cases = (
+            (self.S4KB, {PMP: 0x40}),
+            (self.S4KB, {PMA: 0x10000}),
+            (self.S4KB, {PMA: 0x10000, PMP: 0x40}),
+            (self.S2MB, {PMA: 0x1000, PMP: 0x40}),
+            (self.S2MB, {PMA: 0x400000, PMP: 0x2000}),
+            (self.S4KB, {PMA: 0x100000, PMP: 0x10000}),
+        )
+        for pagesize, sizes in cases:
+            for seed in range(4):
+                with self.subTest(pagesize=pagesize.name, sizes=sizes, seed=seed):
+                    needs = {domain: self._napot(size) for domain, size in sizes.items()}
+                    b, space, va, pa, _ = self._single(pagesize, needs, seed)
+                    result = b.build()
+                    for region in needs.values():
+                        self.assertInside(self._span(result, pa), self._window(result, region))
+                    self._check_va_span(result, space, va, needs.values())
+
+    def test_page_straddles_fixed_regions(self):
+        pma = MemoryRegion(base=0x801FF000, size=0x1000)
+        pmp = MemoryRegion(base=0x801FE000, size=0x2000)
+        for seed in range(6):
+            b, space, va, pa, _ = self._single(self.S2MB, {PMA: pma, PMP: pmp}, seed)
+            result = b.build()
+            for region in (pma, pmp):
+                self.assertInside(self._span(result, pa), self._window(result, region))
+            self._check_va_span(result, space, va, (pma, pmp))
+
+    def test_unrelated_pages_and_frames_stay_out(self):
+        for seed in range(4):
+            needs = {PMA: self._napot(0x100000), PMP: self._napot(0x10000)}
+            b, space, va, pa, others = self._single(self.S4KB, needs, seed, unrelated=24)
+            result = b.build()
+            frames = [(table.backing_addr, table.backing_addr + 0x1000) for table in result.space(space).tables()]
+            pages = [(result.address(page), result.address(page) + 0x1000) for page in others]
+            for region in needs.values():
+                lo, hi = self._window(result, region)
+                for start, end in frames + pages:
+                    self.assertFalse(start < hi and lo < end, f"seed {seed}: [0x{start:x}, 0x{end:x}) is inside a needs-region")
+
+    def _two_stage(self, vs_pagesize, g_pagesize, identity, needs, seed):
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=_memory())
+        g_space = b.add_space(Space(paging_mode=RV.RiscvPagingModes.SV39, stage=Stage.G))
+        vs_space = declare_vs_root_identity(b, RV.RiscvPagingModes.SV39, g_space)
+        va = b.add_page(Page(space=vs_space, pagesize=vs_pagesize))
+        hpa = b.add_page(Page(space=b.phys, pagesize=g_pagesize, span=Span(size=0x40, align=0x40), needs=needs))
+        gpa = b.add_page(Page(space=g_space, pagesize=g_pagesize, addr=AddrSpec(relation=SameAs(hpa)) if identity else AddrSpec()))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes=_vs_leaf_nodes()))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes=_leaf_nodes()))
+        return b, vs_space, g_space, va, gpa, hpa
+
+    def test_two_stage(self):
+        for vs_pagesize, g_pagesize in ((self.S2MB, self.S4KB), (self.S4KB, self.S2MB)):
+            for identity in (True, False):
+                for seed in range(3):
+                    with self.subTest(vs=vs_pagesize.name, g=g_pagesize.name, identity=identity, seed=seed):
+                        needs = {PMA: self._napot(0x1000), PMP: self._napot(0x40)}
+                        b, vs_space, g_space, va, gpa, hpa = self._two_stage(vs_pagesize, g_pagesize, identity, needs, seed)
+                        result = b.build()
+                        va_start, size = result.span_of(va)
+                        gpa_start = result.space(vs_space).walk(va_start)[1]
+                        self.assertEqual(gpa_start, result.span_of(gpa)[0])
+                        hpa_start = result.space(g_space).walk(gpa_start)[1]
+                        self.assertEqual((hpa_start, hpa_start + size), self._span(result, hpa))
+                        for region in needs.values():
+                            self.assertInside((hpa_start, hpa_start + size), self._window(result, region))
+
+    def test_deterministic(self):
+        def run(seed):
+            needs = {PMA: self._napot(0x10000), PMP: self._napot(0x40)}
+            b, _space, va, pa, _ = self._single(self.S4KB, needs, seed, unrelated=4)
+            result = b.build()
+            return result.span_of(va), result.span_of(pa), tuple(result.region_base(region) for region in needs.values())
+
+        self.assertEqual(run(9), run(9))
+        self.assertGreater(len({run(seed) for seed in range(4)}), 1)
+
+    def test_coarse_span_in_a_small_interior(self):
+        for seed in range(40):
+            with self.subTest(seed=seed):
+                region = self._napot(0x40)
+                b, _space, _va, pa, _ = self._single(self.S2MB, {PMP: region}, seed, span=Span(size=0x40, align=0x1000))
+                result = b.build()
+                start, end = self._span(result, pa)
+                self.assertEqual(start % 0x1000, 0)
+                self.assertInside((start, end), self._window(result, region))
+
+    def test_interior_page_moves_off_a_same_domain_fixed_region(self):
+        memory = Memory.from_dict({"dram": {"dram0": {"address": "0x80000000", "size": "0x10000000", "cacheable": True, "configurable": True}}})
+        fixed = MemoryRegion(base=0x80000000, size=0x8000000)
+        for seed in range(12):
+            with self.subTest(seed=seed):
+                region = self._napot(0x40)
+                b, space, _va, pa, _ = self._single(self.S2MB, {PMP: region}, seed, memory=memory)
+                b.add_page(Page(space=b.phys, span=Span(size=0x40), needs={PMP: fixed}))
+                result = b.build()
+                self.assertFalse(fixed.base <= result.region_base(region) < fixed.base + fixed.size)
+
+    def test_nesting_a_region_with_plain_members_fails(self):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        shared = b.add_region(MemoryRegion(size=0x2000, align=0x2000))
+        host = MemoryRegion(size=0x100000, align=0x100000)
+        b.add_page(Page(space=b.phys, addr=AddrSpec(region=shared)))
+        b.add_page(Page(space=b.phys, span=Span(size=0x40), needs={PMA: shared, PMP: host}))
+        with self.assertRaisesRegex(RieMapError, "region / within members"):
+            b.build()
+
+    _SMALL = {"dram": {"dram0": {"address": "0x80000000", "size": "0x10000000", "cacheable": True, "configurable": True}}}
+
+    def _slot_contest(self, seed):
+        """A 64 MiB needs-region in one of four slots, and a page pinned by masks to slot 1."""
+        b = PageTableBuilder(rng=RandNum(seed=seed), memory=Memory.from_dict(self._SMALL))
+        region = self._napot(0x4000000)
+        b.add_page(Page(space=b.phys, span=Span(size=0x40), needs={PMA: region}))
+        b.add_page(Page(space=b.phys, pagesize=self.S2MB, addr=AddrSpec(and_mask=0x83FFFFFF, or_mask=0x84000000)))
+        return b, region
+
+    def test_a_bad_greedy_region_is_redrawn(self):
+        for seed in range(16):
+            with self.subTest(seed=seed):
+                b, region = self._slot_contest(seed)
+                self.assertNotEqual(b.build().region_base(region), 0x84000000)
+
+    def test_failures_name_the_needs_region(self):
+        memory = Memory.from_dict(self._SMALL)
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        b.add_page(Page(space=b.phys, span=Span(size=0x40), needs={PMA: self._napot(0x20000000)}))
+        with self.assertRaises(RieMapError) as caught:
+            b.build()
+        error = caught.exception.add_labels({PMA: "the PMA domain"})
+        self.assertRegex(str(error), "needs-region that contains 1 page.*attribute domain the PMA domain")
+        self.assertNotIn("needs_region_attempts", error.context, "a failure that drew nothing is not retried")
+
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=memory)
+        b.add_page(Page(space=b.phys, span=Span(size=0x40), needs={PMP: MemoryRegion(base=0x80000000, size=0x10000000)}))
+        b.add_page(Page(space=b.phys, pagesize=self.S2MB, span=Span(size=0x40), needs={PMP: self._napot(0x40)}))
+        with self.assertRaises(RieMapError) as caught:
+            b.build()
+        error = caught.exception.add_labels({PMP: "the PMP domain"})
+        self.assertRegex(str(error), "needs-region of the PMP domain inside the page clear of .*regions of one domain may not overlap")
+
+    def test_contradictions_fail(self):
+        with self.assertRaisesRegex(ValueError, "smaller than the page's span"):
+            self._single(self.S4KB, {PMP: self._napot(0x20)}, 1)[0].build()
+        disjoint = {PMA: MemoryRegion(base=0x80000000, size=0x1000), PMP: MemoryRegion(base=0x80400000, size=0x1000)}
+        with self.assertRaises(RieMapError):
+            self._single(self.S2MB, disjoint, 1)[0].build()
 
 
 if __name__ == "__main__":

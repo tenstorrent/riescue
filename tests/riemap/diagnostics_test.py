@@ -55,7 +55,7 @@ class TestRieMapDiagnostics(unittest.TestCase):
         self.assertTrue(issubclass(AddressSpaceExhausted, RieMapError))
         self.assertTrue(issubclass(PlanningExhausted, RieMapError))
 
-    def test_plain_addrgen_error_keeps_legacy_message(self):
+    def test_plain_addrgen_error_keeps_its_message(self):
         error = AddrGenError("could not allocate page")
         self.assertTrue(str(error).startswith("could not allocate page"))
         self.assertEqual(error.phase, FailurePhase.DECLARATION)
@@ -65,11 +65,12 @@ class TestRieMapDiagnostics(unittest.TestCase):
         page = Page(space)
         translator = SimpleNamespace(
             spaces_by_name={"map_os": space},
+            regions_by_id={},
             names_by_id={"page::map_os": ("data_lin", "data_phys")},
             addr_names_by_id={},
         )
 
-        labels = _failure_labels(translator, {"page::map_os": page})
+        labels = _failure_labels(translator, {"page::map_os": page}, {})
 
         self.assertEqual(labels[space], "address space 'map_os'")
         self.assertEqual(labels[page], "page::map_os (data_lin -> data_phys)")

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from riescue.compliance import BringupMode
-from riescue.compliance.config import ResourceBuilder
 from riescue.lib.toolchain import Toolchain, Whisper, Spike
 from tests.cli_tests.riescuec.base import BaseRiescueCTest
 
@@ -28,7 +27,7 @@ class BasicTest(BaseRiescueCTest):
         """
         Check that multiple runs of BringupMode have unique RandNum instances.
         """
-        resource = ResourceBuilder().build(seed=0, run_dir=self.test_dir)
+        resource = self.spike_resource_builder().build(seed=0, run_dir=self.test_dir)
         toolchain = self.default_toolchain()
         resource.include_instrs = ["add"]
         runner = BringupMode(self.test_dir)
@@ -44,7 +43,7 @@ class BasicTest(BaseRiescueCTest):
         This is needed for library code to work. Want to check that abitrary Resource passed in works
         """
 
-        resource = ResourceBuilder().build(seed=0, run_dir=self.test_dir)
+        resource = self.spike_resource_builder().build(seed=0, run_dir=self.test_dir)
         resource.testcase_name = "add_test"
         resource.include_instrs = ["add"]
         runner = BringupMode(self.test_dir)
@@ -77,7 +76,7 @@ class BasicTest(BaseRiescueCTest):
             json.dump(bringup_test, f)
             bringup_json_path = Path(f.name)
 
-        resource = runner.configure(seed=0, bringup_test_json=bringup_json_path)
+        resource = runner.configure(seed=0, bringup_test_json=bringup_json_path, cl_args=self.spike_cl_args())
         self.assertIn("m_ext", resource.include_extensions)
         resource.include_instrs = ["add"]
         test = runner.generate(resource, toolchain=self.default_toolchain())
@@ -100,7 +99,7 @@ class BasicTest(BaseRiescueCTest):
         with open(bringup_json, "w") as f:
             json.dump(bringup_test, f)
             bringup_json_path = Path(f.name)
-        test_elf = runner.run(bringup_test_json=bringup_json_path, seed=0, toolchain=self.default_toolchain())
+        test_elf = runner.run(bringup_test_json=bringup_json_path, seed=0, cl_args=self.spike_cl_args(), toolchain=self.default_toolchain())
         self.check_valid_elf(test_elf)
 
 

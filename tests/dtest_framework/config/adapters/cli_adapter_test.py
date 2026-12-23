@@ -11,7 +11,6 @@ import riescue.lib.enums as RV
 from riescue.dtest_framework.config.builder import FeatMgrBuilder
 from riescue.dtest_framework.config.adapaters import CliAdapter
 from riescue.dtest_framework.config.cmdline import add_arguments
-from riescue.dtest_framework.lib.pma import legacy_pma, legacy_pbmt, no_routing_on_pma, set_legacy_pma, set_legacy_pbmt
 from riescue.lib.rand import RandNum
 
 
@@ -47,6 +46,61 @@ class CliAdapterTest(unittest.TestCase):
         result = self.adapter.apply(self.builder, args)
         self.assertEqual(result.featmgr.num_cpus, 1)
         self.assertIsNotNone(result.mp)
+
+    def test_set_trigger(self):
+        """--set_trigger sets the count, keeps the default types and turns on GPR save/restore"""
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=[])).featmgr
+        self.assertEqual(result.set_trigger, 0)
+        self.assertFalse(result.save_restore_gprs)
+
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--set_trigger", "5"])).featmgr
+        self.assertEqual(result.set_trigger, 5)
+        self.assertEqual(result.set_trigger_types, ("load", "store", "load_store", "icount"))
+        self.assertTrue(result.save_restore_gprs)
+
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--set_trigger", "2", "--set_trigger_types", "execute, icount"])).featmgr
+        self.assertEqual(result.set_trigger_types, ("execute", "icount"))
+
+    def test_tb_trigger_points(self):
+        """--tb_trigger_* set the counts and turn on GPR save/restore"""
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_pcs", "2", "--tb_trigger_stores", "1"])).featmgr
+        self.assertEqual((result.tb_trigger_pcs, result.tb_trigger_loads, result.tb_trigger_stores), (2, 0, 1))
+        self.assertTrue(result.save_restore_gprs)
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_pcs", "4", "--tb_trigger_loads", "1", "--tb_trigger_stores", "3"])).featmgr
+        self.assertEqual((result.tb_trigger_pcs, result.tb_trigger_loads, result.tb_trigger_stores), (4, 1, 3))
+        self.assertFalse(self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_pcs", "0"])).featmgr.save_restore_gprs)
+
+    def test_tb_trigger_points_limits(self):
+        """Negative counts and counts beyond the trigger slots (4 execute, 4 load/store) are rejected on the command line"""
+        for args in (["--tb_trigger_loads", "-1"], ["--tb_trigger_pcs", "5"], ["--tb_trigger_loads", "5"], ["--tb_trigger_loads", "3", "--tb_trigger_stores", "2"], ["--tb_trigger_stores", "5"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=args))
+
+    def test_tb_trigger_points_address_and_stride(self):
+        """--tb_trigger_points_addr overrides the cpuconfig base; --tb_trigger_points_stride must be a power of two of at least one block"""
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_pcs", "1"])).featmgr
+        self.assertEqual((result.tb_trigger_points_addr_override, result.tb_trigger_points_stride), (None, 0x200))
+        args = ["--tb_trigger_pcs", "1", "--tb_trigger_points_addr", "0x9071000", "--tb_trigger_points_stride", "0x400"]
+        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=args)).featmgr
+        self.assertEqual((result.tb_trigger_points_addr_override, result.tb_trigger_points_stride), (0x9071000, 0x400))
+        for bad in (["--tb_trigger_points_stride", "0x100"], ["--tb_trigger_points_stride", "0x300"], ["--tb_trigger_points_addr", "0x9070004"], ["--tb_trigger_points_addr", "0"]):
+            with self.subTest(args=bad), self.assertRaises(ValueError):
+                self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_pcs", "1", *bad]))
+        with self.assertLogs("riescue.dtest_framework.config.adapaters.cli_adapter", level="WARNING") as logs:
+            self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--tb_trigger_points_stride", "0x400"]))
+        self.assertTrue(any("have no effect without --tb_trigger_pcs" in line for line in logs.output), logs.output)
+
+    def test_set_trigger_types_without_set_trigger_warns(self):
+        """--set_trigger_types alone arms nothing: say so instead of ignoring it silently"""
+        for args in (["--set_trigger_types", "execute"], ["--set_trigger", "0", "--set_trigger_types", "execute"]):
+            with self.subTest(args=args), self.assertLogs("riescue.dtest_framework.config.adapaters.cli_adapter", level="WARNING") as logs:
+                self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=args))
+            self.assertTrue(any("--set_trigger_types has no effect without --set_trigger" in line for line in logs.output), logs.output)
+
+    def test_set_trigger_rejects_bad_arguments(self):
+        for args in (["--set_trigger", "-1"], ["--set_trigger", "2", "--set_trigger_types", "execute,etrigger"], ["--set_trigger", "2", "--set_trigger_types", ","]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=args))
 
     def test_hart_ids_infers_num_cpus(self):
         """--hart_ids without --num_cpus sets num_cpus to the list length"""
@@ -190,20 +244,34 @@ class CliAdapterTest(unittest.TestCase):
 
     def test_store_true_flags_set_correctly(self):
         """Test store_true flags are properly transferred"""
-        args = self.parser.parse_args(args=["--tohost_nonzero_terminate", "--single_assembly_file", "--force_alignment", "--c_used", "--big_endian"])
+        args = self.parser.parse_args(args=["--tohost_nonzero_terminate", "--single_assembly_file", "--force_alignment", "--big_endian"])
         result = self.adapter.apply(self.builder, args).featmgr
         self.assertTrue(result.tohost_nonzero_terminate)
         self.assertTrue(result.single_assembly_file)
         self.assertTrue(result.force_alignment)
-        self.assertTrue(result.c_used)
         self.assertTrue(result.big_endian)
 
-    def test_mutually_exclusive_bss_flags(self):
-        """Test small_bss and big_bss can be set simultaneously (no mutual exclusion)"""
-        args = self.parser.parse_args(args=["--small_bss", "--big_bss"])
+    def test_link_obj_and_link_lib_flags(self):
+        args = self.parser.parse_args(args=["--link_obj", "foo.o", "--link_obj", "libbar.a", "--link_lib", "m", "--link_lib", "gcc"])
         result = self.adapter.apply(self.builder, args).featmgr
-        self.assertTrue(result.small_bss)
-        self.assertTrue(result.big_bss)
+        self.assertEqual([str(p) for p in result.link_objs], ["foo.o", "libbar.a"])
+        self.assertEqual(result.link_libs, ["m", "gcc"])
+        self.assertTrue(result.save_restore_gprs)
+
+    def test_link_obj_rejects_other_suffixes(self):
+        for name in ("script.ld", "helper.c", "helper"):
+            with self.subTest(name=name):
+                args = self.parser.parse_args(args=["--link_obj", name])
+                with self.assertRaises(ValueError):
+                    self.adapter.apply(self.builder, args)
+
+    def test_link_lib_alone_enables_link_sections(self):
+        args = self.parser.parse_args(args=["--link_lib", "m"])
+        result = self.adapter.apply(self.builder, args).featmgr
+        self.assertEqual(result.link_objs, [])
+        self.assertEqual(result.link_libs, ["m"])
+        self.assertTrue(result.uses_link_sections())
+        self.assertTrue(result.save_restore_gprs)
 
     def test_complex_virtualization_setup(self):
         """Test complex virtualization environment setup"""
@@ -363,53 +431,3 @@ class CliAdapterTest(unittest.TestCase):
             self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--num_pmas", "16", "--shift_pma_on_load", "8"]))
         result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--num_pmas", "16", "--shift_pma_on_load", "7"])).featmgr
         self.assertEqual(result.shift_pma_on_load, 7)
-
-    def test_legacy_pma_defaults_off(self):
-        """No cpuconfig and no flag: Babylon semantics, so bit 8 is reserved read-only-zero"""
-        self.addCleanup(set_legacy_pma, legacy_pma())
-        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=[])).featmgr
-        self.assertFalse(result.legacy_pma)
-        self.assertFalse(legacy_pma())
-        self.assertTrue(no_routing_on_pma())
-
-    def test_legacy_pma_flag(self):
-        """--legacy_pma latches the process-wide policy, and a rerun without it clears rather than inherits"""
-        self.addCleanup(set_legacy_pma, legacy_pma())
-
-        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--legacy_pma"])).featmgr
-        self.assertTrue(result.legacy_pma)
-        self.assertTrue(legacy_pma())
-        self.assertFalse(no_routing_on_pma(), "routing must be live on a legacy_pma target")
-
-        self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=[]))
-        self.assertFalse(legacy_pma())
-
-    def test_legacy_pma_override_beats_cpuconfig(self):
-        """The flags are tri-state: absent leaves the cpuconfig value, --no_legacy_pma forces it off"""
-        self.addCleanup(set_legacy_pma, legacy_pma())
-
-        builder = FeatMgrBuilder()
-        builder.featmgr.legacy_pma = True  # stands in for mmap.pma.legacy_pma, applied by CpuConfigAdapter first
-        self.assertTrue(self.adapter.apply(builder, self.parser.parse_args(args=[])).featmgr.legacy_pma)
-
-        builder = FeatMgrBuilder()
-        builder.featmgr.legacy_pma = True
-        self.assertFalse(self.adapter.apply(builder, self.parser.parse_args(args=["--no_legacy_pma"])).featmgr.legacy_pma)
-        self.assertFalse(legacy_pma())
-
-    def test_legacy_pbmt_defaults_on_and_flags_latch(self):
-        """legacy_pbmt defaults on; --no_legacy_pbmt clears it and --legacy_pbmt overrides a cpuconfig false"""
-        self.addCleanup(set_legacy_pbmt, legacy_pbmt())
-
-        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=[])).featmgr
-        self.assertTrue(result.legacy_pbmt)
-        self.assertTrue(legacy_pbmt())
-
-        result = self.adapter.apply(FeatMgrBuilder(), self.parser.parse_args(args=["--no_legacy_pbmt"])).featmgr
-        self.assertFalse(result.legacy_pbmt)
-        self.assertFalse(legacy_pbmt())
-
-        builder = FeatMgrBuilder()
-        builder.featmgr.legacy_pbmt = False
-        self.assertTrue(self.adapter.apply(builder, self.parser.parse_args(args=["--legacy_pbmt"])).featmgr.legacy_pbmt)
-        self.assertTrue(legacy_pbmt())

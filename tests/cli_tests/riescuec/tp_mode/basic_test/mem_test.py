@@ -34,7 +34,7 @@ class MemoryGeneratorTest(BasicTestBase):
     def test_basic_load(self):
         "Basic test that checks memory + load work"
         steps = self.simple_load_steps()
-        self.run_test("test_basic_load", steps, "rv32i")
+        self.run_test("test_basic_load", steps, ("i",))
 
     def simple_store_steps(self) -> list[Any]:
         """Return simple store steps"""
@@ -47,7 +47,7 @@ class MemoryGeneratorTest(BasicTestBase):
     def test_basic_store(self):
         "Basic test that checks memory + store work"
         steps = self.simple_store_steps()
-        self.run_test("test_basic_store", steps, "rv32i")
+        self.run_test("test_basic_store", steps, ("i",))
 
     def simple_memory_arithmetic_steps(self) -> list[Any]:
         """Return simple memory arithmetic steps"""
@@ -60,7 +60,7 @@ class MemoryGeneratorTest(BasicTestBase):
 
     def test_basic_memory_with_arithmetic(self):
         steps = self.simple_memory_arithmetic_steps()
-        text = self.run_test("test_basic_memory_with_arithmetic", steps, "rv32i")
+        text = self.run_test("test_basic_memory_with_arithmetic", steps, ("i",))
 
     def simple_load_store_chain_steps(self) -> list[Any]:
         """Return simple load store chain steps"""
@@ -77,7 +77,7 @@ class MemoryGeneratorTest(BasicTestBase):
         Test load , operate on value, store value
         """
         steps = self.simple_load_store_chain_steps()
-        self.run_test("test_basic_load_store_chain", steps, "rv32i")
+        self.run_test("test_basic_load_store_chain", steps, ("i",))
 
     def simple_load_store_chain_rv64ima_steps(self) -> list[Any]:
         """Return simple load store chain steps"""
@@ -94,7 +94,7 @@ class MemoryGeneratorTest(BasicTestBase):
         Test load , operate on value, store value
         """
         steps = self.simple_load_store_chain_rv64ima_steps()
-        self.run_test("test_basic_load_store_chain_rv64ima", steps, "rv64imafd")
+        self.run_test("test_basic_load_store_chain_rv64ima", steps, ("i", "m", "a", "f", "d"))
 
 
 if __name__ == "__main__":

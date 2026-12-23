@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional, Any, Union
+from typing import Optional, Any, Mapping, Union
 from dataclasses import dataclass, field
 
-from coretp.rv_enums import PageSize, PageFlags
+from coretp.rv_enums import PageSize, PageFlags, Pbmt, PteFrame
+from coretp.step import PmaSpec, PmpSpec
 
 from .base import AssemblyBase
+from .placement import data_keys, format_keys, page_table_keys
 
 
 @dataclass
@@ -33,10 +35,14 @@ class Page(AssemblyBase):
     name: str
     size: int = 0x1000
     start_addr: Optional[int] = None
+    lin_addr: Optional[int] = None  #: Fixed VA of the region (``fixed_addr`` on its linear ``;#random_addr``)
     #: When set, this page aliases another page's physical address: it shares this ``phys_name``
     #: (so both VAs map to one PA) and emits only its own linear ``;#random_addr`` -- the source
     #: page owns the physical ``;#random_addr`` and the section/data.
     aliased_phys_name: Optional[str] = None
+    #: Shared GPA name (``guest_phys_name=`` on the first ``;#page_mapping``): pages naming the same
+    #: ``guest_phys_name`` share one guest-physical address.
+    guest_phys_name: Optional[str] = None
     alignment: Optional[int] = None
     pma_config: Optional[dict[str, Any]] = None
     page_size: Optional[Union[PageSize, tuple[PageSize, ...]]] = None
@@ -52,6 +58,11 @@ class Page(AssemblyBase):
     phys_alignment: Optional[int] = None  #: Override physical address alignment (e.g. 0x200000 for 2MB superpage promotion)
     buffer_page: bool = True  #: Indicates that the memory isn't shared with other tests and memory after shouldn't be accessed. Adds a buffer page after the memory.
     secure: bool = False  #: Whether memory should be allocated from the secure region (sets PA bit 55)
+    pmp: Optional[PmpSpec] = None  #: PMP region the data is placed in
+    pma: Optional[PmaSpec] = None  #: PMA region the data is placed in
+    pbmt: Optional[Union[Pbmt, tuple[Pbmt, ...]]] = None  #: Leaf PBMT; a tuple is per page
+    pte_pmp: Mapping[PteFrame, PmpSpec] = field(default_factory=dict)  #: PMP regions of page-table frames
+    pte_pma: Mapping[PteFrame, PmaSpec] = field(default_factory=dict)  #: PMA regions of page-table frames
 
     # VS-stage non-leaf attributes
     nonleaf_flags: Optional[PageFlags] = None
@@ -284,18 +295,26 @@ class Page(AssemblyBase):
 
         or_mask = self.or_mask
 
-        lin_size = size + 0x1000 if self.buffer_page else size  # just make the VM a bit larger than the actual memory, and don't map it
+        # just make the VM a bit larger than the actual memory, and don't map it; a fixed VA gets exactly its size
+        lin_size = size + 0x1000 if self.buffer_page and self.lin_addr is None else size
+        if self.lin_addr is not None and self.start_addr is not None:
+            raise ValueError(f"Page {self.name}: a fixed VA needs a random_addr, not start_addr")
         if self.start_addr is None:
             lin = f";#random_addr(name={self.name},  type=linear, size=0x{lin_size:x}, and_mask={and_mask}"
+            if self.lin_addr is not None:
+                lin += f", fixed_addr=0x{self.lin_addr:x}"
             phys = f";#random_addr(name={self.phys_name},  type=physical, size=0x{size:x}, and_mask={and_mask}"
             if or_mask:
                 lin += f", or_mask={or_mask}"
                 phys += f", or_mask={or_mask}"
             if self.secure:
                 phys += ", secure=1"
+            phys += format_keys(data_keys(self.pmp, self.pma))
             # code.append(f";#random_addr(name={self.name},  type=linear, size=0x{size:x}, and_mask={and_mask}")
             # code.append(f";#random_addr(name={self.phys_name},  type=physical, size=0x{self.size:x}, and_mask={and_mask}, or_mask={or_mask})")
         else:
+            if self.pmp is not None or self.pma is not None:
+                raise ValueError(f"Page {self.name}: pmp/pma placement needs a solver-drawn PA, not start_addr")
             lin = f";#reserve_memory(name={self.name}, start_addr=0x{self.start_addr:x},  type=linear, size=0x{lin_size:x}"
             phys = f";#reserve_memory(name={self.phys_name}, start_addr=0x{self.start_addr:x},  type=physical, size=0x{size:x}"
             if or_mask:
@@ -314,12 +333,19 @@ class Page(AssemblyBase):
         if self.aliased_phys_name is None:
             code.append(phys + ")")
 
+        pbmts = self.pbmt if isinstance(self.pbmt, tuple) else (self.pbmt,) * pages_to_generate
+        if len(pbmts) != pages_to_generate:
+            raise ValueError(f"Page {self.name}: pbmt has {len(pbmts)} values for {pages_to_generate} pages")
+        pt_keys = format_keys(page_table_keys(self.pte_pmp, self.pte_pma))
+
         for i in range(pages_to_generate):
             if i == 0:
                 # First page uses base names and calculated page size
                 lin_name = self.name
                 phys_name = self.phys_name
                 page_mapping_str = f"lin_name={lin_name}, phys_name={phys_name}"
+                if self.guest_phys_name is not None:
+                    page_mapping_str += f", guest_phys_name={self.guest_phys_name}"
                 page_mapping_str += f", pagesize=[{first_page_size_str}]"
 
                 if page_flags_str:
@@ -365,6 +391,10 @@ class Page(AssemblyBase):
                 if page_flags_str:
                     page_mapping_str += f", {page_flags_str}"
 
+            pbmt = pbmts[i]
+            if pbmt is not None:
+                page_mapping_str += f", pbmt={int(pbmt)}"
+            page_mapping_str += pt_keys
             code.append(f";#page_mapping({page_mapping_str})")
 
         if self.alignment is not None:

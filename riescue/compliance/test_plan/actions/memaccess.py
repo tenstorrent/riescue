@@ -117,9 +117,9 @@ class MemAccessAction(Action):
             # If Extension.A is specified, filter for atomic instructions (ATOMIC category)
             # Otherwise, use regular LOAD/STORE instructions
             if self.extension == Extension.A:
-                instruction_choices = ctx.instruction_catalog.filter(category=Category.ATOMIC, exclude_extensions=Extension.SVINVAL)
+                instruction_choices = ctx.pick_candidates(category=Category.ATOMIC, exclude_extensions=Extension.SVINVAL)
             else:
-                instruction_choices = ctx.instruction_catalog.filter(category=Category.LOAD | Category.STORE, exclude_extensions=Extension.SVINVAL)
+                instruction_choices = ctx.pick_candidates(category=Category.LOAD | Category.STORE, exclude_extensions=Extension.SVINVAL)
             return ctx.rng.choice(instruction_choices)
 
     def pick_instruction(self, ctx: LoweringContext) -> Instruction:

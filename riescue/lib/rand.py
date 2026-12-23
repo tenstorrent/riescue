@@ -393,7 +393,7 @@ class RandomDistribution(abc.ABC):
 
 class RandomUniform(RandomDistribution):
     def random(self) -> float:
-        return self.rand.uniform(0.0, 1.0)
+        return self.rand.random()
 
 
 class RandomTriangular(RandomDistribution):

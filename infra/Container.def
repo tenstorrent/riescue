@@ -40,7 +40,6 @@ Stage: devel
         sphinx-rtd-theme \
         flake8 \
         black \
-        intervaltree \
         coverage \
         venv_pack \
         pyright[nodejs] \

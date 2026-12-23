@@ -201,7 +201,7 @@ class Legalizer:
                         raise ValueError(f"Destination {producer_instr} has no destination")
                     if producer_dest.type == src.type:
                         continue  # if cast is not needed just continue
-                    cast_instr_choices = ctx.instruction_catalog.filter(
+                    cast_instr_choices = ctx.pick_candidates(
                         destination_type=src.type,
                         source_type=producer_dest.type,
                         category=Category.CAST,

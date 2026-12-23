@@ -68,7 +68,7 @@ class AssemblyGenerator(ABC):
 
         self.hartid_reg = "s1"
         self.csr_manager: Optional[CsrManagerInterface] = None
-        self.xlen: RV.Xlen = RV.Xlen.XLEN64
+        self.xlen: RV.Xlen = self.featmgr.xlen
 
         self.scratch_reg: str  #: Trap handler scratch register - used to store hart-local storage pointer (tp)
         # Assume machine mode
@@ -131,19 +131,16 @@ class AssemblyGenerator(ABC):
         :param to_priv: Privilege level to switch to
         :param jump_label: Label to jump to after switching privilege
         :param jump_register: Register to jump to after switching privilege if jump_label is not provided
-        :param pre_xret: Optional assembly instruction to execute before xret, e.g. barrier code
+        :param pre_xret: Optional assembly to execute immediately before the xret, e.g. barrier code. It is emitted after xepc/xstatus
+            (and hstatus) are set up, so it may freely use ``t0``, ``x1`` and ``jump_register``, but must not modify xepc, xstatus or hstatus.
         :param switch_to_vs: Whether to switch to VS-mode
         """
 
-        code = ""
         xepc_csr = ""
         xstatus_csr = ""
         xret_instr = ""
         post_xpp_code = ""
 
-        code = ""
-        if pre_xret:
-            code += pre_xret + "\n"
         code = f"# Switch from {from_priv.name.lower()} to {to_priv.name.lower()} mode\n"
 
         # | xPP[12:11] | Privilege  |
@@ -218,6 +215,8 @@ class AssemblyGenerator(ABC):
                 csrrs x0, hstatus, x1
             """
 
+        if pre_xret:
+            code += pre_xret + "\n"
         code += xret_instr + "\n"
         return code
 
@@ -436,6 +435,24 @@ class AssemblyGenerator(ABC):
                     mv tp, a0
                 """
         return get_tp
+
+    def pte_walk_ecall_stub(self, va: str, level: int, g_level: int, napot_bytes: int, syscall: str) -> str:
+        """Fill this hart's ``pte_access_flags`` and ecall into the PTE walker.
+
+        Hart-local so MP harts don't race on the argument block. Clobbers x31, t0, tp, a0
+        (and t1 in S/U via get_hart_context); t2 (the ``;#write_pte`` value) is preserved.
+        """
+        flags = self.variable_manager.get_variable("pte_access_flags")
+        code = "\n" + self.get_hart_context()
+        for index, value in enumerate((va, level, g_level, napot_bytes)):  # VA, level, g_level (-1 = none), Svnapot byte offset
+            code += f"\nli t0, {value}\n" + flags.store(src_reg="t0", index=index)
+        code += f"\nli x31, {syscall}\necall\n"
+        return code
+
+    def trigger_shadow_store(self, index: int, tdata1_val: int) -> str:
+        """Shadow the armed tdata1 for trigger ``index`` in this hart's context. Clobbers t2, x31, tp, a0."""
+        shadow = self.variable_manager.get_variable("trigger_saved_tdata1")
+        return "\n" + self.get_hart_context() + f"\nli t2, 0x{tdata1_val:x}\n" + shadow.store(src_reg="t2", index=index) + "\n"
 
     def csr_ecall_stub(self, csr_id: int, syscall: str, flag_name: str, value_insn: str = "") -> str:
         """Single source for the CSR-via-ecall jump-table stub.

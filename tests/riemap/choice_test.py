@@ -42,6 +42,9 @@ class TestChoice(unittest.TestCase):
             alternatives=({"pbmt": 1, "r": 1, "w": 0},),
         )
         self.assertIn(resolve_common_choice([first, second]), first.options)
+        # Unhashable variants still count every repeat.
+        self.assertEqual(resolve_common_choice([first, second, second]), second.preferred)
+        self.assertEqual(resolve_common_choice([first, first, second]), first.preferred)
 
 
 if __name__ == "__main__":

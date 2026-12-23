@@ -12,7 +12,8 @@ import unittest
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 from riescue.riemap.memory import Memory
-from riescue.riemap.builder import PageTableBuilder
+from riescue.riemap.builder import PageTableBuilder, _span_index
+from riescue.riemap.errors import RieMapError
 from riescue.riemap.request import AddrSpec, LEAF, Mapping, Page, PTGPage, PTNode, SameAs, Space, Stage
 from tests.riemap.root_policy import declare_vs_root_identity
 
@@ -241,14 +242,7 @@ class TestRootFrameGeometryAndVisibility(unittest.TestCase):
             def add_raw_pt_page(self, **kwargs):
                 emitted.append(kwargs)
 
-        b._planned_explicit_spans = {
-            g: [
-                (
-                    0x8001_0000,
-                    0x8001_1000,
-                )
-            ]
-        }
+        b._planned_explicit_spans = {g: _span_index([(0x8001_0000, 0x8001_1000)])}
         identity_key = (
             g,
             0x8001_0000,
@@ -478,6 +472,22 @@ class TestSynthesizedVsRootFrame(unittest.TestCase):
             b.build()
         self.assertEqual((len(b.pages), len(b.mappings)), (pages_before, mappings_before), "a failed build must roll back the synthesized root declarations")
         self.assertNotIn(vs, b._declared_roots)
+
+    def test_a_failure_names_the_root_frames_it_declared(self):
+        b = PageTableBuilder(rng=RandNum(seed=1), memory=_memory())
+        g = b.add_space(Space(paging_mode=SV39, stage=Stage.G))
+        vs = b.add_space(Space(paging_mode=SV39, stage=Stage.VS))
+        va = b.add_page(Page(space=vs, addr=AddrSpec(exact=0x3000)))
+        hpa = b.add_page(Page(space=b.phys))
+        gpa = b.add_page(Page(space=g, addr=AddrSpec(relation=SameAs(hpa))))
+        b.add_mapping(Mapping(src=va, dst=gpa, pt_nodes={LEAF: _leaf_node()}))
+        b.add_mapping(Mapping(src=gpa, dst=hpa, pt_nodes={LEAF: _leaf_node()}))
+        with self.assertRaises(RieMapError) as ctx:
+            b.build()
+        labels = {str(label) for label in ctx.exception.labels.values()}
+        self.assertIn("page-table root frame of vs-stage SV39 space", labels)
+        self.assertIn("host-physical backing of page-table root frame of vs-stage SV39 space", labels)
+        self.assertIn("page-table root frame of g-stage SV39 space", labels)
 
 
 if __name__ == "__main__":

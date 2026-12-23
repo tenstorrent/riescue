@@ -13,7 +13,10 @@ The generator supports multiple physical memory regions through the ``mmap``
 field. Each entry is either an ``[low, high]`` array (normal memory) or a
 ``{"low": ..., "high": ..., "secure": true}`` object (secure memory). Secure
 regions are used for page-table node placement when ``secure_pt_probability`` is
-set on a space; bit 55 is set internally on addresses allocated from them. Every
+set on a space, and for the root frame (satp / hgatp, or the HPA backing a vsatp
+root) when ``secure_root_pt_probability`` is; bit 55 is set internally on addresses
+allocated from them. The root key is separate and defaults to 0 because a secure root
+makes the whole space untranslatable once secure accesses are disabled. Every
 region has to fit the fixed 52-bit physical width this frontend builds with (see
 :func:`generate_page_tables`), so a secure region is an ordinary low range -- not a
 bit-55 one, which nothing could be allocated from.
@@ -29,6 +32,7 @@ Example config::
             "space1": {
                 "paging_mode": "sv39",
                 "secure_pt_probability": 50,
+                "secure_root_pt_probability": 100,
                 "pages": [...]
             }
         }
@@ -69,9 +73,6 @@ from riescue.riemap.resolve import (
 )
 
 log = logging.getLogger(__name__)
-
-# Bit 55 marks a PA that targets secure memory (set on secure pages' output PA).
-_SECURE_BIT = 0x0080000000000000
 
 # RV64's widest physical address is 56 bits (a 44-bit PPN plus a 12-bit offset), and a
 # region boundary is a page boundary. An mmap ``high`` is exclusive, so the top of the
@@ -284,6 +285,7 @@ class SpaceConfig:
     paging_mode: Union[str, List[str], List[WeightedValue]] = "sv39"
     gstage_paging_mode: Union[str, List[str], List[WeightedValue]] = "sv39"
     secure_pt_probability: int = 0
+    secure_root_pt_probability: int = 0
 
     def __post_init__(self):
         """Validate space configuration."""
@@ -333,9 +335,11 @@ class SpaceConfig:
         paging_mode = cls._deserialize_paging_mode(data_copy.get("paging_mode", "sv39"))
         gstage_paging_mode = cls._deserialize_paging_mode(data_copy.get("gstage_paging_mode", "sv39"))
 
-        secure_pt_probability = data_copy.pop("secure_pt_probability", 0)
-        if isinstance(secure_pt_probability, bool) or not isinstance(secure_pt_probability, int) or not (0 <= secure_pt_probability <= 100):
-            raise ValueError(f"secure_pt_probability must be an integer in [0, 100], got {secure_pt_probability}")
+        for key in ("secure_pt_probability", "secure_root_pt_probability"):
+            probability = data_copy.pop(key, 0)
+            if isinstance(probability, bool) or not isinstance(probability, int) or not (0 <= probability <= 100):
+                raise ValueError(f"{key} must be an integer in [0, 100], got {probability}")
+            data_copy[key] = probability
 
         # ``twostage`` selects the whole translation topology, so an approximate truth
         # value (0/1, "false") is a config the author did not verify. Demand the JSON
@@ -344,14 +348,13 @@ class SpaceConfig:
             raise ValueError(f"twostage must be a JSON boolean (true or false), got {data_copy['twostage']!r}")
 
         # Check for unknown fields
-        known_fields = {"twostage", "paging_mode", "gstage_paging_mode"}
+        known_fields = {"twostage", "paging_mode", "gstage_paging_mode", "secure_pt_probability", "secure_root_pt_probability"}
         unknown_fields = set(data_copy.keys()) - known_fields
         if unknown_fields:
             raise ValueError(f"Unknown fields in SpaceConfig: {unknown_fields}")
 
         data_copy["paging_mode"] = paging_mode
         data_copy["gstage_paging_mode"] = gstage_paging_mode
-        data_copy["secure_pt_probability"] = secure_pt_probability
         data_copy["pages"] = pages
 
         return cls(**data_copy)
@@ -1020,13 +1023,14 @@ def generate_page_tables(config: PageTableConfig, seed: int = 1) -> PageTableOut
     # Validate secure_pt_probability and page-level secure attribute requirements.
     has_secure_region = any(region.secure for region in config.mmap)
     for space_id, space_config in config.spaces.items():
-        if space_config.secure_pt_probability > 0 and not has_secure_region:
-            raise ValueError(
-                f"Space '{space_id}' has secure_pt_probability={space_config.secure_pt_probability} "
-                f"but no secure memory regions are defined in mmap. "
-                f'Add at least one mmap entry with "secure": true, e.g.: '
-                f'{{"low": "0x...", "high": "0x...", "secure": true}}'
-            )
+        for key, probability in (("secure_pt_probability", space_config.secure_pt_probability), ("secure_root_pt_probability", space_config.secure_root_pt_probability)):
+            if probability > 0 and not has_secure_region:
+                raise ValueError(
+                    f"Space '{space_id}' has {key}={probability} "
+                    f"but no secure memory regions are defined in mmap. "
+                    f'Add at least one mmap entry with "secure": true, e.g.: '
+                    f'{{"low": "0x...", "high": "0x...", "secure": true}}'
+                )
         for page_spec in space_config.pages:
             secure_attr = page_spec.attributes.attrs.get("secure", 0)
             if _could_be_truthy(secure_attr) and not has_secure_region:
@@ -1055,23 +1059,30 @@ def generate_page_tables(config: PageTableConfig, seed: int = 1) -> PageTableOut
         gonly = twostage and paging_mode == RV.RiscvPagingModes.DISABLE and gstage_paging_mode != RV.RiscvPagingModes.DISABLE
 
         secure_prob = space_config.secure_pt_probability
+        secure_root_prob = space_config.secure_root_pt_probability
 
         def _space(mode: RV.RiscvPagingModes, stage: Stage, root_frame: "Optional[Page]" = None) -> Space:
-            return Space(paging_mode=mode, stage=stage, secure_pt_probability=secure_prob, priv_mode=priv_mode, root_frame=root_frame)
+            return Space(
+                paging_mode=mode,
+                stage=stage,
+                secure_pt_probability=secure_prob,
+                secure_root_pt_probability=secure_root_prob,
+                priv_mode=priv_mode,
+                root_frame=root_frame,
+            )
 
         if both_stages:
             # VA space (VS mode) -> G-stage space (G mode); the GPA is pinned SameAs its HPA.
             # The root pages are constructed first so the VS space can declare its root
             # frame on itself (Space is frozen), then everything is added in one go.
+            # The vsatp GPA cannot carry bit 55 under sv39x4/sv48x4, so only its HPA backing
+            # is drawn secure; the hgatp root is drawn by the builder from the same key.
             dst_space = _space(gstage_paging_mode, Stage.G)
+            root_secure = secure_root_prob > 0 and attr_rng.with_probability_of(secure_root_prob)
             root_hpa = Page(
                 space=builder.phys,
                 pagesize=RV.RiscvPageSizes.S4KB,
-                addr=AddrSpec(
-                    qualifiers={
-                        RV.AddressQualifiers.ADDRESS_DRAM,
-                    }
-                ),
+                addr=AddrSpec(qualifiers={RV.AddressQualifiers.ADDRESS_SECURE if root_secure else RV.AddressQualifiers.ADDRESS_DRAM}),
             )
             root_gpa = Page(
                 space=dst_space,
@@ -1123,14 +1134,15 @@ def generate_page_tables(config: PageTableConfig, seed: int = 1) -> PageTableOut
         # make_canonical_gpa, which zero-extends. So the cap bought nothing and cost the top
         # GPA bit (38 of 39 under sv39), making a config that asks for it unsatisfiable.
         if twostage:
-            pa_bits = RV.RiscvPagingModes.linear_addr_bits(gstage_paging_mode, gstage=True)
+            # Capped at what the PTE that encodes it can hold.
+            pa_bits = resolve.gpa_draw_bits(gstage_paging_mode)
         else:
             pa_bits = 56
 
         paging_params = PagingParams(
             physical_addr_bits=physical_addr_bits,
             # Every g-stage access is a user access (the guest runs in VS/VU), so a bare
-            # g-stage space resolves its forces as USER: under SUPER, ``_pt_attrs_helper``
+            # g-stage space resolves its forces as USER: under SUPER, ``resolve.pt_attrs``
             # seeds ``u_level{leaf}=0`` and treats a declared ``u: 0`` as the bit's
             # insignificant value, both of which describe a VS-stage privilege this space
             # does not have. An explicit ``u`` in the config still takes precedence.
@@ -1271,7 +1283,6 @@ def generate_page_tables(config: PageTableConfig, seed: int = 1) -> PageTableOut
                     src_page=src_page,
                     dst_page=dst_page,
                     gpa_page=(gpa_page if both_stages else None),
-                    secure=secure,
                     size=str(pagesize).lower(),
                     gstage_leaf_size=str(gleaf_ps).lower() if gleaf_ps else None,
                     gstage_nonleaf_size=str(gnonleaf_ps).lower() if gnonleaf_ps else None,
@@ -1329,7 +1340,6 @@ def generate_page_tables(config: PageTableConfig, seed: int = 1) -> PageTableOut
             va, _ = result.address_of(pm["src_page"])
             _, pa = result.address_of(pm["dst_page"])
             gpa = result.address_of(pm["gpa_page"])[0] if pm["gpa_page"] is not None else None
-            pa |= _SECURE_BIT if pm["secure"] else 0
             log.debug("Placed page '%s' in space '%s': VA=0x%016x, PA=0x%016x, size=%s", pm["display_id"], ctx["space_id"], va, pa, pm["size"])
             page_outs.append(
                 _PageOut(

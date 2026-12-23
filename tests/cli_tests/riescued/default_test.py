@@ -23,7 +23,7 @@ class DefaultTest(BaseRiescuedTest):
 
     def test_cli_spike(self):
         "Default test with spike"
-        cli_args = ["--run_iss", "--iss", "spike"]
+        cli_args = ["--run_iss", "--iss", "spike", "--cpuconfig", "dtest_framework/lib/config_spike.json"]
         self.run_riescued(testname=self.testname, cli_args=cli_args, iterations=self.iterations)
 
     def test_cli_cpuconfig(self):
@@ -45,11 +45,11 @@ class DefaultTest(BaseRiescuedTest):
 
     def test_cli_force_alignment_spike(self):
         "Default test with force alignment"
-        cli_args = ["--run_iss", "--force_alignment", "--iss", "spike", "--seed", "0"]
+        cli_args = ["--run_iss", "--force_alignment", "--iss", "spike", "--cpuconfig", "dtest_framework/lib/config_spike.json", "--seed", "0"]
         self.run_riescued(testname=self.testname, cli_args=cli_args, iterations=self.iterations)
 
     def test_long_spike(self):
-        args = ["--run_iss", "--iss", "spike", "--tohost", "auto", "--cpuconfig", "dtest_framework/lib/twogb_dram_config.json", "--all_4kb_pages"]
+        args = ["--run_iss", "--iss", "spike", "--tohost", "auto", "--cpuconfig", "dtest_framework/lib/config_spike.json", "--all_4kb_pages"]
         testname = "dtest_framework/tests/test_long.s"
         self.run_riescued(testname=testname, cli_args=args, iterations=self.iterations)
 

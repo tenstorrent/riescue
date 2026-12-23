@@ -1,14 +1,39 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
+import subprocess
 import unittest
 import tempfile
 import shutil
 import os
 from typing import Optional
 from pathlib import Path
+from unittest import mock
 
 from riescue.lib.toolchain import Compiler, Whisper, ToolchainError, ToolFailureType, Objcopy
+
+
+class CompilerTimeoutTests(unittest.TestCase):
+    def _compiler(self, argv: list[str]) -> Compiler:
+        parser = argparse.ArgumentParser()
+        Compiler.add_arguments(parser)
+        return Compiler.from_clargs(parser.parse_args(argv))
+
+    def _run_timeout(self, compiler: Compiler, **kwargs) -> int:
+        done = subprocess.CompletedProcess(args=[], returncode=0, stderr="")
+        with mock.patch("riescue.lib.toolchain.tool.subprocess.run", return_value=done) as run:
+            compiler.run(**kwargs)
+        return run.call_args.kwargs["timeout"]
+
+    def test_default_timeout_is_90_seconds(self):
+        self.assertEqual(self._run_timeout(self._compiler([])), 90)
+
+    def test_compile_timeout_flag_sets_run_timeout(self):
+        self.assertEqual(self._run_timeout(self._compiler(["--compile_timeout", "600"])), 600)
+
+    def test_explicit_timeout_overrides_flag(self):
+        self.assertEqual(self._run_timeout(self._compiler(["--compile_timeout", "600"]), timeout=5), 5)
 
 
 class ToolTests(unittest.TestCase):

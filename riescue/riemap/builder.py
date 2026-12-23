@@ -31,6 +31,14 @@ declaration-to-mutable-state table (keyed by object identity), then walks the
 declaration graph by attribute access (``page.space``, ``mapping.src``,
 ``relation.target``).
 
+Placement is one :meth:`~riescue.riemap.allocator.BatchAllocationStrategy.solve_in_place`
+search on a clone of the pools over the declared pages and the page-table frames they
+need, which :class:`~riescue.riemap.frames.FramePlanner` creates as pages are placed.
+A generated frame is a request whose variants are its legal pagesizes. Only an
+accepted search publishes addresses and frames; a failure raises a
+:class:`~riescue.riemap.errors.RieMapError` labelled with
+:func:`~riescue.riemap.errors.frame_label` names for the frames.
+
 Low-level machinery comes from :class:`~riescue.riemap.page_map.PageMap`, the walker,
 and :class:`~riescue.riemap.addrgen.AddrGen`. Which space targets which is driven by
 mappings.
@@ -44,19 +52,21 @@ consumer leaf mapping uses that mapping instead.
 
 from __future__ import annotations
 
+import bisect
 import collections.abc
 import dataclasses
+import functools
 import itertools
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import riescue.lib.common as common
 import riescue.lib.enums as RV
 from riescue.lib.rand import RandNum
 
 from riescue.riemap.addrgen import AddrGen
-from riescue.riemap.addrgen.exceptions import AddrGenError
+from riescue.riemap.attributes import PTE_GET, PTE_SET, PageAttrs
 from riescue.riemap.allocator import (
     AllocationStrategy,
     AllocRequest,
@@ -67,60 +77,26 @@ from riescue.riemap.allocator import (
 from riescue.riemap.config import PagingParams
 from riescue.riemap.errors import (
     AddressSpaceExhausted,
+    ConstraintConflict,
+    FailureParticipant,
     FailureKind,
     FailurePhase,
     FailureSite,
-    PlanningExhausted,
+    RieMapError,
+    Text,
+    phrase,
 )
 from riescue.riemap.memory import Memory
-from riescue.riemap.layout import (
-    IntentProvenance,
-    NodeKey,
-    TopologyConflict,
-    TopologyPlan,
-    plan_topology,
-)
+from riescue.riemap.frames import FrameContext, FramePlanner, canonical_pa, canonical_va, declared_node_at, frame_binding, within_g_key, within_key
+from riescue.riemap.layout import IntentProvenance, NodeKey, TopologyPlan
 from riescue.riemap.page_map import Page as WalkerPage, PageMap
 from riescue.riemap.pagetables import PTAttrs
-from riescue.riemap.planner import (
-    ChoicePolicy,
-    JointPlanner,
-    PlanBranch,
-)
-from riescue.riemap.request import Choice, AddrSpec, LEAF, Mapping, MemoryRegion, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Stage, resolve_common_choice
+from riescue.riemap.request import Choice, AddrSpec, AttrDomain, LEAF, Mapping, MemoryRegion, Need, OffsetFrom, Page, PTGPage, PTNode, SameAs, Space, Stage, resolve_common_choice
 from riescue.riemap.result import AllocationResult, PageMeta, SpaceResult
-from riescue.riemap import resolve
+from riescue.riemap import domains, resolve
+from riescue.riemap.domains import DomainPlan, Member, MemberKind, PlacedRegion
 
 log = logging.getLogger(__name__)
-
-
-def canonical_va(raw: int, space_mode: RV.RiscvPagingModes, twostage: bool, g_mode: RV.RiscvPagingModes, gstage_source: bool = False) -> int:
-    """Canonical form of a source page's drawn address (mirrors builder._canonicalize).
-
-    A paging-enabled space sign-extends its VA; a bare (DISABLE) VS space that still
-    walks a G-stage means the "VA" is really a GPA and is zero-extended to the G-stage
-    input width; a bare single-stage space leaves the value untouched (VA == PA).
-
-    A g-stage source space (``gstage_source``: a Stage.G domain, whether the guest
-    walks it directly or it is the two-stage target of a VS walk; ``space_mode`` is
-    the hgatp mode) draws a GPA, not a VA -- it is zero-extended to that g-stage
-    input width, never sign-extended.
-    """
-    if gstage_source:
-        return resolve.make_canonical_gpa(raw, space_mode)
-    if space_mode != RV.RiscvPagingModes.DISABLE:
-        return resolve.make_canonical_va(raw, space_mode)
-    if twostage:
-        return resolve.make_canonical_gpa(raw, g_mode)
-    return raw
-
-
-def canonical_pa(raw: int, twostage: bool, g_mode: RV.RiscvPagingModes) -> int:
-    """Canonical form of a destination page's drawn address: a GPA is zero-extended to
-    the G-stage width in a two-stage walk, a physical address is left as-is."""
-    if twostage:
-        return resolve.make_canonical_gpa(raw, g_mode)
-    return raw
 
 
 _PTGPAGE_BASES = frozenset(resolve.LEVEL_TYPES)
@@ -173,6 +149,8 @@ def _validate_mapping_pt_nodes(mapping: Mapping) -> None:
             # declarations targeting the same channel are ambiguous.
             if key == leaf_level and LEAF in mapping.pt_nodes:
                 sentinel = mapping.pt_nodes[LEAF]
+                if sentinel.within:
+                    raise ValueError(f"Mapping.pt_nodes declares the leaf level twice: LEAF and level {key} name the same node, which reads level {key}; declare within there")
                 doubled = _declared_bases(node) & _declared_bases(sentinel)
                 if doubled:
                     raise ValueError(
@@ -441,6 +419,14 @@ class _PageState:
     color_or: int = 0
     color_clear: int = 0
     color_pinned: bool = False
+    # ``page.addr`` with the region its :class:`Need` s resolved to; None keeps ``page.addr``.
+    addr: Optional[AddrSpec] = None
+    # The needs-region per domain the page's span lies in; None keeps ``page.needs``.
+    needs: Optional[Dict[AttrDomain, MemoryRegion]] = None
+    # Spans of the host region it was bound to that it stays out of
+    region_shadows: Tuple[Tuple[int, int], ...] = ()
+    # The window of that host region; None when its region is one the solve creates
+    host_window: Optional[Tuple[int, int]] = None
 
     def copy(self) -> "_PageState":
         return dataclasses.replace(
@@ -471,6 +457,24 @@ class _BuildRollback:
     next_seq: int
 
 
+def _span_index(spans: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    """Index half-open ``(start, end)`` spans for :func:`_span_index_overlaps`.
+
+    Returns the span starts in ascending order and, at each position, the largest
+    end among the spans up to and including it.
+    """
+    ordered = sorted(spans)
+    return [start for start, _ in ordered], list(itertools.accumulate((end for _, end in ordered), max))
+
+
+def _span_index_overlaps(index: Tuple[List[int], List[int]], start: int, end: int) -> bool:
+    """True when ``[start, end)`` overlaps any span of a :func:`_span_index`."""
+    starts, max_ends = index
+    # Only spans starting before ``end`` can overlap; the widest of them decides.
+    count = bisect.bisect_left(starts, end)
+    return count > 0 and max_ends[count - 1] > start
+
+
 class PageTableBuilder:
     """Collect spaces, bare pages, and mappings; then allocate and build all tables."""
 
@@ -493,10 +497,20 @@ class PageTableBuilder:
         self.physical_addr_bits = physical_addr_bits
         self.allocator = allocator or BatchAllocationStrategy()
         self.addrgen = AddrGen(rng=rng, mem=memory, excluded_regions=excluded_regions)
+        self._excluded_regions = excluded_regions if excluded_regions is not None else []
+        self._extra_excluded: List[Any] = []
         self.spaces: Dict[Space, None] = {}  # insertion-ordered set
         self.pages: Dict[Page, None] = {}
         self.mappings: List[Mapping] = []
         self._regions: List[MemoryRegion] = []
+        # What resolve_domains() decided, and what it becomes for the allocator: the regions
+        # the solve places, and each root frame's ``within``.
+        self._domain_plan: Optional[DomainPlan] = None
+        self._domain_members_declared = False
+        self._domain_regions: List[MemoryRegion] = []
+        self._root_regions: Dict[Tuple[Space, Optional[int]], Tuple[MemoryRegion, ...]] = {}
+        # Stable coloring ids of the regions a node ``within`` names; empty when none does.
+        self._within_ids: Dict[MemoryRegion, int] = {}
         self._reserved_spans: List[Tuple[RV.AddressType, int, int]] = list(reserved_spans or [])
         self._page_maps: Dict[Space, PageMap] = {}
         # Canonical (va, pa) of every installed mapping's source page, so a consumer can
@@ -522,11 +536,15 @@ class PageTableBuilder:
             Tuple[Space, int, RV.RiscvPageSizes],
             Optional[int],
         ] = {}
+        # Per space, the accepted explicit leaf spans as (starts, running max of ends),
+        # sorted by start, so an overlap query is one bisect.
         self._planned_explicit_spans: Dict[
             Space,
-            List[Tuple[int, int]],
+            Tuple[List[int], List[int]],
         ] = {}
         self._color_reachability_cache: Dict[tuple, bool] = {}
+        # The build's targets and each space's primary target in them.
+        self._primary_targets: Optional[Tuple[Dict[Space, List[Space]], Dict[Space, Optional[Space]]]] = None
         self._color_ranges = {
             RV.AddressQualifiers.ADDRESS_SECURE: tuple((entry.start, entry.end) for entry in memory.secure_ranges),
             RV.AddressQualifiers.ADDRESS_MMIO: tuple((entry.start, entry.end) for entry in memory.io_ranges),
@@ -540,6 +558,8 @@ class PageTableBuilder:
         self._built = False
         self._next_seq = 0
         self._page_state: Dict[Page, _PageState] = {}
+        # Span page -> (upstream mapping sources, bytes its chain translates); set per build.
+        self._spans: Dict[Page, Tuple[Tuple[Page, ...], int]] = {}
         # The engine provides the physical leaf domain; consumers reference ``self.phys``
         # for their leaf pages rather than adding their own paging-DISABLE space.
         self.phys: Space = Space(paging_mode=RV.RiscvPagingModes.DISABLE, stage=Stage.SINGLE)
@@ -688,34 +708,40 @@ class PageTableBuilder:
         pinned g-stage table frames on ``page.gstage_node_pins``; the VS frame's GPA is
         never pinned. NAPOT N and secure are applied last."""
         leaf_provided: set = set()
+        attrs = page.attrs
         for key, node in mapping.pt_nodes.items():
             level = leaf_level if key is LEAF else key
-            if node.choice is not None:
-                if level == leaf_level:
+            if level == leaf_level:
+                if node.choice is not None:
                     for base, value in node.choice.preferred.items():
-                        page.attrs[f"{base}_level{level}"] = value
-                else:
-                    page.node_choices[level] = node.choice
-            for base, value in node.attrs.items():
-                if isinstance(value, Choice) and level == leaf_level:
-                    value = value.preferred
-                page.attrs[f"{base}_level{level}"] = value
-                if level == leaf_level:
+                        attrs.set_level(level, base, value)
+                for base, value in node.attrs.items():
+                    if isinstance(value, Choice):
+                        value = value.preferred
+                    attrs.set_level(level, base, value)
                     leaf_provided.add(base)
-            if isinstance(node.page, PTGPage):
+            else:
+                if node.choice is not None:
+                    page.node_choices[level] = node.choice
+                for base, value in node.attrs.items():
+                    attrs.set_level(level, base, value)
+            frame = node.page
+            if frame is None:
+                continue
+            if isinstance(frame, PTGPage):
                 # A PTGPage and a concrete Page have the same node-level
                 # meaning: both describe the frame holding this level's PTEs.
                 # The walker reaches that frame through the pointer one level
                 # above, so key the runtime policy by that parent level.
                 parent_level = level + 1
-                page.gstage_nodes[parent_level] = node.page
-                page.gstage_node_declarations[parent_level] = node.page
-                pins = self._gstage_node_pins(node.page, twostage, g_mode)
+                page.gstage_nodes[parent_level] = frame
+                page.gstage_node_declarations[parent_level] = frame
+                pins = self._gstage_node_pins(frame, twostage, g_mode)
                 if pins:
                     page.gstage_node_pins[parent_level] = pins
-            elif node.page is not None:
+            else:
                 input_addr, backing_addr = self._resolved_frame_binding(
-                    node.page,
+                    frame,
                     twostage,
                     g_mode,
                 )
@@ -724,14 +750,16 @@ class PageTableBuilder:
 
         # A base the leaf node did not force takes the page's default base bit
         # (or its level-0 default). A forced leaf level takes precedence.
+        page_bits, level0_bits, leaf_bits = attrs.page, attrs.level[0], attrs.level[leaf_level]
         for base in resolve.LEVEL_TYPES:
             if base in leaf_provided:
                 continue
-            fallback = page.attrs.get(base)
+            get = PTE_GET[base]
+            fallback = get(page_bits)
             if fallback is None:
-                fallback = page.attrs.get(f"{base}_level0")
+                fallback = get(level0_bits)
             if fallback is not None:
-                page.attrs[f"{base}_level{leaf_level}"] = fallback
+                PTE_SET[base](leaf_bits, fallback)
 
         # NAPOT 64KB: N is on unless the leaf node forces n=0. Write the *resolved* value
         # either way -- ``_create_pt_leaf`` reads the base ``n`` key and treats a missing
@@ -740,32 +768,19 @@ class PageTableBuilder:
         if page.pagesize == RV.RiscvPageSizes.S64KB:
             leaf = mapping.pt_nodes.get(LEAF) or mapping.pt_nodes.get(leaf_level)
             value = 1 if leaf is None else leaf.attrs.get("n", 1)
-            page.attrs["n"] = value.preferred if isinstance(value, Choice) else int(value)
+            page.attrs.page.n = value.preferred if isinstance(value, Choice) else int(value)
 
-    def _resolved_frame_binding(
-        self,
-        frame: Page,
-        twostage: bool,
-        g_mode: RV.RiscvPagingModes,
-    ) -> Tuple[int, int]:
+    def _resolved_frame_binding(self, frame: Page, twostage: bool, g_mode: RV.RiscvPagingModes) -> Tuple[int, int]:
         """Return the pointer/root input address and physical table backing."""
 
-        allocated = self._page_state[frame].allocated
-        if allocated is None:
-            raise RuntimeError("page-table frame was not allocated")
-        input_addr = canonical_pa(allocated, twostage, g_mode)
-        if twostage and frame.space.stage is not Stage.G:
-            raise ValueError("a concrete VS page-table frame must be a Stage.G Page " "with an explicit GPA-to-HPA mapping; use " "PTGPage(identity=True) for a RieMap-generated identity frame")
-        if frame.space.stage is not Stage.G:
-            return input_addr, allocated
+        destinations = (mapping.dst for mapping in self.mappings if mapping.src is frame)
+        return frame_binding(frame, twostage, g_mode, self._page_state[frame].allocated, destinations, lambda page: self._page_state[page].allocated, self._secure_tagged)
 
-        destinations = {self._page_state[mapping.dst].allocated for mapping in self.mappings if mapping.src is frame}
-        destinations.discard(None)
-        if not destinations:
-            raise ValueError("VS page-table frame has no explicit GPA-to-HPA mapping")
-        if len(destinations) != 1:
-            raise ValueError("VS page-table frame has multiple physical backings")
-        return input_addr, destinations.pop()
+    def _secure_tagged(self, page: Page, addr: Optional[int]) -> Optional[int]:
+        """``addr`` with bit 55 when ``page`` is secure: a secure HPA backing carries it, as the g-stage leaf mapping to it does."""
+        if addr is not None and RV.AddressQualifiers.ADDRESS_SECURE in self._effective_qualifiers(page):
+            return addr | (1 << 55)
+        return addr
 
     def _gstage_node_pins(self, ptg: PTGPage, twostage: bool, g_mode: RV.RiscvPagingModes) -> Dict[int, int]:
         """A :class:`PTGPage`'s own pinned g-stage table frames as ``{g_pt_level: base}``.
@@ -823,6 +838,172 @@ class PageTableBuilder:
         self._regions.append(region)
         return region
 
+    # -- attribute domains --------------------------------------------------
+
+    def resolve_domains(self) -> DomainPlan:
+        """Bind every :class:`~riescue.riemap.request.Need` to a region, without placing anything.
+
+        Members are bound in declaration order: pages, page-table frame nodes, root frames,
+        then ``join`` needs. The plan is computed once; :meth:`build` uses it, so a consumer
+        may read it first. Declare everything before calling this.
+        """
+        if self._domain_plan is None:
+            dram = [(entry.start, entry.end + 1) for entry in self.memory.dram_ranges]
+            members = self._domain_members()
+            self._domain_members_declared = bool(members)
+            self._domain_plan = domains.resolve(members, dram, self.rng)
+        return self._domain_plan
+
+    def _frame_backing_pages(self) -> set:
+        """Pages that hold a page table: pinned frames, declared roots and their physical backing."""
+        pinned: set = {space.root_frame for space in self.spaces if space.root_frame is not None}
+        for mapping in self.mappings:
+            for node in mapping.pt_nodes.values():
+                if isinstance(node.page, Page):
+                    pinned.add(node.page)
+                elif isinstance(node.page, PTGPage):
+                    pinned.update(g_node.page for g_node in node.page.pt_nodes.values() if isinstance(g_node.page, Page))
+        return pinned | {mapping.dst for mapping in self.mappings if mapping.src in pinned}
+
+    def _domain_members(self) -> List[Member]:
+        """Every declaration with a :class:`~riescue.riemap.request.Need`, in binding order."""
+        members: Dict[Any, Member] = {}
+        backing = self._frame_backing_pages()
+        source_align: Dict[Page, int] = {}
+        for mapping in self.mappings:
+            source_align[mapping.dst] = max(source_align.get(mapping.dst, 0), self._page_size_bytes(mapping.src))
+        for page in self.pages:
+            needs = {domain: need for domain, need in page.needs.items() if isinstance(need, Need)}
+            if not needs:
+                continue
+            if len(needs) != len(page.needs):
+                raise ValueError(f"Page.needs holds Need objects or MemoryRegion objects, not both: {page!r}")
+            exact = any(need.exact_size is not None for need in needs.values())
+            if page in backing:
+                if exact:
+                    raise ValueError(f"a page holding a page table takes no exact_size: {page!r}")
+                kind = MemberKind.FRAME
+            else:
+                kind = MemberKind.SPAN_PAGE if exact else MemberKind.PAGE
+            mask = page.addr.and_mask
+            align = max(self._page_size_bytes(page), source_align.get(page, 0), (mask & -mask) if mask else 0)
+            if page.addr.bits is not None:
+                bits = page.addr.bits
+            elif page.space is self.phys or page.space.paging_mode == RV.RiscvPagingModes.DISABLE:
+                bits = self.physical_addr_bits
+            else:
+                bits = RV.RiscvPagingModes.linear_addr_bits(page.space.paging_mode)
+            members[page] = Member(key=page, kind=kind, needs=needs, footprint=page.footprint, align=align, bits=bits, qualifiers=frozenset(page.addr.qualifiers))
+
+        def frame(key: Any, needs: Any) -> None:
+            if needs and key not in members:
+                members[key] = Member(key=key, kind=MemberKind.FRAME, needs=needs, footprint=0, align=1, bits=self.physical_addr_bits)
+
+        for mapping in self.mappings:
+            for node in mapping.pt_nodes.values():
+                frame(node, node.needs)
+                if isinstance(node.page, PTGPage):
+                    for g_node in node.page.pt_nodes.values():
+                        frame(g_node, g_node.needs)
+        for space in self.spaces:
+            frame((space, None), space.root_needs)
+            for level, needs in space.root_g_needs.items():
+                frame((space, level), needs)
+        return list(members.values())
+
+    def _apply_domains(self, plan: DomainPlan) -> None:
+        """Turn the plan into what the allocator places: ``region`` / ``within`` / needs-regions
+        on the page state, ``within`` on rewritten mappings, and the root frames' regions."""
+        if not self._domain_members_declared:
+            return
+
+        def regions_of(key: Any, needs: Any) -> Tuple[MemoryRegion, ...]:
+            if key not in plan.kinds and not all(need.join for need in needs.values()):
+                raise RuntimeError(f"a Need was declared after resolve_domains(): {key!r}")
+            bound = [plan.region_of(key, domain) for domain in needs]
+            return tuple(dict.fromkeys(planned.region for planned in bound if planned is not None))
+
+        for page in self.pages:
+            needs = {domain: need for domain, need in page.needs.items() if isinstance(need, Need)}
+            if not needs:
+                continue
+            regions = regions_of(page, needs)
+            if not regions:
+                continue
+            state = self._page_state[page]
+            kind = plan.kinds[page]
+            if kind is MemberKind.SPAN_PAGE:
+                state.needs = {domain: planned.region for domain in needs for planned in (plan.region_of(page, domain),) if planned is not None}
+            elif kind is MemberKind.FRAME:
+                state.addr = dataclasses.replace(page.addr, within=regions)
+            else:
+                (region,) = regions
+                state.addr = dataclasses.replace(page.addr, region=region)
+                state.region_shadows = tuple(span for domain in needs for planned in (plan.region_of(page, domain),) if planned is not None for span in planned.shadows)
+                if region.base is not None:
+                    state.host_window = (region.base, region.base + region.size)
+
+        def node_of(node: PTNode) -> PTNode:
+            page = node.page
+            if isinstance(page, PTGPage) and any(g_node.needs for g_node in page.pt_nodes.values()):
+                page = dataclasses.replace(page, pt_nodes={key: node_of(g_node) for key, g_node in page.pt_nodes.items()})
+            if not node.needs and page is node.page:
+                return node
+            within = regions_of(node, node.needs) if node.needs else node.within
+            return dataclasses.replace(node, page=page, needs={}, within=within)
+
+        for index, mapping in enumerate(self.mappings):
+            pt_nodes = {key: node_of(node) for key, node in mapping.pt_nodes.items()}
+            if any(pt_nodes[key] is not node for key, node in mapping.pt_nodes.items()):
+                self.mappings[index] = dataclasses.replace(mapping, pt_nodes=pt_nodes)
+
+        self._root_regions = {}
+        for space in self.spaces:
+            if space.root_needs:
+                self._root_regions[(space, None)] = regions_of((space, None), space.root_needs)
+            for level, needs in space.root_g_needs.items():
+                self._root_regions[(space, level)] = regions_of((space, level), needs)
+        # Needs-regions of span pages are placed from the requests' needs; the rest join the solve's regions.
+        span_only = {planned.region for planned in plan.regions if all(plan.kinds[member] is MemberKind.SPAN_PAGE for member in planned.members)}
+        self._domain_regions = [planned.region for planned in plan.regions if planned.region not in span_only]
+
+    def _spec(self, page: Page) -> AddrSpec:
+        """``page``'s address spec, with the region its needs resolved to."""
+        addr = self._page_state[page].addr
+        return page.addr if addr is None else addr
+
+    def exclude_region(self, region: Any) -> None:
+        """Keep every later draw out of ``region`` too."""
+        self.addrgen.exclude_region(region)
+        self._extra_excluded.append(region)
+
+    def _excluded_in(self, host_window: Optional[Tuple[int, int]]) -> Tuple[Any, ...]:
+        """The excluded sets a member of an existing host region stays out of: all but one covering the host itself."""
+        if host_window is None:
+            return ()
+        lo, hi = host_window
+        kept = []
+        for excluded in (*self._excluded_regions, *self._extra_excluded):
+            interval = excluded.interval()
+            if interval is None or not (interval[0] <= lo and hi <= interval[1]):
+                kept.append(excluded)
+        return tuple(kept)
+
+    def _needs(self, page: Page) -> Dict[AttrDomain, MemoryRegion]:
+        """The needs-region per domain ``page``'s span lies in."""
+        needs = self._page_state[page].needs
+        if needs is not None:
+            return needs
+        return {domain: region for domain, region in page.needs.items() if isinstance(region, MemoryRegion)}
+
+    def _root_within(self, space: Space) -> Tuple[MemoryRegion, ...]:
+        return space.root_within or self._root_regions.get((space, None), ())
+
+    def _root_g_within(self, space: Space) -> Dict[int, Tuple[MemoryRegion, ...]]:
+        within = dict(space.root_g_within)
+        within.update({level: regions for (owner, level), regions in self._root_regions.items() if owner is space and level is not None and regions})
+        return within
+
     # -- build -------------------------------------------------------------
 
     def _snapshot_declarations(self) -> _BuildRollback:
@@ -860,6 +1041,11 @@ class PageTableBuilder:
         self._planned_structural_targets = {}
         self._planned_explicit_spans = {}
         self._color_reachability_cache = {}
+        self._within_ids = {}
+        self._domain_regions = []
+        self._root_regions = {}
+        self._spans = {}
+        self._primary_targets = None
         self._source_spaces = None
         self._dst_spaces = None
 
@@ -869,13 +1055,29 @@ class PageTableBuilder:
         snapshot = self._snapshot_declarations()
         try:
             result = self._build()
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, RieMapError):
+                exc.add_labels(self._root_frame_labels())
             self._rollback_declarations(snapshot)
             raise
         self._built = True
         return result
 
+    def _root_frame_labels(self) -> Dict[Any, Text]:
+        """Names for the root frames this build bound; a consumer's own labels override them."""
+        labels: Dict[Any, Text] = {}
+        for space, root in self._root_frames.items():
+            labels[root] = phrase("page-table root frame of ", space)
+        for space, root in self._declared_roots.items():
+            label = labels[root] = phrase("page-table root frame of ", space)
+            relation = root.addr.relation
+            if isinstance(relation, SameAs):
+                labels[relation.target] = phrase("host-physical backing of ", label)
+        return labels
+
     def _build(self) -> AllocationResult:
+        self._apply_domains(self.resolve_domains())
+
         # Adopt every space's declarative root frame (``Space.root_frame``): the space's
         # root register/table is bound to that page, so it joins the solve like any other
         # allocation. The root-pin detection (_root_pin_frames / _root_pin_binding) reads
@@ -887,6 +1089,10 @@ class PageTableBuilder:
             self._declared_roots[space] = root
             if root not in self.pages:
                 self.add_page(root)
+
+        for space in self.spaces:
+            if (self._root_within(space) or self._root_g_within(space)) and self._root_pin_declared(space):
+                raise ValueError(f"Space.root_within/root_g_within and root_needs/root_g_needs cannot constrain a root a root-level PTNode pins: {space!r}")
 
         # Give any VS space still without one a synthesized root frame, so declaring
         # ``Space.root_frame`` stays optional in the two-stage case.
@@ -901,7 +1107,11 @@ class PageTableBuilder:
         self._dst_spaces = {m.dst.space for m in self.mappings}
 
         targets = self._resolve_targets()  # space -> list of target spaces
+        self._primary_targets = (targets, {})
         self._validate_stages(targets)
+        self._within_ids = self._node_within_ids(targets)
+        if self._within_ids:
+            self._check_family_within()
         # Source pages whose destination is pinned SameAs them (dst SameAs src): VA == PA
         # identity pages, drawn once in the physical pool and reserved in both pools.
         self._identity_pages = self._compute_identity_pages()
@@ -939,44 +1149,49 @@ class PageTableBuilder:
         self._validate_page_sizes()
         self._resolve_geometry(targets)
 
-        # Phase 1: addresses, policy choices, structural closure, and symbolic
-        # topology form one transaction. A rejected branch publishes neither
-        # reservations nor page-state addresses.
+        # Phase 1: one search places the pages and the page-table frames they need
+        # (pagesize choices included), as one transaction on a clone of the pools. A
+        # failure publishes neither reservations nor page-state addresses.
+        # Floating needs-regions are placed greedily before the search; a failed solve
+        # re-runs the whole transaction on fresh draws (the stream continues) before failing.
         committed_addrgen, committed_rng = self.addrgen, self.rng
         allocated_snapshot = {page: state.allocated for page, state in self._page_state.items()}
-
-        def attempt(
-            branch_addrgen: AddrGen,
-            policy: ChoicePolicy,
-        ) -> PlanBranch:
-            self.addrgen = branch_addrgen
-            self.rng = branch_addrgen._rng
-            for page, allocated in allocated_snapshot.items():
-                self._page_state[page].allocated = allocated
-            self._planned_node_frames.clear()
-            self._planned_node_pagesizes.clear()
-            self._topology_plan = TopologyPlan()
-            solved_branch = self._allocate_pages(targets)
-            self._preplan_pt_node_frames(
-                targets,
-                prefer_small_choices=(policy is ChoicePolicy.MINIMUM_GEOMETRY),
-            )
-            return PlanBranch(
-                addrgen=branch_addrgen,
-                allocation=solved_branch,
-                topology=self._topology_plan,
-            )
-
-        try:
-            accepted = JointPlanner(committed_addrgen).solve(attempt)
-        except Exception:
-            self.addrgen, self.rng = committed_addrgen, committed_rng
-            for page, allocated in allocated_snapshot.items():
-                self._page_state[page].allocated = allocated
-            raise
-        solved = accepted.allocation
-        self.addrgen = accepted.addrgen
-        committed_rng.rand.setstate(self.addrgen._rng.rand.getstate())
+        gspaces = {space: tuple(target for target in targets[space] if self._table_bearing(target)) for space in targets}
+        attempts = 1 + (self._NEEDS_RETRIES if any(region.base is None for page in self.pages for region in self._needs(page).values()) else 0)
+        stream = None
+        for attempt in range(attempts):
+            self.addrgen = committed_addrgen.clone()
+            self.rng = self.addrgen.rng
+            if stream is not None:
+                self.rng.rand.setstate(stream)
+            start = self.rng.rand.getstate()
+            frames = FramePlanner(FrameContext.build(self.phys, self.physical_addr_bits, self.mappings, gspaces, self._next_seq))
+            try:
+                solved = self._allocate_pages(frames)
+                plan = frames.plan(solved.addresses, self._secure_tagged)
+                self._planned_node_frames.update(plan.frames)
+                self._planned_node_pagesizes.update(plan.pagesizes)
+                self._topology_plan = plan.topology
+                break
+            except Exception as exc:
+                stream = self.rng.rand.getstate()
+                if isinstance(exc, RieMapError):
+                    exc.add_labels(frames.labels)
+                self.addrgen, self.rng = committed_addrgen, committed_rng
+                for page, allocated in allocated_snapshot.items():
+                    self._page_state[page].allocated = allocated
+                self._planned_node_frames.clear()
+                self._planned_node_pagesizes.clear()
+                self._topology_plan = TopologyPlan()
+                retry = isinstance(exc, RieMapError) and attempt + 1 < attempts and stream != start
+                if retry:
+                    log.info("allocation with floating needs-regions failed (attempt %d of %d); retrying on fresh draws: %s", attempt + 1, attempts, exc.summary_message)
+                    continue
+                if isinstance(exc, RieMapError) and attempt:
+                    exc.context["needs_region_attempts"] = attempt + 1
+                    exc.hints = (*exc.hints, f"Every one of {attempt + 1} placements of the floating needs-regions failed; another seed may still find a layout.")
+                raise
+        committed_rng.rand.setstate(self.addrgen.rng.rand.getstate())
         self.rng = committed_rng
         self.addrgen.bind_rng(committed_rng)
 
@@ -1005,18 +1220,11 @@ class PageTableBuilder:
             for mapping, intent in self._topology_plan.intents.items()
             if (intent.provenance.conditional and mapping in active_topology_mappings)
         }
-        self._planned_explicit_spans = {}
+        spans_by_space: Dict[Space, List[Tuple[int, int]]] = {}
         for mapping, intent in self._topology_plan.intents.items():
             if intent.provenance is IntentProvenance.EXPLICIT and mapping in active_topology_mappings:
-                self._planned_explicit_spans.setdefault(
-                    intent.span.space,
-                    [],
-                ).append(
-                    (
-                        intent.span.start,
-                        intent.span.end,
-                    )
-                )
+                spans_by_space.setdefault(intent.span.space, []).append((intent.span.start, intent.span.end))
+        self._planned_explicit_spans = {space: _span_index(spans) for space, spans in spans_by_space.items()}
         for space in order:
             tb_targets = [t for t in targets[space] if self._table_bearing(t)]
             if tb_targets:
@@ -1037,6 +1245,7 @@ class PageTableBuilder:
         va_owner: Dict[Tuple[Space, int], Tuple[Page, int]] = {}
         leaf_contracts: Dict[Tuple[Space, int], tuple] = {}
         source_destinations: Dict[Page, int] = {}
+        first_declarations: Dict[Page, Mapping] = {}
         source_leaf_nodes: Dict[Page, tuple] = {}
         for mapping in self.mappings:
             if not self._table_bearing(mapping.src.space):
@@ -1048,9 +1257,14 @@ class PageTableBuilder:
             prior_destination = source_destinations.setdefault(mapping.src, destination)
             if prior_destination != destination:
                 raise ValueError(f"source page maps to a different destination: " f"0x{prior_destination:x} versus 0x{destination:x}")
-            leaf_nodes = self._declared_leaf_signature(mapping)
-            prior_leaf_nodes = source_leaf_nodes.setdefault(mapping.src, leaf_nodes)
-            if prior_leaf_nodes != leaf_nodes:
+            # Only a repeated source can disagree with itself, so sign repeats alone.
+            first = first_declarations.setdefault(mapping.src, mapping)
+            if first is mapping:
+                continue
+            prior_leaf_nodes = source_leaf_nodes.get(mapping.src)
+            if prior_leaf_nodes is None:
+                prior_leaf_nodes = source_leaf_nodes[mapping.src] = self._declared_leaf_signature(first)
+            if prior_leaf_nodes != self._declared_leaf_signature(mapping):
                 raise ValueError(f"source page is declared more than once with conflicting leaf attributes, " f"geometry, or pinned frames: {mapping.src!r}")
         for mapping in self.mappings:
             if mapping in self._topology_plan.suppressed_mappings or mapping not in active_mappings:
@@ -1072,9 +1286,9 @@ class PageTableBuilder:
             leaf_level = RV.RiscvPageSizes.pt_leaf_level(mapping.src.pagesize)
             leaf_contract = (
                 mapping.src.pagesize,
-                PTAttrs(rng=self.rng, featmgr=page.featmgr, level=leaf_level, page=page, leaf=True).get_value(),
+                PTAttrs(level=leaf_level, page=page).get_value(),
                 tuple(sorted(page.pinned_frame_bases.items())),
-                page.attrs.get("secure"),
+                page.attrs.secure,
             )
             prior_contract = leaf_contracts.setdefault((mapping.src.space, va), leaf_contract)
             if prior_contract != leaf_contract:
@@ -1090,438 +1304,23 @@ class PageTableBuilder:
             stage = "G" if self._is_gstage_domain(space) else "VS"
             log.info("Generating %s-stage page tables (mode=%s)", stage, RV.RiscvPagingModes.enum_to_str(space.paging_mode).upper())
             self._place_pt_node_frames(space)
-            self._page_maps[space].create_pagetables(rng=self.rng)
+            self._page_maps[space].create_pagetables()
 
         return self._result(solved)
-
-    def _preplan_pt_node_frames(
-        self,
-        targets: Dict[Space, List[Space]],
-        prefer_small_choices: bool = False,
-    ) -> None:
-        """Materialize and batch-allocate structural frames before PTE emission.
-
-        A first topology pass covers declared mappings.  Planned VS frame addresses
-        then become synthetic leaves in their target G spaces; a second pass closes
-        the finite two-stage structure and allocates any G-stage table frames they
-        introduce.
-        """
-
-        planning_mappings = list(self.mappings)
-        provenance = {mapping: IntentProvenance.EXPLICIT for mapping in planning_mappings}
-        required_translations: Dict[
-            Space,
-            Dict[int, Optional[int]],
-        ] = {}
-        addresses: Dict[Page, int] = {}
-        target_addresses: Dict[Page, int] = {}
-        for page in self.pages:
-            allocated = self._page_state[page].allocated
-            if allocated is not None:
-                target_addresses[page] = allocated
-        for mapping in planning_mappings:
-            source = mapping.src
-            target = self._primary_target(targets, source.space)
-            twostage = target is not None and self._table_bearing(target)
-            g_mode = target.paging_mode if twostage else RV.RiscvPagingModes.DISABLE
-            allocated = self._page_state[source].allocated
-            if allocated is None:
-                continue
-            addresses[source] = canonical_va(
-                allocated,
-                source.space.paging_mode,
-                twostage,
-                g_mode,
-                gstage_source=self._is_gstage_domain(source.space),
-            )
-        synthetic_keys: set[NodeKey] = set()
-        aliased_leaf_slots: Dict[Tuple[Space, int, int], set[int]] = {}
-        for _ in range(3):  # declared leaves -> VS frames -> G frames (finite at two stages)
-            partial_topology = plan_topology(
-                planning_mappings,
-                addresses,
-                target_addresses,
-                provenance=provenance,
-            )
-            demands = [demand for demand in partial_topology.frame_demands() if demand.key not in self._planned_node_frames]
-            added_synthetic = False
-            gstage_sizes: Dict[Space, set[RV.RiscvPageSizes]] = {}
-            for demand in demands:
-                target = self._primary_target(targets, demand.key.space)
-                if target is None or not self._table_bearing(target):
-                    continue
-                demand_ptgs = []
-                for mapping in demand.mappings:
-                    node = self._declared_node_at(mapping, demand.key.level)
-                    if node is not None and isinstance(node.page, PTGPage):
-                        demand_ptgs.append(node.page)
-                declarations = [ptg.pagesize for ptg in demand_ptgs]
-                if declarations:
-                    if prefer_small_choices:
-                        first = declarations[0]
-                        candidates = first.options if isinstance(first, Choice) else (first,)
-                        legal = [
-                            candidate for candidate in candidates if all(declaration.allows(candidate) if isinstance(declaration, Choice) else declaration == candidate for declaration in declarations)
-                        ]
-                        selected_size = min(
-                            legal,
-                            key=RV.RiscvPageSizes.memory,
-                        )
-                    else:
-                        selected_size = resolve_common_choice(declarations)
-                else:
-                    selected_size = RV.RiscvPageSizes.S4KB
-                gstage_sizes.setdefault(target, set()).add(selected_size)
-            requests: List[AllocRequest] = []
-            request_info: Dict[
-                Page,
-                Tuple[NodeKey, bool, Optional[Space], RV.RiscvPageSizes, Optional[PTGPage]],
-            ] = {}
-            request_metadata: Dict[
-                Page,
-                Tuple[NodeKey, bool, Optional[Space], RV.RiscvPageSizes, Optional[PTGPage]],
-            ] = {}
-            request_backings: Dict[Page, Page] = {}
-            for demand in demands:
-                # A consumer-pinned child frame already participates in the main page solve.
-                concrete_frames = {
-                    frame
-                    for mapping in demand.mappings
-                    for frame in (
-                        self._concrete_frame_for_demand(
-                            mapping,
-                            demand.key.level,
-                        ),
-                    )
-                    if frame is not None
-                }
-                ptgs = [
-                    ptg
-                    for mapping in demand.mappings
-                    for ptg in (
-                        self._generated_frame_policy_for_demand(
-                            mapping,
-                            demand.key.level,
-                        ),
-                    )
-                    if ptg is not None
-                ]
-                if concrete_frames:
-                    if len(concrete_frames) > 1:
-                        raise ValueError(f"conflicting pinned frames for planned node {demand.key}")
-                    frame = next(iter(concrete_frames))
-                    target = self._primary_target(
-                        targets,
-                        demand.key.space,
-                    )
-                    twostage = target is not None and self._table_bearing(target)
-                    g_mode = target.paging_mode if twostage else RV.RiscvPagingModes.DISABLE
-                    input_addr, backing_addr = self._resolved_frame_binding(
-                        frame,
-                        twostage,
-                        g_mode,
-                    )
-                    declarations = [ptg.pagesize for ptg in ptgs]
-                    if declarations:
-                        pagesize = resolve_common_choice(declarations)
-                        if prefer_small_choices:
-                            candidates = declarations[0].options if isinstance(declarations[0], Choice) else (declarations[0],)
-                            pagesize = min(
-                                (
-                                    candidate
-                                    for candidate in candidates
-                                    if all(declaration.allows(candidate) if isinstance(declaration, Choice) else declaration == candidate for declaration in declarations)
-                                ),
-                                key=RV.RiscvPageSizes.memory,
-                            )
-                    else:
-                        pagesize = RV.RiscvPageSizes.S4KB
-                    self._planned_node_frames[demand.key] = (
-                        input_addr,
-                        backing_addr,
-                        bool(backing_addr & (1 << 55)),
-                    )
-                    self._planned_node_pagesizes[demand.key] = pagesize
-                    continue
-
-                target = self._primary_target(targets, demand.key.space)
-                gspace = target if target is not None and self._table_bearing(target) else None
-                g_mode = gspace.paging_mode if gspace is not None else RV.RiscvPagingModes.DISABLE
-                if gspace is not None and not ptgs:
-                    raise TopologyConflict(
-                        f"VS page-table frame {demand.key} has no explicit " "G-stage translation declaration",
-                        mappings=demand.mappings,
-                        node_keys=(demand.key,),
-                        retriable=False,
-                        kind=FailureKind.MISSING_GSTAGE_TRANSLATION,
-                        summary="A VS-stage page-table frame has no G-stage translation.",
-                        reason="The hardware must translate every VS page-table frame GPA while walking vsatp, but no PTGPage or explicit mapping describes this frame.",
-                        site=FailureSite(space=demand.key.space, level=demand.key.level, table_prefix=demand.key.prefix),
-                        hints=("Attach a PTGPage declaration to the VS node, or explicitly map the frame GPA into the target G-stage space.",),
-                    )
-                identities = {ptg.identity for ptg in ptgs}
-                if len(identities) > 1:
-                    raise ValueError(f"sharers of planned frame {demand.key} disagree on whether it is identity-mapped")
-                identity = next(iter(identities), True)
-                if ptgs:
-                    pagesize_declarations = [ptg.pagesize for ptg in ptgs]
-                    if prefer_small_choices:
-                        first = pagesize_declarations[0]
-                        candidates = first.options if isinstance(first, Choice) else (first,)
-                        legal = [
-                            candidate
-                            for candidate in candidates
-                            if all(declaration.allows(candidate) if isinstance(declaration, Choice) else declaration == candidate for declaration in pagesize_declarations)
-                        ]
-                        if not legal:
-                            raise ValueError("planned PTGPage declarations have no common pagesize")
-                        pagesize = min(legal, key=RV.RiscvPageSizes.memory)
-                    else:
-                        pagesize = resolve_common_choice(pagesize_declarations)
-                    # A PTGPage's per-g-level declarations describe the PTE bits of this
-                    # synthesized identity. They do not turn the frame into a runtime
-                    # pointer-PTE rewrite and therefore must not reserve the pointer's
-                    # full GPA span. RiescueD's modify_*pt path makes that stronger
-                    # request explicitly with Page.reserve_size.
-                    size = RV.RiscvPageSizes.memory(pagesize)
-                    mask = RV.RiscvPageSizes.address_mask(pagesize)
-                else:
-                    pagesize = RV.RiscvPageSizes.S4KB
-                    size = RV.RiscvPageSizes.memory(pagesize)
-                    mask = RV.RiscvPageSizes.address_mask(pagesize)
-                or_mask = 0
-                # The GPA window whose g-stage leaf table this frame was slotted into, as
-                # (window size, this frame's byte offset inside it). Every GPA in the window
-                # walks through the same pinned table, so the frame has to own the window --
-                # see the claim built from this below.
-                slotted_window: Optional[Tuple[int, int]] = None
-                if gspace is not None and ptgs:
-                    g_leaf = RV.RiscvPageSizes.pt_leaf_level(pagesize)
-                    pinned_leaf_pages = {node.page for ptg in ptgs for node in (ptg.pt_nodes.get(g_leaf) or ptg.pt_nodes.get(LEAF),) if node is not None and isinstance(node.page, Page)}
-                    if len(pinned_leaf_pages) > 1:
-                        raise ValueError("one planned VS frame identity declares " "conflicting g-stage leaf frames")
-                    if pinned_leaf_pages:
-                        pinned_page = next(iter(pinned_leaf_pages))
-                        pinned_base = self._page_state[pinned_page].allocated
-                        if pinned_base is None:
-                            raise RuntimeError("pinned g-stage leaf frame was not allocated")
-                        hi, lo = RV.RiscvPagingModes.index_bits(
-                            g_mode,
-                            g_leaf,
-                        )
-                        field_mask = ((1 << (hi - lo + 1)) - 1) << lo
-                        if mask & field_mask == field_mask:
-                            occupied = aliased_leaf_slots.setdefault(
-                                (gspace, pinned_base, g_leaf),
-                                set(),
-                            )
-                            capacity = 1 << (hi - lo + 1)
-                            slot = next(
-                                (candidate for candidate in range(capacity) if candidate not in occupied),
-                                None,
-                            )
-                            if slot is None:
-                                raise ValueError("aliased g-stage leaf frame is over-packed")
-                            occupied.add(slot)
-                            mask &= ~field_mask
-                            or_mask |= slot << lo
-                            slotted_window = (field_mask + (1 << lo), slot << lo)
-
-                secure = self.rng.with_probability_of(self._config_for(demand.key.space).secure_pt_probability)
-                qualifiers = {RV.AddressQualifiers.ADDRESS_SECURE if secure else RV.AddressQualifiers.ADDRESS_DRAM}
-                input_bits = self.physical_addr_bits
-                if gspace is not None:
-                    # A VS frame's GPA must fit the G-stage input width whether or not
-                    # it is tied to the physical backing address.
-                    input_bits = min(input_bits, RV.RiscvPagingModes.linear_addr_bits(g_mode, gstage=True))
-                backing_frame = Page(space=self.phys, pagesize=RV.RiscvPageSizes.S4KB)
-                coverage_targets = tuple(target for target in targets[demand.key.space] if self._table_bearing(target))
-                backing_claims = [
-                    SpanClaim(
-                        addr_type=RV.AddressType.PHYSICAL,
-                        space=None,
-                        size=0x1000,
-                        kind=ClaimKind.BACKING,
-                        share_key=demand.key,
-                    )
-                ]
-                input_claims = [
-                    SpanClaim(
-                        addr_type=RV.AddressType.LINEAR,
-                        space=target,
-                        size=size,
-                        kind=ClaimKind.STRUCTURAL,
-                        share_key=(
-                            ClaimKind.COVERAGE,
-                            target,
-                            "translation",
-                        ),
-                    )
-                    for target in coverage_targets
-                ]
-                if slotted_window is not None:
-                    # A slot in the pinned table is only unique among the frames this loop
-                    # slotted. Any OTHER GPA in the same window reaches the same table through
-                    # the same pointer PTE and takes whatever slot its own address falls on --
-                    # which collides with a slotted frame from a different window sooner or
-                    # later. Claiming the whole window (it starts ``offset`` bytes below this
-                    # frame) keeps the window's occupants exactly the frames with reserved slots.
-                    window_size, offset = slotted_window
-                    input_claims.append(
-                        SpanClaim(
-                            addr_type=RV.AddressType.LINEAR,
-                            space=gspace,
-                            size=window_size,
-                            kind=ClaimKind.STRUCTURAL,
-                            share_key=(
-                                ClaimKind.COVERAGE,
-                                gspace,
-                                "translation",
-                            ),
-                            offset=-offset,
-                        )
-                    )
-                ptg_template = next(
-                    (ptg for ptg in ptgs if any(isinstance(node.page, Page) for node in ptg.pt_nodes.values())),
-                    ptgs[0] if ptgs else None,
-                )
-                info = (demand.key, secure, gspace, pagesize, ptg_template)
-                if identity or gspace is None:
-                    input_frame = backing_frame
-                    request = AllocRequest(
-                        page=input_frame,
-                        addr_type=RV.AddressType.PHYSICAL,
-                        size=0x1000,
-                        addr=AddrSpec(and_mask=mask, or_mask=or_mask, bits=input_bits, qualifiers=qualifiers),
-                        space_key=None,
-                        seq=len(requests),
-                        claims=tuple(backing_claims + input_claims),
-                    )
-                    requests.append(request)
-                    request_metadata[input_frame] = info
-                else:
-                    input_frame = Page(space=gspace, pagesize=pagesize)
-                    backing_request = AllocRequest(
-                        page=backing_frame,
-                        addr_type=RV.AddressType.PHYSICAL,
-                        size=0x1000,
-                        addr=AddrSpec(
-                            and_mask=RV.RiscvPageSizes.address_mask(pagesize),
-                            bits=self.physical_addr_bits,
-                            qualifiers=qualifiers,
-                        ),
-                        space_key=None,
-                        seq=len(requests),
-                        claims=tuple(backing_claims),
-                    )
-                    requests.append(backing_request)
-                    request_metadata[backing_frame] = info
-                    input_request = AllocRequest(
-                        page=input_frame,
-                        addr_type=RV.AddressType.LINEAR,
-                        size=size,
-                        addr=AddrSpec(and_mask=mask, or_mask=or_mask, bits=input_bits),
-                        space_key=gspace,
-                        seq=len(requests),
-                        claims=tuple(input_claims),
-                    )
-                    requests.append(input_request)
-                    request_metadata[input_frame] = info
-                request_info[input_frame] = info
-                request_backings[input_frame] = backing_frame
-
-            if not requests:
-                if added_synthetic:
-                    continue
-                break
-            try:
-                solved = self.allocator.solve_in_place(
-                    requests,
-                    [],
-                    self.addrgen,
-                    self.rng,
-                )
-            except AddrGenError as exc:
-                geometries = sorted(
-                    {
-                        (
-                            info[3].name,
-                            request.addr.and_mask,
-                        )
-                        for request in requests
-                        for info in (request_metadata[request.page],)
-                    }
-                )
-                raise PlanningExhausted(
-                    f"structural frame placement failed for geometries {geometries!r}: {exc}",
-                    kind=FailureKind.JOINT_PLANNING,
-                    phase=FailurePhase.PLANNING,
-                    summary="RieMap could not place the intermediate page-table frames required by the resolved leaves.",
-                    reason=str(exc),
-                    context={"frame_geometries": geometries},
-                    hints=("Relax the frame page-size/alignment choices or free capacity in the G-stage input and physical address pools.",),
-                ) from exc
-            for frame, (key, secure, gspace, pagesize, ptg_template) in request_info.items():
-                input_base = solved.address(frame)
-                backing_base = solved.address(request_backings[frame])
-                if secure and gspace is None:
-                    input_base |= 0x0080000000000000
-                    backing_base |= 0x0080000000000000
-                self._planned_node_frames[key] = (
-                    input_base,
-                    backing_base,
-                    secure,
-                )
-                self._planned_node_pagesizes[key] = pagesize
-                gspaces = [target for target in targets[key.space] if self._table_bearing(target)]
-                if not gspaces or key in synthetic_keys:
-                    continue
-                gpa_base = input_base & RV.RiscvPageSizes.address_mask(pagesize)
-                hpa_base = backing_base & RV.RiscvPageSizes.address_mask(pagesize)
-                for target in gspaces:
-                    src = Page(
-                        space=target,
-                        pagesize=pagesize,
-                        addr=AddrSpec(exact=gpa_base),
-                    )
-                    dst = Page(
-                        space=self.phys,
-                        pagesize=pagesize,
-                        addr=AddrSpec(exact=hpa_base),
-                    )
-                    synthetic_mapping = Mapping(
-                        src=src,
-                        dst=dst,
-                        pt_nodes=(dict(ptg_template.pt_nodes) if ptg_template is not None else {}),
-                    )
-                    planning_mappings.append(synthetic_mapping)
-                    provenance[synthetic_mapping] = IntentProvenance.SYNTHETIC_FRAME
-                    addresses[src] = gpa_base
-                    effective_target = hpa_base | ((1 << 55) if secure else 0)
-                    target_addresses[dst] = effective_target
-                    required_translations.setdefault(target, {})[gpa_base] = effective_target
-                synthetic_keys.add(key)
-                added_synthetic = True
-            if not added_synthetic:
-                break
-        self._topology_plan = plan_topology(
-            planning_mappings,
-            addresses,
-            target_addresses,
-            provenance=provenance,
-            required_translations=required_translations,
-        )
-        missing = [demand.key for demand in self._topology_plan.frame_demands() if demand.key not in self._planned_node_frames]
-        if missing:
-            raise RuntimeError(f"structural planning closure is incomplete: {missing}")
 
     def _resolve_shared_node_choices(
         self,
         pages: List[WalkerPage],
         level: int,
         planned_pagesize: Optional[RV.RiscvPageSizes] = None,
+        uwrx: Optional[Dict[WalkerPage, Dict[tuple, None]]] = None,
+        ptg_choices: Optional[Dict[PTGPage, bool]] = None,
     ) -> None:
-        """Resolve policy domains once for the shared node/frame they describe."""
+        """Resolve policy domains once for the shared node/frame they describe.
+
+        With ``uwrx``, a paged page's g-stage U/R/W/X/A/D re-resolution is queued there by
+        geometry (see :func:`_flush_uwrx_bits`) instead of written now; ``ptg_choices``
+        caches whether a ``PTGPage`` declares a Choice."""
         whole_choices = [page.node_choices.get(level) for page in pages]
         if any(choice is not None for choice in whole_choices):
             bases = {base for choice in whole_choices if choice is not None for option in choice.options for base in option}
@@ -1530,35 +1329,47 @@ class PageTableBuilder:
                 if choice is not None:
                     declarations.append(choice)
                 else:
-                    declarations.append({base: page.attrs.get(f"{base}_level{level}", 1 if base == "v" else 0) for base in bases})
+                    declarations.append({base: page.attrs.get_level(level, base, 1 if base == "v" else 0) for base in bases})
             try:
                 selected = resolve_common_choice(declarations)
             except ValueError as exc:
                 raise ValueError(f"no common whole-node variant for shared level-{level} node") from exc
             for page in pages:
                 for base, value in selected.items():
-                    page.attrs[f"{base}_level{level}"] = value
+                    page.attrs.set_level(level, base, value)
 
-        for base in resolve.LEVEL_TYPES:
-            key = f"{base}_level{level}"
-            declarations = [page.attrs.get(key, 1 if base == "v" else 0) for page in pages]
-            if not any(isinstance(value, Choice) for value in declarations):
-                continue
-            try:
-                value = resolve_common_choice(declarations)
-            except ValueError as exc:
-                raise ValueError(f"no common {base} value for shared level-{level} node") from exc
-            for page in pages:
-                page.attrs[key] = value
+        records = [page.attrs.level[level] for page in pages]
+        # Scalar-only nodes are the norm: find a Choice before building declarations.
+        if any(Choice in map(type, bits.fields()) for bits in records):
+            for base in resolve.LEVEL_TYPES:
+                get = PTE_GET[base]
+                declarations = [get(bits) for bits in records]
+                if not any(isinstance(value, Choice) for value in declarations):
+                    continue
+                try:
+                    value = resolve_common_choice(declarations)
+                except ValueError as exc:
+                    raise ValueError(f"no common {base} value for shared level-{level} node") from exc
+                set_ = PTE_SET[base]
+                for bits in records:
+                    set_(bits, value)
 
         ptgs = [page.gstage_nodes.get(level) for page in pages]
         declared_ptgs = [ptg for ptg in ptgs if ptg is not None]
         if not declared_ptgs:
             return
-        has_ptg_choice = any(
-            isinstance(ptg.pagesize, Choice) or any(node.choice is not None or any(isinstance(value, Choice) for value in node.attrs.values()) for node in ptg.pt_nodes.values())
-            for ptg in declared_ptgs
-        )
+        if ptg_choices is None:
+            ptg_choices = {}
+        has_ptg_choice = False
+        for ptg in declared_ptgs:
+            declares = ptg_choices.get(ptg)
+            if declares is None:
+                declares = ptg_choices[ptg] = isinstance(ptg.pagesize, Choice) or any(
+                    node.choice is not None or any(isinstance(value, Choice) for value in node.attrs.values()) for node in ptg.pt_nodes.values()
+                )
+            if declares:
+                has_ptg_choice = True
+                break
         try:
             pagesize = planned_pagesize if planned_pagesize is not None else resolve_common_choice([ptg.pagesize for ptg in declared_ptgs])
             if not all(ptg.pagesize.allows(pagesize) if isinstance(ptg.pagesize, Choice) else ptg.pagesize == pagesize for ptg in declared_ptgs):
@@ -1636,16 +1447,21 @@ class PageTableBuilder:
         for page, ptg in zip(pages, ptgs):
             if ptg is None:
                 continue
-            for base in ("u", "r", "w", "x", "a", "d"):
-                resolve.setup_uwrx_bit(
-                    base,
-                    attrs=page.attrs,
-                    paging_mode=page.map.paging_mode,
-                    paging_g_mode=page.map.paging_g_mode,
-                    final_pagesize=page.pagesize,
-                    gstage_vs_leaf_final_pagesize=page.gstage_leaf_pagesize or RV.RiscvPageSizes.S4KB,
-                    gstage_vs_nonleaf_final_pagesize=pagesize,
-                )
+            geometry = (
+                page.map.paging_mode,
+                page.map.paging_g_mode,
+                page.pagesize,
+                page.gstage_leaf_pagesize or RV.RiscvPageSizes.S4KB,
+                pagesize,
+            )
+            # VS-disabled writes include {attr}_level{g} keys later nodes read, so they
+            # cannot wait.
+            if uwrx is None or geometry[0] == RV.RiscvPagingModes.DISABLE:
+                _setup_uwrx_bits(page.attrs, geometry)
+                continue
+            queued = uwrx.setdefault(page, {})
+            queued.pop(geometry, None)
+            queued[geometry] = None
 
     def _place_pt_node_frames(self, space: Space) -> None:
         """Place every intermediate page-table frame ``space``'s tree needs, before it is built.
@@ -1676,7 +1492,6 @@ class PageTableBuilder:
         max_levels = page_map.max_levels
         if max_levels < 2:
             return
-        g_mode = page_map.paging_g_mode
         # (level, VA prefix above that level) -> the pages reaching that node. pt_pages are the
         # g-stage identity leaves earlier spaces emitted into this map; they are merged into
         # ``pages`` by create_pagetables, so both sets must be enumerated.
@@ -1694,6 +1509,12 @@ class PageTableBuilder:
         # paging-disabled space would already have raised on ``level = max_levels - 1 = -1``
         # here, which is why such a space must be excluded before Phase 4 rather than guarded.
         top_hi = RV.RiscvPagingModes.index_bits(mode, max_levels - 1)[0]
+        # (level, shift, mask) of each pointer level's prefix, top first.
+        prefix_fields = []
+        for level in range(max_levels - 1, 0, -1):
+            lo = RV.RiscvPagingModes.index_bits(mode, level)[1]
+            prefix_fields.append((level, lo, (1 << (top_hi - lo + 1)) - 1))
+        gstage_source = self._is_gstage_domain(space)
         sharers: Dict[Tuple[int, int], List[WalkerPage]] = {}
         for page in [*page_map.pages.values(), *page_map.pt_pages.values()]:
             if page.lin_addr is None:
@@ -1703,18 +1524,49 @@ class PageTableBuilder:
                 mode,
                 False,
                 RV.RiscvPagingModes.DISABLE,
-                gstage_source=self._is_gstage_domain(space),
+                gstage_source=gstage_source,
             )
             leaf_level = RV.RiscvPageSizes.pt_leaf_level(page.pagesize)
-            for level in range(max_levels - 1, leaf_level, -1):
-                lo = RV.RiscvPagingModes.index_bits(mode, level)[1]
-                prefix = common.bits(value=lin_addr, bit_hi=top_hi, bit_lo=lo)
-                sharers.setdefault((level, prefix), []).append(page)
+            for level, lo, mask in prefix_fields:
+                if level <= leaf_level:
+                    break
+                node = (level, (lin_addr >> lo) & mask)
+                members = sharers.get(node)
+                if members is None:
+                    sharers[node] = [page]
+                else:
+                    members.append(page)
 
-        bits = self.physical_addr_bits
-        if g_mode != RV.RiscvPagingModes.DISABLE:
-            # The frame's GPA is identity-mapped, so it must fit the g-stage input width too.
-            bits = min(bits, RV.RiscvPagingModes.linear_addr_bits(g_mode, gstage=True))
+        uwrx: Dict[WalkerPage, Dict[tuple, None]] = {}
+        ptg_choices: Dict[PTGPage, bool] = {}
+        try:
+            self._place_shared_nodes(space, sharers, uwrx, ptg_choices)
+        finally:
+            _flush_uwrx_bits(uwrx)
+
+        # Leaf PTEs are not shared by the pointer-prefix groups above. Resolve
+        # any propagated policy domain to its seeded preference only after all
+        # ancestor nodes have consumed the full domain.
+        for page in [*page_map.pages.values(), *page_map.pt_pages.values()]:
+            leaf_level = RV.RiscvPageSizes.pt_leaf_level(page.pagesize)
+            records = (page.attrs.page, page.attrs.level[leaf_level])
+            if Choice not in map(type, (*records[0].fields(), *records[1].fields())):
+                continue
+            for base in resolve.LEVEL_TYPES:
+                get, set_ = PTE_GET[base], PTE_SET[base]
+                for bits in records:
+                    value = get(bits)
+                    if isinstance(value, Choice):
+                        set_(bits, value.preferred)
+
+    def _place_shared_nodes(
+        self,
+        space: Space,
+        sharers: Dict[Tuple[int, int], List[WalkerPage]],
+        uwrx: Dict[WalkerPage, Dict[tuple, None]],
+        ptg_choices: Dict[PTGPage, bool],
+    ) -> None:
+        """Resolve and place the frame of every ``(level, prefix)`` node in ``sharers``."""
 
         # Sorted so placement order -- and therefore the addresses drawn -- is a function of the
         # declarations alone, not of dict iteration order.
@@ -1725,6 +1577,8 @@ class PageTableBuilder:
                 pages,
                 level,
                 planned_pagesize,
+                uwrx=uwrx,
+                ptg_choices=ptg_choices,
             )
             if planned_pagesize is not None:
                 for page in pages:
@@ -1737,7 +1591,8 @@ class PageTableBuilder:
                 backing = {p.pinned_frame_backings.get(level, input_addr) for p in pages if level in p.pinned_frame_bases}
                 if len(backing) != 1:
                     raise ValueError(f"conflicting backing frames for one level-{level} " f"node in space {space!r}")
-                backing_addr, secure = backing.pop(), False
+                backing_addr = backing.pop()
+                secure = bool(backing_addr & (1 << 55))
             elif node_key in self._planned_node_frames:
                 (
                     input_addr,
@@ -1747,22 +1602,11 @@ class PageTableBuilder:
             else:
                 source_addresses = ", ".join(f"0x{page.lin_addr:x}" for page in pages)
                 planned_prefixes = ", ".join(f"0x{key.prefix:x}" for key in self._planned_node_frames if key.space is space and key.level == level)
-                raise RuntimeError(f"no preplanned frame for level-{level} node prefix 0x{prefix:x} " f"in {space!r}; source addresses: {source_addresses}; " f"planned prefixes: {planned_prefixes}")
+                raise RuntimeError(f"no planned frame for level-{level} node prefix 0x{prefix:x} " f"in {space!r}; source addresses: {source_addresses}; " f"planned prefixes: {planned_prefixes}")
             for p in pages:
                 p.pinned_frame_bases.setdefault(level, input_addr)
                 p.pinned_frame_backings.setdefault(level, backing_addr)
                 p.pinned_frame_secure.setdefault(level, secure)
-
-        # Leaf PTEs are not shared by the pointer-prefix groups above. Resolve
-        # any propagated policy domain to its seeded preference only after all
-        # ancestor nodes have consumed the full domain.
-        for page in [*page_map.pages.values(), *page_map.pt_pages.values()]:
-            leaf_level = RV.RiscvPageSizes.pt_leaf_level(page.pagesize)
-            for base in resolve.LEVEL_TYPES:
-                for key in (base, f"{base}_level{leaf_level}"):
-                    value = page.attrs.get(key)
-                    if isinstance(value, Choice):
-                        page.attrs[key] = value.preferred
 
     def _make_structural_emitter(
         self,
@@ -1787,18 +1631,16 @@ class PageTableBuilder:
                 emitted_target = hpa | ((1 << 55) if attrs.get("secure") else 0)
                 if expected_target is not None and expected_target != emitted_target:
                     raise RuntimeError("structural identity emission disagrees with the " f"accepted topology at GPA 0x{gpa:x}: planned " f"0x{expected_target:x}, emitted " f"0x{emitted_target:x}")
-                explicit_overlap = any(
-                    start < end and gpa < explicit_end
-                    for start, explicit_end in self._planned_explicit_spans.get(
-                        target_space,
-                        (),
-                    )
-                )
-                if explicit_overlap:
+                if self._overlaps_explicit_span(target_space, gpa, end):
                     continue
                 target_map.add_raw_pt_page(linear_addr=gpa, physical_addr=hpa, attrs=attrs, pagesize=pagesize, pinned_frame_bases=pinned_frame_bases)
 
         return emit
+
+    def _overlaps_explicit_span(self, space: Space, start: int, end: int) -> bool:
+        """True when ``[start, end)`` overlaps an accepted explicit leaf span in ``space``."""
+        index = self._planned_explicit_spans.get(space)
+        return index is not None and _span_index_overlaps(index, start, end)
 
     # -- target / role resolution -----------------------------------------
 
@@ -1895,7 +1737,7 @@ class PageTableBuilder:
         for m in self.mappings:
             if m.src.space is not space:
                 continue
-            node = self._declared_node_at(m, root_level)
+            node = declared_node_at(m, root_level)
             if node is not None and isinstance(node.page, Page) and node.page not in frames:
                 frames.append(node.page)
         return frames
@@ -1968,13 +1810,20 @@ class PageTableBuilder:
                     space=self.phys,
                     pagesize=RV.RiscvPageSizes.S4KB,
                     addr=AddrSpec(
-                        qualifiers={
-                            RV.AddressQualifiers.ADDRESS_DRAM,
-                        }
+                        qualifiers={self._root_qualifier(space)},
+                        within=self._root_within(space),
                     ),
                 )
             )
+            root_g_within = self._root_g_within(space)
             for g_space in g_spaces:
+                g_root = RV.RiscvPagingModes.max_levels(g_space.paging_mode) - 1
+                if any(level >= g_root for level in (*space.root_g_within, *space.root_g_needs)):
+                    raise ValueError(
+                        f"Space.root_g_within/root_g_needs names g-level {max((*space.root_g_within, *space.root_g_needs))}, but the g-stage root (level {g_root}) is the G space's own root: {space!r}"
+                    )
+                pt_nodes: Dict[Any, PTNode] = {level: PTNode(within=regions) for level, regions in root_g_within.items() if level != 0}
+                pt_nodes[LEAF] = PTNode(attrs=dict(_VS_ROOT_IDENTITY_LEAF_ATTRS), within=root_g_within.get(0, ()))
                 root_gpa = self.add_page(
                     Page(
                         space=g_space,
@@ -1982,14 +1831,108 @@ class PageTableBuilder:
                         addr=AddrSpec(relation=SameAs(root_hpa)),
                     )
                 )
-                self.add_mapping(
-                    Mapping(
-                        src=root_gpa,
-                        dst=root_hpa,
-                        pt_nodes={LEAF: PTNode(attrs=dict(_VS_ROOT_IDENTITY_LEAF_ATTRS))},
-                    )
-                )
+                self.add_mapping(Mapping(src=root_gpa, dst=root_hpa, pt_nodes=pt_nodes))
                 self._declared_roots.setdefault(space, root_gpa)
+
+    def _node_within_ids(self, targets: Dict[Space, List[Space]]) -> Dict[MemoryRegion, int]:
+        """Validate every page-table ``within`` and number its regions for coloring: added
+        regions by ``add_region`` order, then fixed regions named only by ``within`` in
+        declaration order. Empty when no node declares one."""
+        named: Dict[MemoryRegion, None] = {}
+        for space in self.spaces:
+            for regions in (self._root_within(space), *self._root_g_within(space).values()):
+                named.update(dict.fromkeys(regions))
+        node_named = False
+        for mapping in self.mappings:
+            space = mapping.src.space
+            mode = space.paging_mode
+            root_level = RV.RiscvPagingModes.max_levels(mode) - 1
+            leaf_level = RV.RiscvPageSizes.pt_leaf_level(mapping.src.pagesize)
+            for key, node in mapping.pt_nodes.items():
+                level = leaf_level if key is LEAF else key
+                if node.within and (mode == RV.RiscvPagingModes.DISABLE or not leaf_level <= level < root_level):
+                    raise ValueError(f"Mapping.pt_nodes[{key!r}].within names no auto frame below the root: declare a root frame's regions as Space.root_within")
+                if isinstance(node.page, PTGPage):
+                    target = self._primary_target(targets, space)
+                    g_root = RV.RiscvPagingModes.max_levels(target.paging_mode) - 1 if target is not None and self._table_bearing(target) else None
+                    for g_key, g_node in node.page.pt_nodes.items():
+                        if g_node.within and g_root is not None and g_key is not LEAF and g_key >= g_root:
+                            raise ValueError(f"PTGPage.pt_nodes[{g_key!r}].within names the g-stage root: declare it as the G space's root_within")
+                regions, g_regions = within_key(node)
+                named.update(dict.fromkeys(regions))
+                for _g_key, g_within in g_regions:
+                    named.update(dict.fromkeys(g_within))
+                node_named = node_named or bool(regions or g_regions)
+        added = {*self._regions, *self._domain_regions}
+        for region in named:
+            if region.base is None and region not in added:
+                raise ValueError(f"within names a floating region that was not added to the builder (add_region): {region!r}")
+        if not node_named:
+            return {}
+        ids = {region: index for index, region in enumerate(dict.fromkeys((*self._regions, *self._domain_regions)))}
+        for region in named:
+            ids.setdefault(region, len(ids))
+        return ids
+
+    def _check_family_within(self) -> None:
+        """Reject a ``SameAs``/``OffsetFrom`` family whose layout forces two members through
+        one page-table frame that they place in different ``within`` domains. A family that
+        can straddle the frame's span is left to the search."""
+        families: Dict[Tuple[Page, Space], List[Tuple[int, Mapping]]] = {}
+        for mapping in self.mappings:
+            resolved = self._resolve_affine_root(mapping.src)
+            if resolved is not None and mapping.src.space.paging_mode != RV.RiscvPagingModes.DISABLE:
+                root, offset = resolved
+                families.setdefault((root, mapping.src.space), []).append((offset, mapping))
+        for (root, space), members in families.items():
+            if len(members) < 2:
+                continue
+            mode = space.paging_mode
+            root_level = RV.RiscvPagingModes.max_levels(mode) - 1
+            for level in range(root_level):
+                keyed = [(offset, m, within_key(declared_node_at(m, level))) for offset, m in members if self._leaf_level(m) <= level]
+                if len({key for _o, _m, key in keyed}) < 2:
+                    continue
+                span = 1 << (RV.RiscvPagingModes.index_bits(mode, level)[0] + 1)
+                low_min, low_max = self._low_bits_range(root, span)
+                for (o1, m1, k1), (o2, m2, k2) in itertools.combinations(keyed, 2):
+                    lo, hi = min(o1, o2), max(o1, o2)
+                    if k1 != k2 and (low_min + lo) // span == (low_max + hi) // span:
+                        message = f"mappings whose SameAs/OffsetFrom layout shares their level-{level} page-table frame must declare the same within"
+                        raise ConstraintConflict(
+                            message,
+                            kind=FailureKind.CONSTRAINT,
+                            phase=FailurePhase.DECLARATION,
+                            participants=(FailureParticipant(m1.src, "shares the frame"), FailureParticipant(m2.src, "shares the frame")),
+                            site=FailureSite(space=space, level=level),
+                            hints=("Declare the same within on both mappings, or move one so their offset crosses the frame's span.",),
+                        )
+
+    def _low_bits_range(self, page: Page, span: int) -> Tuple[int, int]:
+        """Bounds on ``page``'s address modulo ``span`` (a power of two) from its declaration."""
+        spec = self._spec(page)
+        if spec.exact is not None:
+            return spec.exact % span, spec.exact % span
+        free = (span - 1) & ~(RV.RiscvPageSizes.memory(page.pagesize) - 1)
+        forced = 0
+        if spec.region is None and not spec.within:
+            if spec.and_mask is not None:
+                free &= spec.and_mask
+            if spec.or_mask is not None:
+                forced = spec.or_mask & (span - 1)
+        return forced, forced | free
+
+    def _region_ids(self, regions: Iterable[MemoryRegion]) -> Tuple[int, ...]:
+        return tuple(sorted(self._within_ids[region] for region in regions))
+
+    def _root_qualifier(self, space: Space) -> RV.AddressQualifiers:
+        """The memory pool of a builder-declared root frame: secure with
+        ``space.secure_root_pt_probability``, else DRAM. A root confined by ``root_within`` is
+        never secure, like a node frame confined to regions."""
+        probability = space.secure_root_pt_probability
+        if probability and not self._root_within(space) and self.rng.with_probability_of(probability):
+            return RV.AddressQualifiers.ADDRESS_SECURE
+        return RV.AddressQualifiers.ADDRESS_DRAM
 
     def _declare_root_frames(self, targets: Dict[Space, List[Space]]) -> Dict[Space, Page]:
         """One solver-placed :class:`Page` per table-bearing space: its ROOT page-table frame.
@@ -2023,9 +1966,8 @@ class PageTableBuilder:
                     space=self.phys,
                     addr=AddrSpec(
                         and_mask=align,
-                        qualifiers={
-                            RV.AddressQualifiers.ADDRESS_DRAM,
-                        },
+                        qualifiers={self._root_qualifier(space)},
+                        within=self._root_within(space),
                     ),
                     reserve_size=size,
                 )
@@ -2058,11 +2000,20 @@ class PageTableBuilder:
     def _primary_target(self, targets: Dict[Space, List[Space]], space: Space) -> Optional[Space]:
         """The representative target for this space's paging config: the first
         table-bearing target (a G-stage domain) if any, else the first target (a leaf
-        physical domain), else None (a space that is only ever a target)."""
+        physical domain), else None (a space that is only ever a target). Memoized for
+        the build's own ``targets``."""
+        memo = self._primary_targets
+        if memo is not None and memo[0] is targets:
+            primaries = memo[1]
+            if space in primaries:
+                return primaries[space]
+        else:
+            primaries = None
         tb = [t for t in targets[space] if self._table_bearing(t)]
-        if tb:
-            return tb[0]
-        return targets[space][0] if targets[space] else None
+        primary = tb[0] if tb else (targets[space][0] if targets[space] else None)
+        if primaries is not None:
+            primaries[space] = primary
+        return primary
 
     def _topo_order(self, targets: Dict[Space, List[Space]]) -> List[Space]:
         """Table-bearing spaces ordered so a space precedes its targets (a source space's
@@ -2088,40 +2039,6 @@ class PageTableBuilder:
         """The mapping's leaf level in its source's own stage."""
         return RV.RiscvPageSizes.pt_leaf_level(mapping.src.pagesize)
 
-    def _declared_node_at(self, mapping: Mapping, level: int) -> Optional[PTNode]:
-        """The declared :class:`PTNode` for ``mapping`` at ``level`` (the ``LEAF`` sentinel
-        resolved to the mapping's own leaf level), or ``None`` if undeclared."""
-        node = mapping.pt_nodes.get(level)
-        if node is None and level == self._leaf_level(mapping):
-            node = mapping.pt_nodes.get(LEAF)
-        return node
-
-    def _concrete_frame_for_demand(
-        self,
-        mapping: Mapping,
-        parent_level: int,
-    ) -> Optional[Page]:
-        """Return a caller-owned frame bound to a pointer demand.
-
-        A concrete ``Page`` declaration is keyed by the child table's level,
-        while a :class:`FrameDemand` is keyed by the parent PTE that reaches
-        that table.  Concrete and generated frames use this same
-        conversion so ``PTNode.page`` has one meaning regardless of its type.
-        """
-
-        node = self._declared_node_at(mapping, parent_level - 1)
-        return node.page if node is not None and isinstance(node.page, Page) else None
-
-    def _generated_frame_policy_for_demand(
-        self,
-        mapping: Mapping,
-        parent_level: int,
-    ) -> Optional[PTGPage]:
-        """Return the RieMap-owned frame policy for a pointer demand."""
-
-        node = self._declared_node_at(mapping, parent_level - 1)
-        return node.page if node is not None and isinstance(node.page, PTGPage) else None
-
     def _color_sig(self, mapping: Mapping, level: int):
         """The level-``L`` sharing signature: a **sorted tuple** (never a set -- so it is
         ``PYTHONHASHSEED``-independent) of the forced pointer-PTE bits, the level's declared
@@ -2131,7 +2048,7 @@ class PageTableBuilder:
         different nodes."""
         is_leaf = self._leaf_level(mapping) == level
         parts: List[tuple] = [("is_leaf", is_leaf)]
-        node = self._declared_node_at(mapping, level)
+        node = declared_node_at(mapping, level)
         if node is not None:
             if node.choice is not None:
                 parts.append(("node_choice", _choice_sig(node.choice)))
@@ -2146,7 +2063,7 @@ class PageTableBuilder:
                 if not is_leaf and not isinstance(raw, Choice) and val == (1 if base == "v" else 0):
                     continue
                 parts.append((base, _choice_sig(raw)))
-        child = self._declared_node_at(mapping, level - 1) if level > self._leaf_level(mapping) else None
+        child = declared_node_at(mapping, level - 1) if level > self._leaf_level(mapping) else None
         if child is not None:
             # A PTGPage has the same node-level meaning as a concrete Page:
             # it describes the child table reached by this pointer. Its
@@ -2173,6 +2090,11 @@ class PageTableBuilder:
         # child frame, that frame must be signed so conflicting pins separate.
         if child is not None and isinstance(child.page, Page):
             parts.append(("child_frame", self._page_state[child.page].seq))
+        if self._within_ids and level > self._leaf_level(mapping):
+            # Sharers must declare equal within, absent included, so absent signs too.
+            regions, g_regions = within_key(child)
+            parts.append(("child_within", self._region_ids(regions)))
+            parts.append(("g_within", tuple((within_g_key(g_key), self._region_ids(g_within)) for g_key, g_within in g_regions)))
         root_level = RV.RiscvPagingModes.max_levels(mapping.src.space.paging_mode) - 1
         granule = mapping.src.reserve_granule
         if level == root_level and granule is not None:
@@ -2303,9 +2225,10 @@ class PageTableBuilder:
         st = self._page_state[root]
         if st.qualifiers is not None:
             return set(st.qualifiers)
-        if root.addr.region is not None:
-            return set(root.addr.region.qualifiers)
-        return set(root.addr.qualifiers)
+        spec = self._spec(root)
+        if spec.region is not None:
+            return set(spec.region.qualifiers)
+        return set(spec.qualifiers)
 
     def _color_page(self, mapping: Mapping) -> Optional[Page]:
         """The freely-placeable page whose raw address determines ``mapping.src``.
@@ -2313,7 +2236,7 @@ class PageTableBuilder:
         A normal source colors itself.  A relation follower colors its resolved
         allocation root (see :func:`_resolve_affine_root`) when the chain is a pure
         zero-offset ``SameAs`` family: pinning the root's raw address pins the follower's
-        identically.  ``OffsetFrom`` followers, regions, ``DerivedFrom`` and cyclic
+        identically.  ``OffsetFrom`` followers, regions, ``within`` pages, ``DerivedFrom`` and cyclic
         families derive their address after allocation and cannot safely accept an
         independent index mask.
         """
@@ -2321,7 +2244,8 @@ class PageTableBuilder:
         if resolved is None:
             return None
         root, offset = resolved
-        if offset != 0 or root.addr.region is not None:
+        spec = self._spec(root)
+        if offset != 0 or spec.region is not None or spec.within:
             return None
         return root
 
@@ -2332,7 +2256,7 @@ class PageTableBuilder:
 
     def _color_is_free(self, mapping: Mapping) -> bool:
         page = self._color_page(mapping)
-        return page is not None and page.addr.exact is None and page.addr.region is None
+        return page is not None and page.addr.exact is None
 
     @staticmethod
     def _leaf_slot_weight(mapping: Mapping) -> int:
@@ -2445,7 +2369,8 @@ class PageTableBuilder:
             if resolved is None:
                 continue
             root, offset = resolved
-            if root.addr.exact is not None or root.addr.region is not None:
+            spec = self._spec(root)
+            if root.addr.exact is not None or spec.region is not None or spec.within:
                 continue
             families.setdefault(root, {}).setdefault(offset, []).append(m)
 
@@ -2816,7 +2741,7 @@ class PageTableBuilder:
         lo: int,
         field_width: int,
         leaf_code_capacity: int,
-    ) -> Optional[Tuple[Dict[int, int], List[set]]]:
+    ) -> Optional[Tuple[Dict[Mapping, int], List[set]]]:
         """Match reachable-domain groups to codes owned by one signature bucket.
 
         A signature may span several codes (for example normal and secure physical
@@ -2922,7 +2847,7 @@ class PageTableBuilder:
             key=lambda item: (len(item[1][2]), item[1][0], item[0]),
         )
         owner = dict(exact_owner)
-        assignment: Dict[int, int] = {}
+        assignment: Dict[Mapping, int] = {}
 
         def place(group_pos: int) -> bool:
             if group_pos == len(ordered_groups):
@@ -2939,11 +2864,11 @@ class PageTableBuilder:
                 owner[code] = bi
                 code_loads[load_key] = previous_load + weight
                 for mapping in mappings:
-                    assignment[id(mapping)] = code
+                    assignment[mapping] = code
                 if place(group_pos + 1):
                     return True
                 for mapping in mappings:
-                    assignment.pop(id(mapping), None)
+                    assignment.pop(mapping, None)
                 if previous_load:
                     code_loads[load_key] = previous_load
                 else:
@@ -2976,8 +2901,8 @@ class PageTableBuilder:
             for mapping in bucket:
                 exact = self._color_exact(mapping)
                 if exact is None and not self._color_is_free(mapping):
-                    spec = mapping.src.addr
-                    mode_name = "relation" if spec.relation is not None else "region"
+                    spec = self._spec(mapping.src)
+                    mode_name = "relation" if spec.relation is not None else "within" if spec.within else "region"
                     raise ValueError(f"cannot color {mode_name}-constrained source page " f"at level-{level}: its address mode ignores coloring masks")
 
         field_width = eff_hi - lo + 1
@@ -3015,7 +2940,7 @@ class PageTableBuilder:
                         code_weights: Dict[int, int] = {}
                         for mapping in bucket:
                             if self._leaf_level(mapping) < level and self._color_is_free(mapping):
-                                code = assignment[id(mapping)]
+                                code = assignment[mapping]
                                 code_weights[code] = code_weights.get(code, 0) + self._leaf_slot_weight(mapping)
                         if any(weight > slots_per_code for weight in code_weights.values()):
                             raise _Spill(level)
@@ -3027,7 +2952,7 @@ class PageTableBuilder:
                     by_code: Dict[int, List[Mapping]] = {}
                     for mapping in bucket:
                         if self._color_is_free(mapping):
-                            free_code = assignment[id(mapping)]
+                            free_code = assignment[mapping]
                             page = self._color_page(mapping)
                             assert page is not None
                             lane_value = self._lane_value(
@@ -3161,6 +3086,12 @@ class PageTableBuilder:
         return RV.RiscvPageSizes.address_mask(page.pagesize)
 
     @staticmethod
+    def _va_sign_bits(paging_mode: RV.RiscvPagingModes) -> int:
+        """Top VA bits reserved for the canonical sign bit. Sv32 VAs are not sign-extended,
+        so all 32 bits are usable."""
+        return 0 if paging_mode == RV.RiscvPagingModes.SV32 else 1
+
+    @staticmethod
     def _own_va_bits(paging_mode: RV.RiscvPagingModes, twostage: bool, g_mode: RV.RiscvPagingModes) -> int:
         """The VA draw width a source page gets from its own space's paging mode."""
         va_bits = RV.RiscvPagingModes.linear_addr_bits(paging_mode)
@@ -3174,16 +3105,25 @@ class PageTableBuilder:
         differing paging-mode widths, so the one drawn value has the same canonical form
         in every member space (the private-maps sv39/48/57 canaries depend on this).
 
-        A heterogeneous group is capped to (narrowest width - 1) bits: that keeps the
+        A heterogeneous group is capped below the narrowest mode's sign bit (Sv32 has none): that keeps the
         value below the narrowest mode's sign bit, so it zero-extends identically under
         every member mode (a set sign bit would sign-extend narrow but zero-extend wide,
         splitting the "same" page into two canonical VAs). This holds regardless of which
-        member is the root -- including the root-is-narrowest case. Homogeneous groups
-        need no cap."""
-        group_bits: Dict[Page, List[int]] = {}
+        member is the root -- including the root-is-narrowest case. A group mixing a G-stage
+        source (a GPA, zero-extended) with a VA source is heterogeneous at any width: a bare-VS
+        GPA mirrored by an satp VA. Homogeneous groups need no cap."""
+        group_bits: Dict[Page, List[Tuple[int, int]]] = {}
+        group_kinds: Dict[Page, set] = {}
         for page, bits in src_bits.items():
-            group_bits.setdefault(self._va_root(page, src_bits), []).append(bits)
-        return {root: min(bits_list) - 1 for root, bits_list in group_bits.items() if min(bits_list) != max(bits_list)}
+            root = self._va_root(page, src_bits)
+            group_bits.setdefault(root, []).append((bits, self._va_sign_bits(page.space.paging_mode)))
+            group_kinds.setdefault(root, set()).add(self._is_gstage_domain(page.space))
+        caps: Dict[Page, int] = {}
+        for root, bits_list in group_bits.items():
+            narrowest = min(b for b, _ in bits_list)
+            if narrowest != max(b for b, _ in bits_list) or len(group_kinds[root]) > 1:
+                caps[root] = narrowest - max(s for b, s in bits_list if b == narrowest)
+        return caps
 
     def _resolve_geometry(self, targets: Dict[Space, List[Space]]) -> None:
         """Resolve each page's address geometry (bit width, reservation size + alignment)
@@ -3202,31 +3142,41 @@ class PageTableBuilder:
         src_mapping: Dict[Page, Mapping] = {}
         for m in self.mappings:
             src_mapping.setdefault(m.src, m)
+        # (twostage, g_mode, own VA bits) depend only on the source space.
+        space_walks: Dict[Space, Tuple[bool, RV.RiscvPagingModes, int]] = {}
+
+        def space_walk(space: Space) -> Tuple[bool, RV.RiscvPagingModes, int]:
+            walk = space_walks.get(space)
+            if walk is None:
+                pt = self._primary_target(targets, space)
+                twostage = pt is not None and self._table_bearing(pt)
+                g_mode = pt.paging_mode if twostage and pt is not None else RV.RiscvPagingModes.DISABLE
+                own_bits = self._own_va_bits(space.paging_mode, twostage, g_mode)
+                if self._is_gstage_domain(space) and not self._is_bare_gstage_source(space):
+                    # A VS PTE (or vsatp) encodes this GPA.
+                    own_bits = min(own_bits, resolve.gpa_draw_bits(space.paging_mode))
+                walk = space_walks[space] = (twostage, g_mode, own_bits)
+            return walk
+
         src_bits: Dict[Page, int] = {}
         for src_page in src_mapping:
-            space = src_page.space
-            pt = self._primary_target(targets, space)
-            twostage = pt is not None and self._table_bearing(pt)
-            g_mode = pt.paging_mode if twostage and pt is not None else RV.RiscvPagingModes.DISABLE
-            src_bits[src_page] = self._own_va_bits(space.paging_mode, twostage, g_mode)
+            src_bits[src_page] = space_walk(src_page.space)[2]
         caps = self._shared_va_bits_caps(src_bits)
 
         for m in self.mappings:
             src = m.src
             dst = m.dst
             space = src.space
-            pt = self._primary_target(targets, space)
-            twostage = pt is not None and self._table_bearing(pt)
-            g_mode = pt.paging_mode if twostage and pt is not None else RV.RiscvPagingModes.DISABLE
+            twostage, g_mode, own_bits = space_walk(space)
 
             va_size, va_mask = self._page_size_bytes(src), self._pagesize_align_mask(src)
             pa_size, pa_mask = self._page_size_bytes(dst), self._pagesize_align_mask(dst)
 
-            va_bits = src_bits.get(src, self._own_va_bits(space.paging_mode, twostage, g_mode))
+            va_bits = src_bits.get(src, own_bits)
             cap = caps.get(self._va_root(src, src_bits))
             if cap is not None:
                 va_bits = min(va_bits, cap)
-            pa_bits = RV.RiscvPagingModes.linear_addr_bits(g_mode, gstage=True) if twostage else self.physical_addr_bits
+            pa_bits = resolve.gpa_draw_bits(g_mode) if twostage else self.physical_addr_bits
 
             if src.reserve_size is not None:
                 va_size = src.reserve_size
@@ -3260,9 +3210,7 @@ class PageTableBuilder:
                     # The identity value doubles as a GPA in this bare g-stage source
                     # space, so it must fit the g-stage input width for GPA == HPA to
                     # hold. Without this the free physical draw can exceed the GPA width
-                    # and canonical_va truncates the GPA so it no longer equals the HPA --
-                    # breaking identity for OS structures the runtime shares by raw
-                    # pointer between M-mode (HPA) and VS-mode (GPA), e.g. hart_context.
+                    # and canonical_va truncates the GPA so it no longer equals the HPA.
                     id_bits = min(id_bits, RV.RiscvPagingModes.linear_addr_bits(space.paging_mode, gstage=True))
                 elif space.paging_mode != RV.RiscvPagingModes.DISABLE:
                     # A single-stage / VS identity source's value is sign-extended into a
@@ -3271,7 +3219,7 @@ class PageTableBuilder:
                     # half while the physical dst keeps the raw value, so VA != PA -- e.g.
                     # the io_htif tohost page, whose faulting VA breaks HTIF (which reads
                     # the tohost symbol as a physical address).
-                    id_bits = min(id_bits, va_bits - 1)
+                    id_bits = min(id_bits, va_bits - self._va_sign_bits(space.paging_mode))
                 self._set_geom(src, pa_size, pa_mask, id_bits)
             else:
                 self._set_geom(src, va_size, va_mask, va_bits)
@@ -3369,7 +3317,14 @@ class PageTableBuilder:
         return page
 
     def _set_geom(self, page: Page, size: int, align: int, bits: int) -> None:
+        """Set ``page``'s geometry, intersecting with any already set: a page that is the
+        destination of one mapping and the source of another (a GPA under a 2 MiB VS leaf
+        and over a 4 KiB G leaf) must satisfy both."""
         st = self._page_state[page]
+        if st.alloc_size is not None:
+            size = max(size, st.alloc_size)
+            align &= st.alloc_align if st.alloc_align is not None else align
+            bits = min(bits, st.alloc_bits) if st.alloc_bits is not None else bits
         st.alloc_size = size
         st.alloc_align = align
         # A consumer-pinned width takes precedence over the derived one.
@@ -3392,7 +3347,7 @@ class PageTableBuilder:
         folded alignment a superpage member could land page-aligned but not
         superpage-aligned -- a faulting misaligned leaf PTE. AND-combining alignment
         masks is idempotent, so a caller that already folded is unaffected."""
-        spec = page.addr
+        spec = self._spec(page)
         st = self._page_state[page]
         if spec.exact is not None or spec.relation is not None:
             qualifiers = st.qualifiers if st.qualifiers is not None else spec.qualifiers
@@ -3415,9 +3370,58 @@ class PageTableBuilder:
 
     # -- allocation --------------------------------------------------------
 
-    def _allocate_pages(self, targets: Dict[Space, List[Space]]):
-        """Draw every page's address (per-space pool) plus regions."""
+    def _movable_mapping_sources(self) -> set[Page]:
+        """Unpinned mapping sources that topology may legally redraw."""
+        return {mapping.src for mapping in self.mappings if mapping.src.addr.exact is None and mapping.src.addr.relation is None}
+
+    #: Extra whole-allocation attempts when floating needs-regions are placed greedily.
+    _NEEDS_RETRIES = 7
+
+    def _span_chains(self) -> Dict[Page, Tuple[Tuple[Page, ...], int]]:
+        """Each span page's upstream mapping sources and the bytes every leaf on the chain translates and backs.
+
+        A page's span carries to each source mapping onto it (and theirs) at the same
+        offset, so it must stay inside the smallest leaf (and reserve_size) on the way.
+        """
+        sources: Dict[Page, List[Page]] = {}
+        source_pages = set()
+        for mapping in self.mappings:
+            sources.setdefault(mapping.dst, []).append(mapping.src)
+            source_pages.add(mapping.src)
+        chains: Dict[Page, Tuple[Tuple[Page, ...], int]] = {}
+        owners: Dict[Page, Page] = {}
+        for page in self.pages:
+            if page.span is None:
+                continue
+            # Only the bytes the page backs: its reserve_size, else its pagesize
+            window = page.reserve_size if page.reserve_size is not None else self._page_size_bytes(page)
+            if page in source_pages:
+                window = min(window, self._page_size_bytes(page))
+            chain: List[Page] = []
+            seen = {page}
+            stack = [page]
+            while stack:
+                for src in sources.get(stack.pop(), ()):
+                    if src in seen:
+                        continue
+                    seen.add(src)
+                    chain.append(src)
+                    stack.append(src)
+                    window = min(window, self._page_size_bytes(src), src.reserve_size or window)
+            for member in (page, *chain):
+                if owners.setdefault(member, page) is not page:
+                    raise ValueError(f"page is in the mapping chain of two spans: {member!r}")
+            span = page.span
+            if (span.offset or 0) + span.reach > window:
+                raise ValueError(f"Page.span (size 0x{span.size:x}, extent 0x{span.reach:x}, offset {span.offset}) does not fit 0x{window:x}, the smallest leaf of its mapping chain: {page!r}")
+            chains[page] = (tuple(chain), window)
+        return chains
+
+    def _allocate_pages(self, frames: FramePlanner):
+        """Draw every page's address (per-space pool) plus regions, and the page-table
+        frames ``frames`` plans for them."""
         requests: List[AllocRequest] = []
+        self._spans = self._span_chains()
         # Consumer-pinned roots lead any relation family, but a root is not an
         # implicit address/coverage claim in the space it roots.
         rooted = self._pinned_root_frame_spaces()
@@ -3571,8 +3575,8 @@ class PageTableBuilder:
                     continue
                 # Two frames sharing the ``translation`` key occupy the same GPA pool with the
                 # same kind of leaf. They must never nest: a small frame inside a larger one's
-                # leaf span falls in a PTE slot that span already covers, which ``plan_topology``
-                # can only report as a non-retriable conflict.
+                # leaf span falls in a PTE slot that span already covers, which the topology
+                # plan can only report as a non-retriable conflict.
                 claims.append(
                     SpanClaim(
                         addr_type=RV.AddressType.LINEAR,
@@ -3636,21 +3640,21 @@ class PageTableBuilder:
                     space_key=space_key,
                     extra_linear_spaces=extra,
                     seq=st.seq,
-                    # Consumer-pinned frames must lead their relation family.
-                    # Floating roots are independent identity pages: placing
-                    # them after constrained leaves lets their dual-pool draw
-                    # avoid accepted leaf geometry instead of backtracking
-                    # every leaf around a random root.
-                    place_first=page in rooted,
                     claims=tuple(claims),
+                    span_window=self._spans[page][1] if page in self._spans else None,
+                    needs=self._needs(page),
+                    region_shadows=st.region_shadows,
+                    region_excluded=self._excluded_in(st.host_window),
                 )
             )
         solved = self.allocator.solve_in_place(
             requests,
-            self._regions,
+            [*self._regions, *self._domain_regions],
             self.addrgen,
             self.rng,
             reserved_spans=self._reserved_spans,
+            rollback_pages=self._movable_mapping_sources(),
+            demands=frames,
         )
         for req in requests:
             self._page_state[req.page].allocated = req.allocated
@@ -3701,7 +3705,8 @@ class PageTableBuilder:
         root_binding = self._root_pin_binding(space, targets)
         if root_binding is None:
             root_frame = self._root_frames.get(space)
-            pinned = None if root_frame is None else self._page_state[root_frame].allocated
+            # The register value carries bit 55, as a secure node frame's pointer does.
+            pinned = None if root_frame is None else self._secure_tagged(root_frame, self._page_state[root_frame].allocated)
             root_binding = (
                 None
                 if pinned is None
@@ -3738,7 +3743,7 @@ class PageTableBuilder:
         for m in self.mappings:
             if m.src.space is not space:
                 continue
-            node = self._declared_node_at(m, root_level)
+            node = declared_node_at(m, root_level)
             if node is None or not isinstance(node.page, Page):
                 continue  # a PTGPage declares g-stage attrs, never a pinned root frame
             resolved = self._resolved_frame_binding(
@@ -3829,7 +3834,7 @@ class PageTableBuilder:
         # secure bit iff its target is a secure address. Resolve it effectively so a
         # follower whose physical anchor alone declared ``secure=1`` still tags the leaf.
         if RV.AddressQualifiers.ADDRESS_SECURE in self._effective_qualifiers(dst):
-            page.attrs["secure"] = 1
+            page.attrs.secure = 1
 
         # A mapping OUT OF a g-stage domain emits a GPA -> HPA g-stage leaf: a bare-VS source
         # (the guest walks hgatp directly), a two-stage GPA -> HPA leaf, an auto-identity leaf
@@ -3856,10 +3861,12 @@ class PageTableBuilder:
         # single-index ``u_level{leaf}`` -- which ``_apply_gstage_page_sizes`` may also have
         # seeded into ``page.attrs`` -- is never that authority.
         if self._is_gstage_domain(space):
-            for base in ("r", "w", "x", "a", "d"):
-                val = int(page.attrs.get(f"{base}_level{leaf_level}", 1))
-                page.attrs[base] = val
-                page.attrs[f"{base}_level{leaf_level}"] = val
+            page_bits, leaf_bits = page.attrs.page, page.attrs.level[leaf_level]
+            page_bits.r = leaf_bits.r = int(leaf_bits.r)
+            page_bits.w = leaf_bits.w = int(leaf_bits.w)
+            page_bits.x = leaf_bits.x = int(leaf_bits.x)
+            page_bits.a = leaf_bits.a = int(leaf_bits.a)
+            page_bits.d = leaf_bits.d = int(leaf_bits.d)
             # U precedence: (1) a two-stage GPA -> HPA leaf's own resolved g-stage u, carried on
             # the mapping's leaf PTNode -- but ONLY for a proper g-stage-target source (a bare-VS
             # source's leaf PTNode instead holds the VS single-index u, which must NOT leak); then
@@ -3889,8 +3896,7 @@ class PageTableBuilder:
                 u_val = u_forced.preferred if isinstance(u_forced, Choice) else int(u_forced)
             else:
                 u_val = 1
-            page.attrs["u"] = u_val
-            page.attrs[f"u_level{leaf_level}"] = u_val
+            page_bits.u = leaf_bits.u = u_val
 
         page_map.add_page(page=page)
         self.mapping_addrs[src] = (va, phys)
@@ -3938,35 +3944,30 @@ class PageTableBuilder:
         gstage_nonleaf_ps = self._gstage_nonleaf_pagesize(mapping) or RV.RiscvPageSizes.S4KB
         page.gstage_leaf_pagesize = gstage_leaf_ps
 
-        for attr in ["u", "r", "w", "x", "a", "d"]:
-            resolve.setup_uwrx_bit(
-                attr,
-                attrs=page.attrs,
-                paging_mode=paging_mode,
-                paging_g_mode=paging_g_mode,
-                final_pagesize=page.pagesize,
-                gstage_vs_leaf_final_pagesize=gstage_leaf_ps,
-                gstage_vs_nonleaf_final_pagesize=gstage_nonleaf_ps,
-            )
+        page.attrs.apply(resolve.uwrx_page_writes(paging_mode, paging_g_mode, page.pagesize, gstage_leaf_ps, gstage_nonleaf_ps))
 
     # -- result ------------------------------------------------------------
 
     def _result(self, solved) -> AllocationResult:
         spaces = {space: SpaceResult(space, pm) for space, pm in self._page_maps.items()}
-        # A secure page reached by no mapping has no leaf PTE to carry the STEE secure
-        # bit (paging disabled: VA==PA, accessed directly), so the tag must live in its
-        # own address. Mapped pages keep it in the leaf PTE (see pagetables.py).
+        # A physical address of STEE secure memory carries bit 55, as the leaf PTE targeting it
+        # does; a VA or GPA never does. An unmapped page (paging disabled) is its own PA.
         mapped = {m.src for m in self.mappings} | {m.dst for m in self.mappings}
 
+        def _secure(page: Page) -> bool:
+            return RV.AddressQualifiers.ADDRESS_SECURE in self._effective_qualifiers(page)
+
         def _tag(page: Page, addr: Optional[int]) -> Optional[int]:
-            if addr is None or page in mapped:
+            if addr is None or (page in mapped and page.space is not self.phys):
                 return addr
-            if RV.AddressQualifiers.ADDRESS_SECURE in self._effective_qualifiers(page):
-                return addr | 0x0080000000000000
-            return addr
+            return addr | (1 << 55) if _secure(page) else addr
 
         addresses = {page: _tag(page, self._page_state[page].allocated) for page in self.pages}
         page_addrs: Dict[Page, Tuple[int, int]] = dict(self.mapping_addrs)
+        for m in self.mappings:
+            if m.src in page_addrs and m.dst.space is self.phys and _secure(m.dst):
+                va, pa = page_addrs[m.src]
+                page_addrs[m.src] = (va, pa | (1 << 55))
         for page in self.pages:
             if page not in page_addrs:
                 allocated = _tag(page, self._page_state[page].allocated)
@@ -3983,13 +3984,20 @@ class PageTableBuilder:
             node_pagesizes: Dict[int, RV.RiscvPageSizes] = {}
             source_result = spaces.get(m.src.space)
             target_result = spaces.get(m.dst.space)
-            if source_result is not None and target_result is not None and m.src in self.mapping_addrs:
+            vs_frame_gpas = None
+            # A VS walk under a g-stage also records its frame GPAs, so a consumer need not walk again.
+            record_frames = source_result is not None and not source_result.is_gstage and self._page_maps[m.src.space].paging_g_mode != RV.RiscvPagingModes.DISABLE
+            steps: List[Any] = []
+            if source_result is not None and m.src in self.mapping_addrs and (target_result is not None or record_frames):
                 steps, _ = source_result.walk(self.mapping_addrs[m.src][0])
+                if record_frames:
+                    vs_frame_gpas = source_result.pointer_frame_bases(steps)
+            if target_result is not None:
                 for step in steps:
                     if step.ptg_gpa is None:
                         continue
                     try:
-                        node_pagesizes[step.level] = target_result.gstage_identity(step.ptg_gpa).pagesize
+                        node_pagesizes[step.level] = target_result.gstage_identity_pagesize(step.ptg_gpa)
                     except KeyError:
                         continue
             immediate_nonleaf = RV.RiscvPageSizes.pt_leaf_level(m.src.pagesize) + 1
@@ -4000,16 +4008,52 @@ class PageTableBuilder:
                 gstage_vs_leaf_pagesize=gstage_leaf,
                 gstage_vs_nonleaf_pagesize=gstage_nonleaf,
                 gstage_node_pagesizes=node_pagesizes,
+                vs_frame_gpas=vs_frame_gpas,
             )
         for page in self.pages:
             if page not in page_metas:
                 page_metas[page] = PageMeta(pagesize=page.pagesize)
+        spans: Dict[Page, Tuple[int, int]] = {}
+        for page, (chain, _window) in self._spans.items():
+            offset = solved.span_offsets[page]
+            for member in (page, *chain):
+                spans[member] = (page_addrs[member][0] + offset, page.span.size)
+        plan = self.resolve_domains()
+        placed = []
+        for planned in plan.regions:
+            base = planned.region.base if planned.region.base is not None else solved.region_bases[planned.region]
+            placed.append(
+                PlacedRegion(
+                    region=planned.region, labels=planned.labels, created=planned.created, host=planned.host, options=planned.options, members=planned.members, shadows=planned.shadows, base=base
+                )
+            )
         return AllocationResult(
             spaces=spaces,
             region_bases=solved.region_bases,
+            domain_regions=placed,
             addresses=addresses,
             physical_intervals=self.addrgen.allocated_physical_intervals(),
             linear_intervals=self.addrgen.allocated_linear_intervals(),
             page_addrs=page_addrs,
             page_metas=page_metas,
+            spans=spans,
         )
+
+
+def _setup_uwrx_bits(attrs: PageAttrs, geometry: tuple) -> None:
+    """Re-resolve the g-stage U/R/W/X/A/D defaults for one page geometry."""
+
+    attrs.apply(resolve.uwrx_page_writes(*geometry))
+
+
+def _flush_uwrx_bits(uwrx: Dict[WalkerPage, Dict[tuple, None]]) -> None:
+    """Apply queued :func:`_setup_uwrx_bits` calls.
+
+    A paged page's writes are ``_glevel`` keys nothing reads while nodes resolve, and
+    one geometry always writes the same keys and values. So replaying each geometry's
+    last call, in order, leaves the attrs every call in turn would have."""
+
+    for page, geometries in uwrx.items():
+        for geometry in geometries:
+            _setup_uwrx_bits(page.attrs, geometry)
+    uwrx.clear()

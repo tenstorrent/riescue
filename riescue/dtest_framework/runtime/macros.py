@@ -112,8 +112,10 @@ class Macros(AssemblyGenerator):
         When __force_machine is non-zero, always uses ``csrr tp, mscratch``
         (physical address, required when running in M-mode where paging is off).
 
-        When __force_supervisor is non-zero, always uses ``li tp, hart_context``
+        When __force_supervisor is non-zero, always uses ``csrr tp, sscratch``
         (supervisor-only VA mapping, U=0, required when running in S/HS-mode).
+        The loader writes each hart's own context VA to sscratch/vsscratch, whereas
+        the ``hart_context`` symbol names hart 0's context under MP.
 
         When __force_user is non-zero, always uses ``li tp, hart_context_user``
         (user-accessible VA alias, U=1, required when running in U/VU-mode).
@@ -128,7 +130,7 @@ class Macros(AssemblyGenerator):
         return f""".if \\__force_machine
             csrr tp, mscratch
             .elseif \\__force_supervisor
-            li tp, hart_context
+            csrr tp, sscratch
             .elseif \\__force_user
             li tp, hart_context_user
             .else
@@ -143,6 +145,7 @@ class Macros(AssemblyGenerator):
         self.gen_os_install_excp_handler()
         self.gen_os_uninstall_excp_handler()
         self.gen_os_setup_check_intr()
+        self.gen_privilege_switch_macros()
         self.gen_os_get_hartid()
         self.gen_get_hart_index()
         self.gen_mutex_acquire_amo()
@@ -161,6 +164,30 @@ class Macros(AssemblyGenerator):
             code += macro.generate()
 
         return code
+
+    def gen_privilege_switch_macros(self):
+        """
+        Privilege-switch syscalls.
+
+        ``OS_SWITCH_TO_MACHINE`` / ``OS_SWITCH_TO_SUPER`` / ``OS_SWITCH_TO_USER`` do not return to the
+        call site: execution continues at the start of ``.code_machine_0`` / ``.code_super_0`` /
+        ``.code_user_0`` (``--switch_to_{machine,super,user}_page``). ``OS_RETURN_TO_TEST_MODE``
+        restores the test privilege and resumes after the most recent switch. Switches do not nest.
+
+        Clobbers t0, t1, t2 and x31.
+        """
+        for name, num in (
+            ("OS_SWITCH_TO_MACHINE", "0xf0001001"),
+            ("OS_SWITCH_TO_SUPER", "0xf0001002"),
+            ("OS_SWITCH_TO_USER", "0xf0001003"),
+            ("OS_RETURN_TO_TEST_MODE", "0xf0001004"),
+        ):
+            macro = Macro(name=name)
+            macro.code = f"""
+            li x31, {num}
+            ecall
+            """
+            self.macros.append(macro)
 
     def gen_os_setup_check_excp(self):
         """

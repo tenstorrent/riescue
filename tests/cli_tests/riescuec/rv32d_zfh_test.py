@@ -10,19 +10,19 @@ from riescue.riescuec import RiescueC
 class Rv32DZfh(unittest.TestCase):
 
     def test_0(self):
-        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --max_instrs 2500 --rpt_cnt 2 -cct 1 --seed 0"
+        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --cpuconfig dtest_framework/lib/config_spike.json --max_instrs 2500 --rpt_cnt 2 -cct 1 --seed 0"
         RiescueC.run_cli(args=args.split())
 
     def test_1(self):
-        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --max_instrs 2500 --rpt_cnt 2 --seed 0"
+        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --cpuconfig dtest_framework/lib/config_spike.json --max_instrs 2500 --rpt_cnt 2 --seed 0"
         RiescueC.run_cli(args=args.split())
 
     def test_2(self):
-        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --max_instrs 2500 --rpt_cnt 2 --seed 0"
+        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --cpuconfig dtest_framework/lib/config_spike.json --max_instrs 2500 --rpt_cnt 2 --seed 0"
         RiescueC.run_cli(args=args.split())
 
     def test_3(self):
-        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --max_instrs 2500 --rpt_cnt 2 -cct 1 --seed 0"
+        args = "--json compliance/tests/rv_zfh/rv32d_zfh.json --cpuconfig dtest_framework/lib/config_spike.json --max_instrs 2500 --rpt_cnt 2 -cct 1 --seed 0"
         RiescueC.run_cli(args=args.split())
 
 

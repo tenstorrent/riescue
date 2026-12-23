@@ -92,7 +92,7 @@ class TestWalkerTopologyConflicts(unittest.TestCase):
         page_map.add_page(deeper)
 
         with self.assertRaisesRegex(ValueError, "leaf|deeper|conflict"):
-            page_map.create_pagetables(RandNum(seed=1))
+            page_map.create_pagetables()
 
 
 if __name__ == "__main__":

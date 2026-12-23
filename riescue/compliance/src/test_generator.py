@@ -337,13 +337,16 @@ class TestGenerator:
             print(f"processing {testcase_num}")
             self._process_testcase(testcase, testcase_num)
 
-    def _process_disassembly(self, testcase: TestCase) -> dict[str, str]:
-        """Extract address-to-label mappings from disassembly file.
+    def _process_disassembly(self, testcase: TestCase) -> dict[str, list[str]]:
+        """Extract address-to-labels mappings from disassembly file.
+
+        Several sections can share an address (e.g. a ``.__pagetable_map_os_<addr>`` section placed on top of test code),
+        so every label seen at an address is kept, in disassembly order.
 
         :param testcase: TestCase object containing disassembly file path
         """
 
-        addr_to_label: dict[str, str] = dict()
+        addr_to_label: dict[str, list[str]] = dict()
         dis = Path(testcase.disassembly)
         if not dis.exists():
             dis = self.resource_db.run_dir / testcase.disassembly
@@ -352,20 +355,20 @@ class TestGenerator:
             for line in lines:
                 label_dis = self._label_match_re_prog.search(line)
                 if label_dis is not None:
-                    addr_to_label[line.split()[0].lstrip("0").rstrip(":")] = label_dis.group(1)
+                    addr_to_label.setdefault(line.split()[0].lstrip("0").rstrip(":"), []).append(label_dis.group(1))
 
         return addr_to_label
 
-    def _cross_reference_dissassembly_with_log(self, addr_to_label: dict[str, str], csv_log_file: Path) -> dict[str, list[str]]:
+    def _cross_reference_dissassembly_with_log(self, addr_to_label: dict[str, list[str]], csv_log_file: Path) -> dict[str, list[str]]:
         label_to_state: dict[str, list[str]] = dict()
 
         with open(csv_log_file, "r") as log:
             reader = csv.reader(log)
             for line in reader:
                 addr = line[0].lstrip("0")
-                label = addr_to_label.pop(addr, None)
-                if label is not None and "_" in label:
-                    label_to_state[label] = line
+                for label in addr_to_label.pop(addr, []):
+                    if "_" in label:
+                        label_to_state[label] = line
 
         return label_to_state
 
@@ -394,8 +397,8 @@ class TestGenerator:
         addr_to_label = self._process_disassembly(testcase)
         addr_to_label_log = testcase.signature.with_suffix(".addr_to_label.log")
         with open(addr_to_label_log, "w") as log:
-            for addr, label in addr_to_label.items():
-                log.write(f"{addr}: {label}\n")
+            for addr, labels in addr_to_label.items():
+                log.write(f"{addr}: {', '.join(labels)}\n")
         label_to_state = self._cross_reference_dissassembly_with_log(addr_to_label, testcase.csv_log)
 
         label_to_state_log_path = testcase.signature.with_suffix(".label_to_state.log")
